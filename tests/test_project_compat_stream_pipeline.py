@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 CORPUS = ROOT / 'fixtures/compatibility/projects/stream-pipeline.corpus.json'
 
 # Operator decisions for these trusted projects. Neither the guest source nor
-# changes to its expected files can add permissions. All other paths stay
-# ungranted, including unexpected outputs and preserved input files.
+# changes to its expected files can add permissions. The only directory
+# grants are listed separately below and checked against the full delta.
 OUTPUTS = {
     'pipeline-web-package-to-node-file': 'records.jsonl',
     'pipeline-esm-conditional-web-sink': 'values.txt closed.txt',
@@ -127,10 +127,18 @@ OUTPUTS = {
 TRANSIENT_WRITES = {
     'fs-callback-package-descriptor-transfer': 'copy.txt',
     'promise-write-package-publication': 'release.txt.pending',
-    'recursive-readdir-promisified-alias-inventory': 'tree/alias',
     'read-lines-esm-range': 'input.bin',
     'buffer-validation-file-manifest': 'invalid.bin',
     'timers-unref-package-does-not-pin-exit': 'late.txt',
+}
+
+# Symlink creation changes a directory entry. Both captured inputs in this
+# isolated tree have independent byte assertions. File-only denial is tested
+# below. The staged template directory starts empty on every runtime.
+ALIAS_CASE = 'recursive-readdir-promisified-alias-inventory'
+OUTPUT_ROOTS = {
+    ALIAS_CASE: 'tree',
+    'recursive-readdir-callback-template-build': 'dist',
 }
 
 
@@ -179,13 +187,32 @@ class PipelineProjectTests(unittest.TestCase):
                     else:
                         self.assertEqual(target.read_bytes(), contents.encode('utf-8'), name)
 
+    def run_native_project(self, directory, arguments):
+        command = [sys.executable, str(ROOT / 'scripts/project_compat_runner.py'),
+                   '--corpus', str(self.corpus_path), '--bin', os.environ['FRANKEN_NODE_BIN'],
+                   '--node', shutil.which('node'), '--compare-filesystem',
+                   '--artifacts-dir', str(Path(directory) / 'results'), *arguments]
+        bun = shutil.which('bun')
+        if bun:
+            command.extend(['--bun', bun])
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=180, check=False)
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        report = json.loads(result.stdout)
+        for row in report['results']:
+            with self.subTest(reference_case=row['id']):
+                self.assertEqual(row['reference']['differences'], [])
+                if bun:
+                    self.assertEqual(row['reference_disagreements'], [])
+                    self.assertEqual(row['bun']['differences'], [])
+                else:
+                    self.assertNotIn('bun', row)
+                    self.assertNotIn('reference_disagreements', row)
+        return result.returncode, report
+
     @unittest.skipUnless(os.environ.get('FRANKEN_NODE_BIN'), 'set FRANKEN_NODE_BIN for actual native execution')
     def test_actual_native_project_runner(self):
-        binary = os.environ['FRANKEN_NODE_BIN']
         with tempfile.TemporaryDirectory() as directory:
-            command = [sys.executable, str(ROOT / 'scripts/project_compat_runner.py'),
-                       '--corpus', str(self.corpus_path), '--bin', binary, '--node', shutil.which('node'),
-                       '--compare-filesystem', '--artifacts-dir', str(Path(directory) / 'results')]
+            command = []
             corpus = json.loads(self.corpus_path.read_text(encoding='utf-8'))
             for case in corpus['cases']:
                 for path in OUTPUTS[case['id']].split():
@@ -193,24 +220,26 @@ class PipelineProjectTests(unittest.TestCase):
                 if case['id'] in TRANSIENT_WRITES:
                     command.extend(['--grant-output', case['id'], TRANSIENT_WRITES[case['id']]])
                 if case['id'] == 'recursive-readdir-callback-template-build':
-                    command.extend(['--stage-output-dir', case['id'], 'dist',
-                                    '--grant-output-root', case['id'], 'dist'])
-            if shutil.which('bun'):
-                command.extend(['--bun', shutil.which('bun')])
-            result = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=180, check=False)
-            self.assertIn(result.returncode, (0, 1), result.stderr)
-            report = json.loads(result.stdout)
+                    command.extend(['--stage-output-dir', case['id'], 'dist'])
+                if case['id'] in OUTPUT_ROOTS:
+                    command.extend(['--grant-output-root', case['id'], OUTPUT_ROOTS[case['id']]])
+            exit_code, report = self.run_native_project(directory, command)
             self.assertEqual(report['selected_case_count'], self.case_count)
             self.assertEqual([row['id'] for row in report['results']],
                              [case['id'] for case in corpus['cases']])
             for row in report['results']:
                 with self.subTest(case=row['id']):
-                    self.assertEqual(row['reference_disagreements'], [])
                     self.assertEqual(row['candidate']['differences'], [])
                     self.assertEqual(row['candidate']['filesystem_delta']['status'], 'complete')
-                    if OUTPUTS[row['id']] or row['id'] in TRANSIENT_WRITES:
+                    if row['id'] in OUTPUT_ROOTS:
+                        self.assertEqual(report['output_roots'][row['id']], [OUTPUT_ROOTS[row['id']]])
+                    if OUTPUTS[row['id']] or row['id'] in TRANSIENT_WRITES or row['id'] in OUTPUT_ROOTS:
                         self.assertEqual(row['candidate']['output_grant_receipt']['status'], 'matched')
-            self.assertEqual(result.returncode, 0, report['transcript']['phase_counts'])
+                    if row['id'] == ALIAS_CASE:
+                        delta = json.loads(Path(row['candidate']['filesystem_delta']['artifact']).read_bytes())
+                        self.assertEqual(set(delta), {'aliases.txt', 'tree/alias'})
+                        self.assertEqual(delta['tree/alias']['after']['kind'], 'symlink')
+            self.assertEqual(exit_code, 0, report['transcript']['phase_counts'])
             self.assertEqual(report['passing_cases'], self.case_count)
             self.assertEqual(report['verdict'], 'PASS')
 
@@ -244,6 +273,26 @@ class RecursiveReaddirProjectTests(PipelineProjectTests):
     # Nested package discovery must produce complete files, not a shallow list.
     corpus_path = ROOT / 'fixtures/compatibility/projects/fs_recursive_readdir.corpus.json'
     case_count = 9
+
+    @unittest.skipUnless(os.environ.get('FRANKEN_NODE_BIN'), 'set FRANKEN_NODE_BIN for actual native execution')
+    def test_exact_file_grant_cannot_create_an_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            exit_code, report = self.run_native_project(directory, [
+                '--case', ALIAS_CASE, '--grant-output', ALIAS_CASE, 'tree/alias',
+                '--grant-output', ALIAS_CASE, 'aliases.txt',
+            ])
+            self.assertEqual(exit_code, 1)
+            self.assertNotIn('output_roots', report)
+            self.assertEqual(report['verdict'], 'FAIL')
+            row, = report['results']
+            native = row['candidate']
+            self.assertEqual(native['output_grant_receipt']['status'], 'matched')
+            self.assertNotEqual(native['exit_code'], 0)
+            self.assertEqual(native['stdout_bytes'], 0)
+            self.assertEqual(native['filesystem_delta']['status'], 'complete')
+            self.assertEqual(native['filesystem_delta']['changed_paths'], 0)
+            receipt = json.loads(Path(native['receipt_path']).read_bytes())
+            self.assertIn(b'capability denied: fs_write', Path(receipt['stderr_path']).read_bytes())
 
 
 class WindowsPathProjectTests(PipelineProjectTests):

@@ -97,6 +97,7 @@
         "files": {
           "aliases.txt": "tree/alias/deep/data.txt=shared\ntree/real/deep/data.txt=shared\ntree/top.txt=top\n",
           "tree/real/deep/data.txt": "shared\n",
+          "tree/top.txt": "top\n",
           "unexpected.txt": null
         }
       }
