@@ -403,27 +403,44 @@ mod benchmark_suite_edge_cases {
     // VALIDATION EDGE CASE TESTS
     // -------------------------------------------------------------------------
 
-    // FIXME(bd-yom8c): `validate_report` is private to the `benchmark_suite` module (E0603);
-    // gated until rewritten against a public surface. The non-finite report checks remain
-    // covered via the public `to_canonical_json` path (see tests below).
-    #[cfg(any())]
     #[test]
     fn test_validate_report_with_non_finite_values() {
-        let mut report = create_simple_test_report();
-
-        // Test with non-finite raw_value
-        report.scenarios[0].raw_value = f64::NAN;
-        assert!(validate_report(&report).is_err());
-
-        // Test with non-finite confidence interval
-        report.scenarios[0].raw_value = 100.0;
-        report.scenarios[0].confidence_interval.lower = f64::INFINITY;
-        assert!(validate_report(&report).is_err());
-
-        // Test with non-finite variance
-        report.scenarios[0].confidence_interval.lower = 95.0;
-        report.scenarios[0].variance_pct = f64::NAN;
-        assert!(validate_report(&report).is_err());
+        let report = run_default_suite_with_config_and_mode(
+            SuiteConfig::with_defaults(),
+            Some("cold_start_latency"),
+            BenchmarkEvidenceMode::FixtureOnly,
+        )
+        .unwrap();
+        let json = to_canonical_json(&report).unwrap();
+        assert_eq!(from_json(&json).unwrap(), report);
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for field in [
+                "raw_value",
+                "confidence_interval.lower",
+                "confidence_interval.upper",
+                "variance_pct",
+            ] {
+                let mut invalid = report.clone();
+                let scenario = &mut invalid.scenarios[0];
+                match field {
+                    "raw_value" => scenario.raw_value = value,
+                    "confidence_interval.lower" => scenario.confidence_interval.lower = value,
+                    "confidence_interval.upper" => scenario.confidence_interval.upper = value,
+                    "variance_pct" => scenario.variance_pct = value,
+                    _ => unreachable!(),
+                }
+                assert!(matches!(
+                    to_canonical_json(&invalid),
+                    Err(BenchRunError::NonFiniteReportValue { detail }) if detail.ends_with(field)
+                ));
+            }
+            let mut invalid = report.clone();
+            invalid.scenarios[0].raw_samples[0].value = value;
+            assert!(matches!(
+                to_canonical_json(&invalid),
+                Err(BenchRunError::NonFiniteMeasurement { scenario }) if scenario == "cold_start_latency"
+            ));
+        }
     }
 
     #[test]
@@ -675,10 +692,38 @@ mod benchmark_suite_edge_cases {
         create_test_report(vec![("test_scenario", 100.0)])
     }
 
-    // FIXME(bd-yom8c): `benchmark_suite::validate_report` is private (E0603); this helper and its
-    // sole caller (`test_validate_report_with_non_finite_values`) are gated until rewritten.
-    #[cfg(any())]
-    fn validate_report(report: &BenchmarkReport) -> Result<(), BenchRunError> {
-        super::super::benchmark_suite::validate_report(report)
+    #[test]
+    fn regression_index_keeps_first_match_and_current_order() {
+        let baseline = create_test_report(vec![
+            ("cold_start_latency", 100.0),
+            ("migration_scanner_throughput", 800.0),
+            ("cold_start_latency", 500.0),
+            ("p99_request_latency", 200.0),
+        ]);
+        let current = create_test_report(vec![
+            ("unmatched", 1.0),
+            ("migration_scanner_throughput", 600.0),
+            ("cold_start_latency", 125.0),
+            ("p99_request_latency", 220.0),
+            ("cold_start_latency", 120.0),
+        ]);
+        let findings = detect_regressions(&baseline, &current, 10.0);
+        assert_eq!(findings.len(), 3);
+        let events = regression_events(&current, &findings);
+        assert_eq!(events.len(), 3);
+        for (i, (name, original, pct)) in [
+            ("migration_scanner_throughput", 800.0, 25.0),
+            ("cold_start_latency", 100.0, 25.0),
+            ("cold_start_latency", 100.0, 20.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(findings[i].scenario_name, name);
+            assert!((findings[i].baseline_value - original).abs() < 1e-10);
+            assert!((findings[i].change_pct - pct).abs() < 1e-10);
+            assert_eq!(events[i].scenario_id.as_deref(), Some(name));
+            assert_eq!(events[i].code, BS_REGRESSION_DETECTED);
+        }
     }
 }

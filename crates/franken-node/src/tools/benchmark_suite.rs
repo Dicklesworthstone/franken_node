@@ -433,7 +433,7 @@ pub struct BenchmarkSamplePolicy {
 }
 
 /// Complete benchmark suite report.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct BenchmarkReport {
     pub suite_version: String,
     pub scoring_formula_version: String,
@@ -453,20 +453,72 @@ pub struct BenchmarkReport {
     pub provenance_hash: String,
 }
 
+impl Serialize for BenchmarkReport {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_with_hash(serializer, &self.provenance_hash)
+    }
+}
+
 impl BenchmarkReport {
-    /// Compute the provenance hash of this report (excluding the hash field).
+    // Both encodings share the v1 field order. Borrow the events and sample
+    // buffers, even when replacing a previously populated hash with "".
+    fn serialize_with_hash<S: serde::Serializer>(
+        &self,
+        serializer: S,
+        hash: &str,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let Self {
+            suite_version,
+            scoring_formula_version,
+            timestamp_utc,
+            hardware_profile,
+            runtime_versions,
+            evidence_mode,
+            profile,
+            security_controls,
+            git_revision,
+            trace_id,
+            evidence_path,
+            sample_policy,
+            events,
+            scenarios,
+            aggregate_score,
+            provenance_hash: _,
+        } = self;
+        let mut wire = serializer.serialize_struct("BenchmarkReport", 16)?;
+        wire.serialize_field("suite_version", suite_version)?;
+        wire.serialize_field("scoring_formula_version", scoring_formula_version)?;
+        wire.serialize_field("timestamp_utc", timestamp_utc)?;
+        wire.serialize_field("hardware_profile", hardware_profile)?;
+        wire.serialize_field("runtime_versions", runtime_versions)?;
+        wire.serialize_field("evidence_mode", evidence_mode)?;
+        wire.serialize_field("profile", profile)?;
+        wire.serialize_field("security_controls", security_controls)?;
+        wire.serialize_field("git_revision", git_revision)?;
+        wire.serialize_field("trace_id", trace_id)?;
+        wire.serialize_field("evidence_path", evidence_path)?;
+        wire.serialize_field("sample_policy", sample_policy)?;
+        wire.serialize_field("events", events)?;
+        wire.serialize_field("scenarios", scenarios)?;
+        wire.serialize_field("aggregate_score", aggregate_score)?;
+        wire.serialize_field("provenance_hash", hash)?;
+        wire.end()
+    }
+
+    /// Compute the v1 provenance hash with the hash field set to the empty string.
     pub fn compute_provenance_hash(&self) -> String {
-        let mut report_for_hash = self.clone();
-        report_for_hash.provenance_hash = String::new();
-        let json =
-            serde_json::to_string(&report_for_hash).unwrap_or_else(|e| format!("__serde_err:{e}"));
+        let mut json = Vec::new();
+        self.serialize_with_hash(&mut serde_json::Serializer::new(&mut json), "")
+            .expect("benchmark report contains only JSON fields and writes to a Vec");
         let mut hasher = sha2::Sha256::new();
         sha2::Digest::update(&mut hasher, b"benchmark_suite_json_v1:" as &[u8]);
         sha2::Digest::update(
             &mut hasher,
             (u64::try_from(json.len()).unwrap_or(u64::MAX)).to_le_bytes(),
         );
-        sha2::Digest::update(&mut hasher, json.as_bytes());
+        sha2::Digest::update(&mut hasher, &json);
         format!("sha256:{}", hex::encode(sha2::Digest::finalize(hasher)))
     }
 
@@ -534,6 +586,9 @@ pub enum BenchRunError {
     NonFiniteReportValue {
         detail: String,
     },
+    InvalidReport {
+        detail: String,
+    },
     SerializeReport {
         detail: String,
     },
@@ -591,6 +646,7 @@ impl fmt::Display for BenchRunError {
             Self::NonFiniteReportValue { detail } => {
                 write!(f, "benchmark report contains a non-finite value: {detail}")
             }
+            Self::InvalidReport { detail } => write!(f, "invalid benchmark report ({detail})"),
             Self::SerializeReport { detail } => {
                 write!(f, "failed serializing benchmark report: {detail}")
             }
@@ -651,12 +707,13 @@ pub fn detect_regressions(
     };
     let mut findings = Vec::new();
 
+    // Keep the first matching baseline and the order of the current report.
+    let mut by_name = BTreeMap::new();
+    for row in &baseline.scenarios {
+        by_name.entry(row.name.as_str()).or_insert(row);
+    }
     for current_scenario in &current.scenarios {
-        if let Some(baseline_scenario) = baseline
-            .scenarios
-            .iter()
-            .find(|s| s.name == current_scenario.name)
-        {
+        if let Some(baseline_scenario) = by_name.get(current_scenario.name.as_str()) {
             if baseline_scenario.raw_value.abs() < f64::EPSILON {
                 continue;
             }
@@ -713,38 +770,46 @@ pub fn regression_events(
         .collect()
 }
 
-fn validate_measurements(
-    scenario: &ScenarioDefinition,
-    raw_measurements: &[f64],
-) -> Result<(), BenchRunError> {
-    if raw_measurements.is_empty() {
+/// Validate the finite sample stream and accumulate the mean and second
+/// moment in the same order as mean and std_dev. Reports can be checked
+/// against the recorded data without building another vector of values.
+fn sample_statistics(
+    scenario: &str,
+    samples: &[RawMeasurement],
+) -> Result<(f64, ConfidenceInterval, f64), BenchRunError> {
+    let Some(first) = samples.first() else {
         return Err(BenchRunError::EmptyMeasurements {
-            scenario: scenario.name.clone(),
+            scenario: scenario.to_owned(),
+        });
+    };
+    validate_sample_count(scenario, samples.len())?;
+    let mut count = 0.0;
+    let mut m = 0.0;
+    let mut m2 = 0.0;
+    for sample in samples {
+        if !sample.value.is_finite() {
+            return Err(BenchRunError::NonFiniteMeasurement {
+                scenario: scenario.to_owned(),
+            });
+        }
+        count += 1.0;
+        let delta = sample.value - m;
+        m += delta / count;
+        m2 += delta * (sample.value - m);
+    }
+    let sd = if samples.len() == 1 {
+        0.0
+    } else {
+        (m2 / (count - 1.0)).sqrt()
+    };
+    let ci = interval_from_statistics(samples.len(), first.value, m, sd);
+    let cv = relative_deviation(m, sd);
+    if !m.is_finite() || !ci.lower.is_finite() || !ci.upper.is_finite() || !cv.is_finite() {
+        return Err(BenchRunError::NonFiniteReportValue {
+            detail: format!("scenario `{scenario}` derived statistics"),
         });
     }
-    validate_sample_count(&scenario.name, raw_measurements.len())?;
-    if raw_measurements.iter().any(|value| !value.is_finite()) {
-        return Err(BenchRunError::NonFiniteMeasurement {
-            scenario: scenario.name.clone(),
-        });
-    }
-    Ok(())
-}
-
-fn validate_sample_values(
-    scenario: &ScenarioDefinition,
-    raw_samples: &[RawMeasurement],
-) -> Result<Vec<f64>, BenchRunError> {
-    if raw_samples.is_empty() {
-        return Err(BenchRunError::EmptyMeasurements {
-            scenario: scenario.name.clone(),
-        });
-    }
-    validate_sample_count(&scenario.name, raw_samples.len())?;
-    let mut values = Vec::with_capacity(raw_samples.len());
-    values.extend(raw_samples.iter().map(|sample| sample.value));
-    validate_measurements(scenario, &values)?;
-    Ok(values)
+    Ok((m, ci, cv))
 }
 
 fn validate_sample_count(scenario: &str, actual: usize) -> Result<(), BenchRunError> {
@@ -758,17 +823,26 @@ fn validate_sample_count(scenario: &str, actual: usize) -> Result<(), BenchRunEr
     Ok(())
 }
 
-fn validate_report(report: &BenchmarkReport) -> Result<(), BenchRunError> {
-    if report.evidence_mode == BenchmarkEvidenceMode::Measured
-        && report.security_controls.fixture_mode
-    {
-        return Err(BenchRunError::NonFiniteReportValue {
-            detail: "measured report cannot carry fixture_mode=true".to_string(),
+pub(crate) fn validate_report(report: &BenchmarkReport) -> Result<(), BenchRunError> {
+    let fixture = report.evidence_mode == BenchmarkEvidenceMode::FixtureOnly;
+    if report.security_controls.fixture_mode != fixture {
+        return Err(BenchRunError::InvalidReport {
+            detail: "fixture_mode disagrees with evidence_mode".to_string(),
         });
     }
     if report.trace_id.trim().is_empty() {
-        return Err(BenchRunError::NonFiniteReportValue {
+        return Err(BenchRunError::InvalidReport {
             detail: "report trace_id must be non-empty".to_string(),
+        });
+    }
+    if report.scenarios.len() > MAX_SCENARIOS || report.events.len() > MAX_EVENTS {
+        return Err(BenchRunError::InvalidReport {
+            detail: "scenario or event count exceeds suite capacity".to_string(),
+        });
+    }
+    if !fixture && report.sample_policy.min_measured_samples < MIN_MEASURED_SAMPLES {
+        return Err(BenchRunError::InvalidReport {
+            detail: format!("min_measured_samples must be at least {MIN_MEASURED_SAMPLES}"),
         });
     }
     let actual_sample_count = report
@@ -777,7 +851,7 @@ fn validate_report(report: &BenchmarkReport) -> Result<(), BenchRunError> {
         .map(|scenario| scenario.raw_samples.len())
         .sum::<usize>();
     if report.sample_policy.total_sample_count != actual_sample_count {
-        return Err(BenchRunError::NonFiniteReportValue {
+        return Err(BenchRunError::InvalidReport {
             detail: format!(
                 "sample_policy.total_sample_count={} does not match actual sample count={actual_sample_count}",
                 report.sample_policy.total_sample_count
@@ -785,13 +859,14 @@ fn validate_report(report: &BenchmarkReport) -> Result<(), BenchRunError> {
         });
     }
     if report.sample_policy.max_raw_samples_per_scenario > MAX_RAW_BENCHMARK_SAMPLES {
-        return Err(BenchRunError::NonFiniteReportValue {
+        return Err(BenchRunError::InvalidReport {
             detail: format!(
                 "sample_policy.max_raw_samples_per_scenario={} exceeds supported maximum={MAX_RAW_BENCHMARK_SAMPLES}",
                 report.sample_policy.max_raw_samples_per_scenario
             ),
         });
     }
+    let mut total_score = 0u32;
     for scenario in &report.scenarios {
         if scenario.raw_samples.is_empty() {
             return Err(BenchRunError::EmptyMeasurements {
@@ -814,15 +889,7 @@ fn validate_report(report: &BenchmarkReport) -> Result<(), BenchRunError> {
                 actual: scenario.raw_samples.len(),
             });
         }
-        if scenario
-            .raw_samples
-            .iter()
-            .any(|sample| !sample.value.is_finite())
-        {
-            return Err(BenchRunError::NonFiniteMeasurement {
-                scenario: scenario.name.clone(),
-            });
-        }
+        let (m, ci, cv) = sample_statistics(&scenario.name, &scenario.raw_samples)?;
         if !scenario.raw_value.is_finite() {
             return Err(BenchRunError::NonFiniteReportValue {
                 detail: format!("scenario `{}` raw_value", scenario.name),
@@ -843,6 +910,67 @@ fn validate_report(report: &BenchmarkReport) -> Result<(), BenchRunError> {
                 detail: format!("scenario `{}` variance_pct", scenario.name),
             });
         }
+        if scenario.raw_value.to_bits() != m.to_bits()
+            || scenario.confidence_interval != ci
+            || scenario.variance_pct.to_bits() != cv.to_bits()
+        {
+            return Err(BenchRunError::InvalidReport {
+                detail: format!(
+                    "scenario `{}` statistics disagree with raw_samples",
+                    scenario.name
+                ),
+            });
+        }
+        if scenario.iterations as usize != scenario.raw_samples.len() {
+            return Err(BenchRunError::InvalidReport {
+                detail: format!(
+                    "scenario `{}` iterations disagree with raw_samples",
+                    scenario.name
+                ),
+            });
+        }
+        if scenario.score > 100 {
+            return Err(BenchRunError::InvalidReport {
+                detail: format!("scenario `{}` score exceeds 100", scenario.name),
+            });
+        }
+        // The suite holds at most MAX_SCENARIOS rows, each worth at most 100.
+        total_score += scenario.score;
+        let expected = if fixture {
+            ScenarioDataSource::FixtureInputs
+        } else {
+            scenario_data_source(&scenario.name)
+        };
+        if scenario.data_source != expected
+            || (!fixture
+                && scenario
+                    .raw_samples
+                    .iter()
+                    .any(|sample| sample.source == "fixture_only_deterministic"))
+        {
+            return Err(BenchRunError::InvalidReport {
+                detail: format!(
+                    "scenario `{}` data_source disagrees with evidence",
+                    scenario.name
+                ),
+            });
+        }
+    }
+    let expected_score = total_score
+        .checked_div(report.scenarios.len() as u32)
+        .unwrap_or(0);
+    if report.aggregate_score != expected_score {
+        return Err(BenchRunError::InvalidReport {
+            detail: "aggregate_score disagrees with scenario scores".to_string(),
+        });
+    }
+    if !crate::security::constant_time::ct_eq_bytes(
+        report.provenance_hash.as_bytes(),
+        report.compute_provenance_hash().as_bytes(),
+    ) {
+        return Err(BenchRunError::InvalidReport {
+            detail: "provenance_hash does not match report content".to_string(),
+        });
     }
     Ok(())
 }
@@ -962,11 +1090,14 @@ pub fn std_dev(values: &[f64]) -> f64 {
 
 /// Compute coefficient of variation as a percentage.
 pub fn coefficient_of_variation(values: &[f64]) -> f64 {
-    let m = mean(values);
+    relative_deviation(mean(values), std_dev(values))
+}
+
+fn relative_deviation(m: f64, sd: f64) -> f64 {
     if m.abs() < f64::EPSILON {
         return 0.0;
     }
-    (std_dev(values) / m.abs()) * 100.0
+    (sd / m.abs()) * 100.0
 }
 
 /// Compute 95% confidence interval using t-distribution approximation.
@@ -978,19 +1109,21 @@ pub fn confidence_interval_95(values: &[f64]) -> ConfidenceInterval {
             upper: 0.0,
         };
     }
-    if values.len() == 1 {
+    interval_from_statistics(values.len(), values[0], mean(values), std_dev(values))
+}
+
+fn interval_from_statistics(len: usize, first: f64, m: f64, sd: f64) -> ConfidenceInterval {
+    if len == 1 {
         return ConfidenceInterval {
-            lower: values[0],
-            upper: values[0],
+            lower: first,
+            upper: first,
         };
     }
 
-    let m = mean(values);
-    let sd = std_dev(values);
-    let n = u32::try_from(values.len()).unwrap_or(u32::MAX) as f64;
+    let n = u32::try_from(len).unwrap_or(u32::MAX) as f64;
 
     // t-value lookup for common sample sizes at 95% confidence
-    let t_value = match values.len() {
+    let t_value = match len {
         2 => 12.706,
         3 => 4.303,
         4 => 3.182,
@@ -1288,8 +1421,8 @@ impl BenchmarkSuite {
             ),
         );
 
-        let raw_measurements = match validate_sample_values(scenario, raw_samples) {
-            Ok(values) => values,
+        let (m, ci, cv) = match sample_statistics(&scenario.name, raw_samples) {
+            Ok(stats) => stats,
             Err(err) => {
                 self.emit_event(BS_SCENARIO_FAILED, Some(&scenario.name), &err.to_string());
                 return Err(err);
@@ -1307,9 +1440,6 @@ impl BenchmarkSuite {
             );
         }
 
-        let m = mean(&raw_measurements);
-        let ci = confidence_interval_95(&raw_measurements);
-        let cv = coefficient_of_variation(&raw_measurements);
         let score = scenario.scoring.score(m);
 
         self.emit_event(
@@ -1353,7 +1483,7 @@ impl BenchmarkSuite {
             raw_samples: raw_samples.to_vec(),
             confidence_interval: ci,
             score,
-            iterations: u32::try_from(raw_measurements.len()).unwrap_or(u32::MAX),
+            iterations: u32::try_from(raw_samples.len()).unwrap_or(u32::MAX),
             variance_pct: cv,
             data_source: if raw_samples
                 .iter()
@@ -1526,9 +1656,12 @@ pub fn to_canonical_json(report: &BenchmarkReport) -> Result<String, BenchRunErr
     })
 }
 
-/// Deserialize a report from JSON.
+/// Check sample constraints and the v1 content digest on input. The digest
+/// detects inconsistent content. It does not authenticate the producer.
 pub fn from_json(json: &str) -> Result<BenchmarkReport, serde_json::Error> {
-    serde_json::from_str(json)
+    let report = serde_json::from_str(json)?;
+    validate_report(&report).map_err(<serde_json::Error as serde::de::Error>::custom)?;
+    Ok(report)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3656,7 +3789,7 @@ mod tests {
 
     #[test]
     fn test_report_json_roundtrip() {
-        let report = BenchmarkReport {
+        let mut report = BenchmarkReport {
             suite_version: SUITE_VERSION.to_string(),
             scoring_formula_version: SCORING_FORMULA_VERSION.to_string(),
             timestamp_utc: "2026-02-21T00:00:00Z".to_string(),
@@ -3679,26 +3812,28 @@ mod tests {
             sample_policy: fixture_sample_policy(1),
             events: Vec::new(),
             scenarios: vec![ScenarioResult {
-                data_source: ScenarioDataSource::MeasuredPipeline,
+                data_source: ScenarioDataSource::FixtureInputs,
                 dimension: BenchmarkDimension::PerformanceUnderHardening,
                 name: "cold_start_latency".to_string(),
                 raw_value: 150.0,
                 unit: "ms".to_string(),
                 raw_samples: fixture_samples(150.0),
                 confidence_interval: ConfidenceInterval {
-                    lower: 148.0,
-                    upper: 152.0,
+                    lower: 150.0,
+                    upper: 150.0,
                 },
                 score: 88,
-                iterations: 5,
-                variance_pct: 1.2,
+                iterations: 1,
+                variance_pct: 0.0,
             }],
             aggregate_score: 88,
-            provenance_hash: "sha256:test".to_string(),
+            provenance_hash: String::new(),
         };
+        report.provenance_hash = report.compute_provenance_hash();
 
         let json = to_canonical_json(&report).expect("finite report should serialize");
         let roundtrip = from_json(&json).unwrap();
+        assert_eq!(roundtrip, report);
         assert_eq!(report.suite_version, roundtrip.suite_version);
         assert_eq!(report.scenarios.len(), roundtrip.scenarios.len());
         assert_eq!(report.scenarios[0].score, roundtrip.scenarios[0].score);
@@ -4584,19 +4719,19 @@ mod tests {
             sample_policy: fixture_sample_policy(1),
             events: Vec::new(),
             scenarios: vec![ScenarioResult {
-                data_source: ScenarioDataSource::MeasuredPipeline,
+                data_source: ScenarioDataSource::FixtureInputs,
                 dimension: BenchmarkDimension::PerformanceUnderHardening,
                 name: "cold_start_latency".to_string(),
                 raw_value: 125.0,
                 unit: "ms".to_string(),
                 raw_samples: fixture_samples(125.0),
                 confidence_interval: ConfidenceInterval {
-                    lower: 123.0,
-                    upper: 127.0,
+                    lower: 125.0,
+                    upper: 125.0,
                 },
                 score: 94,
-                iterations: 5,
-                variance_pct: 1.1,
+                iterations: 1,
+                variance_pct: 0.0,
             }],
             aggregate_score: 94,
             provenance_hash: String::new(),
@@ -4901,9 +5036,118 @@ mod tests {
         let recomputed = report.compute_provenance_hash();
         let json = to_canonical_json(&report).expect("provenance_hash report should serialize");
 
+        // Python json.dumps(separators=(',', ':')) with an empty digest field.
+        // SHA-256 over the v1 domain, struct.pack('<Q', 1155) and the UTF-8 bytes.
+        assert!(hash_matches(
+            &recomputed,
+            "sha256:2efba95c33cce88d85cd99b03722ef9d24dc19e0ef7047cb224b74108318f335"
+        ));
         assert!(hash_matches(&report.provenance_hash, &recomputed));
         assert!(json.contains("\"provenance_hash\""));
         assert!(json.contains(&report.provenance_hash));
+    }
+
+    #[test]
+    fn public_report_boundaries_reject_stale_hash_and_resealed_contradictions() {
+        use crate::supply_chain::category_shift::render_benchmark_summary_json;
+
+        let report = provenance_hash_report_fixture();
+        assert!(render_benchmark_summary_json(&report, 1000).is_ok());
+        let reject = |bad: &BenchmarkReport, field: &str| {
+            let wire = serde_json::to_string(bad).unwrap();
+            let read = from_json(&wire).unwrap_err();
+            assert!(read.is_data());
+            assert!(read.to_string().contains(field), "{field} in {read}");
+            let write = to_canonical_json(bad).unwrap_err();
+            assert!(write.to_string().contains(field), "{field} in {write}");
+            assert!(render_benchmark_summary_json(bad, 1000).is_err());
+        };
+        let mut stale = report.clone();
+        stale.runtime_versions.bun = Some("1.2.3".to_owned());
+        reject(&stale, "provenance_hash");
+        stale.provenance_hash.clear();
+        reject(&stale, "provenance_hash");
+
+        let resealed = |mut bad: BenchmarkReport, field: &str| {
+            bad.provenance_hash = bad.compute_provenance_hash();
+            reject(&bad, field);
+        };
+        let mut bad = report.clone();
+        bad.scenarios[0].raw_samples[0].value = 126.0;
+        resealed(bad, "statistics");
+        let mut bad = report.clone();
+        bad.scenarios[0].confidence_interval.upper = 126.0;
+        resealed(bad, "statistics");
+        let mut bad = report.clone();
+        bad.scenarios[0].variance_pct = 1.0;
+        resealed(bad, "statistics");
+        let mut bad = report.clone();
+        bad.scenarios[0].iterations = 5;
+        resealed(bad, "iterations");
+        let mut bad = report.clone();
+        bad.sample_policy.total_sample_count += 1;
+        resealed(bad, "total_sample_count");
+        let mut bad = report.clone();
+        bad.scenarios[0].data_source = ScenarioDataSource::MeasuredPipeline;
+        resealed(bad, "data_source");
+        let mut bad = report.clone();
+        bad.aggregate_score = 100;
+        resealed(bad, "aggregate_score");
+        let mut bad = report;
+        bad.evidence_mode = BenchmarkEvidenceMode::Measured;
+        bad.security_controls.fixture_mode = false;
+        bad.sample_policy.min_measured_samples = 1;
+        resealed(bad, "min_measured_samples");
+    }
+
+    #[test]
+    fn report_statistics_match_sample_formulas_and_handle_extremes() {
+        fn stats(values: &[f64]) -> Result<(f64, ConfidenceInterval, f64), BenchRunError> {
+            let samples = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| RawMeasurement::provided(i as u32, *v, "2026-02-21T00:00:00Z"))
+                .collect::<Vec<_>>();
+            sample_statistics("latency", &samples)
+        }
+
+        // Independent values from Python statistics.stdev and the v1 t table.
+        for (values, avg, lo, hi, cv) in [
+            (
+                &[1.0, 2.0, 3.0][..],
+                2.0,
+                -0.48433820832295993,
+                4.48433820832296,
+                50.0,
+            ),
+            (
+                &[0.0, 20.0, 30.0, 40.0, 10.0][..],
+                20.0,
+                0.3707157542614432,
+                39.62928424573856,
+                79.05694150420948,
+            ),
+        ] {
+            let (m, ci, variation) = stats(values).unwrap();
+            assert!((m - avg).abs() < 1e-12);
+            assert!((ci.lower - lo).abs() < 1e-12);
+            assert!((ci.upper - hi).abs() < 1e-12);
+            assert!((variation - cv).abs() < 1e-12);
+        }
+        let values = (0..MAX_RAW_BENCHMARK_SAMPLES)
+            .map(|i| ((i * 13) % 31) as f64 / 7.0 - 1.25)
+            .collect::<Vec<_>>();
+        for len in (1..=12).chain([127, 4096]) {
+            let xs = &values[..len];
+            let (m, ci, cv) = stats(xs).unwrap();
+            assert_eq!(m.to_bits(), mean(xs).to_bits());
+            assert_eq!(ci, confidence_interval_95(xs));
+            assert_eq!(cv.to_bits(), coefficient_of_variation(xs).to_bits());
+        }
+        assert!(matches!(
+            stats(&[f64::MAX, -f64::MAX]),
+            Err(BenchRunError::NonFiniteReportValue { .. })
+        ));
     }
 
     #[test]

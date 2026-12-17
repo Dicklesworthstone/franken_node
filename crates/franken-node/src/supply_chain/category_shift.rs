@@ -1452,6 +1452,11 @@ pub fn render_benchmark_summary_json(
     report: &crate::tools::benchmark_suite::BenchmarkReport,
     timestamp: u64,
 ) -> Result<String, CategoryShiftError> {
+    crate::tools::benchmark_suite::validate_report(report).map_err(|error| {
+        CategoryShiftError::ArtifactSaveFailed {
+            msg: error.to_string(),
+        }
+    })?;
     let summary = BenchmarkSummary {
         timestamp,
         aggregate_score: report.aggregate_score,
@@ -1481,6 +1486,8 @@ fn save_benchmark_results(
     report: &crate::tools::benchmark_suite::BenchmarkReport,
     timestamp: u64,
 ) -> Result<(), CategoryShiftError> {
+    // Validate before publishing either member of the report/summary pair.
+    let summary_json = render_benchmark_summary_json(report, timestamp)?;
     // Create artifacts directory if it doesn't exist
     if let Err(e) = fs::create_dir_all("artifacts/category_shift") {
         return Err(CategoryShiftError::ArtifactSaveFailed {
@@ -1505,7 +1512,6 @@ fn save_benchmark_results(
 
     // Save summary metrics for CI gate comparison
     let summary_path = "artifacts/category_shift/latest_benchmark_summary.json";
-    let summary_json = render_benchmark_summary_json(report, timestamp)?;
 
     fs::write(summary_path, summary_json).map_err(|e| CategoryShiftError::ArtifactSaveFailed {
         msg: format!(

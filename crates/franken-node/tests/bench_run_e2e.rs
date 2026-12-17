@@ -51,6 +51,20 @@ fn run_secure_extension_heavy_bench() -> Vec<u8> {
 }
 
 fn assert_provenance_hash_benchmark_report(bytes: &[u8]) -> Value {
+    use frankenengine_node::tools::benchmark_suite::{from_json, to_canonical_json};
+
+    let wire = std::str::from_utf8(bytes).expect("bench stdout must be UTF-8");
+    let checked = from_json(wire).expect("CLI report must pass the public evidence reader");
+    assert_eq!(to_canonical_json(&checked).unwrap(), wire.trim_end());
+    let mut changed = checked;
+    changed.trace_id.push_str("-other");
+    let edited = serde_json::to_string(&changed).unwrap();
+    assert!(
+        from_json(&edited)
+            .unwrap_err()
+            .to_string()
+            .contains("provenance_hash")
+    );
     let report: Value = serde_json::from_slice(bytes).expect("bench stdout must be JSON");
     assert_eq!(report["suite_version"], "1.0.0");
     assert_eq!(report["scoring_formula_version"], "sf-v1");
