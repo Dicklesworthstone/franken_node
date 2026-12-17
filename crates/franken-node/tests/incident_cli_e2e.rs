@@ -1210,6 +1210,123 @@ fn incident_bundle_receipt_export_fails_when_signing_key_missing() {
 }
 
 #[test]
+fn incident_replay_seeks_beyond_the_audit_window_with_verified_effects() {
+    use frankenengine_node::tools::replay_bundle::{
+        RawEvent, ReplayBundleSigningMaterial, generate_replay_bundle, sign_replay_bundle,
+        write_bundle_to_path_with_trusted_key,
+    };
+    use sha2::{Digest, Sha256};
+
+    fn hash(bytes: &[u8]) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"storage_cas_content_hash_v1:");
+        digest.update(u64::try_from(bytes.len()).unwrap().to_le_bytes());
+        digest.update(bytes);
+        format!("sha256:{}", hex::encode(digest.finalize()))
+    }
+
+    let workspace = config_only_workspace();
+    let state = tempfile::tempdir().unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+    write_replay_trust_anchor(&workspace.path().join("publisher.pub"));
+    // Three repeating payloads share result blobs. Every post-state remains
+    // distinct, including the two adjacent steps after audit rollover.
+    let mut events: Vec<_> = (0..4099)
+        .map(|index| {
+            RawEvent::new(
+                format!("2026-02-20T10:00:00.{index:06}Z"),
+                EventType::ExternalSignal,
+                json!({"units": index % 3}),
+            )
+        })
+        .collect();
+    events[0].state_snapshot = Some(json!({"epoch": 7}));
+    events[0].policy_version = Some("1.0.0".to_owned());
+    let mut bundle = generate_replay_bundle("INC-CHAINED", &events).unwrap();
+    sign_replay_bundle(
+        &mut bundle,
+        &ReplayBundleSigningMaterial {
+            signing_key: &key,
+            key_source: "test",
+            signing_identity: "incident-seek",
+        },
+    )
+    .unwrap();
+    write_bundle_to_path_with_trusted_key(
+        &bundle,
+        &workspace.path().join("chained.fnbundle"),
+        &replay_bundle_trusted_key_id(),
+    )
+    .unwrap();
+
+    let seek = |seq: &str, inspect: bool| {
+        let mut args = vec![
+            "incident",
+            "replay",
+            "--bundle",
+            "chained.fnbundle",
+            "--trusted-public-key",
+            "publisher.pub",
+            "--step",
+            seq,
+            "--json",
+        ];
+        if inspect {
+            args.push("--inspect-steps");
+        }
+        let output =
+            run_cli_in_workspace_with_state_home(workspace.path(), &args, Some(state.path()));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), report)
+    };
+    let (ok, last) = seek("4098", true);
+    assert!(ok, "{}", last["error"]);
+    assert_eq!(
+        last["authentication_scope"],
+        "authenticated_recorded_incident"
+    );
+    assert_eq!(last["replay_result"]["matched"], true);
+    assert_eq!(last["replay_result"]["event_count"], 4099);
+    let view = &last["time_travel"];
+    assert_eq!(view["total_steps"], 4099);
+    assert_eq!(view["replay_verdict"], "identical");
+    assert_eq!(view["cursor_seq"], 4098);
+    assert_eq!(view["steps"].as_array().unwrap().len(), 256);
+    let first = &view["steps"][0];
+    let selected = &view["selected_step"];
+    assert_eq!(selected["seq"], 4098);
+    assert_eq!(first["pre_state_hashes"], json!([hash(br#"{"epoch":7}"#)]));
+    assert_eq!(selected["result_hashes"], json!([hash(br#"{"units":0}"#)]));
+    assert_eq!(selected["result_hashes"], first["result_hashes"]);
+    assert_ne!(selected["post_state_hashes"], first["post_state_hashes"]);
+    assert_ne!(selected["prefix_digest"], first["prefix_digest"]);
+
+    let (ok, prior) = seek("4097", false);
+    assert!(ok, "{}", prior["error"]);
+    let preceding = &prior["time_travel"];
+    assert_eq!(preceding["trace_digest"], view["trace_digest"]);
+    assert_eq!(preceding["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(preceding["selected_step"]["seq"], 4097);
+    assert_eq!(
+        preceding["selected_step"]["result_hashes"],
+        json!([hash(br#"{"units":2}"#)])
+    );
+    assert_eq!(
+        preceding["selected_step"]["post_state_hashes"],
+        selected["pre_state_hashes"]
+    );
+    let (ok, overflow) = seek("4099", false);
+    assert!(!ok);
+    assert!(
+        overflow["error"]
+            .as_str()
+            .unwrap()
+            .contains("ERR_REPLAY_STEP_OVERFLOW")
+    );
+    assert!(overflow.get("time_travel").is_none());
+}
+
+#[test]
 fn incident_replay_counterfactual_pipeline_is_deterministic_and_fail_closed() {
     let workspace = config_only_workspace();
     configure_replay_bundle_signing_key(workspace.path());

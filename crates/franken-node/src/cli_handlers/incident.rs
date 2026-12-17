@@ -1611,9 +1611,10 @@ pub(crate) fn build_incident_time_travel_report(
     step: Option<u64>,
 ) -> Result<frankenengine_node::replay::time_travel_engine::TimeTravelNavigationReport> {
     use frankenengine_node::replay::time_travel_engine::{
-        EnvironmentSnapshot, ReplayEngine, SideEffect, TraceBuilder, validate_trace_step_count,
+        EnvironmentSnapshot, ReplayEngine, SideEffect, StepNavigator, TraceBuilder,
+        validate_trace_step_count,
     };
-    use frankenengine_node::storage::cas::ContentAddressedStore;
+    use frankenengine_node::storage::cas::ReplayCasWriter;
 
     let ttr_trace_id = sanitize_ttr_trace_identifier(&summary.incident_id);
     validate_trace_step_count(&ttr_trace_id, summary.timeline.len())
@@ -1646,13 +1647,16 @@ pub(crate) fn build_incident_time_travel_report(
         env!("CARGO_PKG_VERSION"),
     );
 
-    let cas_dir = tempfile::tempdir().context("create ephemeral CAS directory for time-travel")?;
-    let cas = ContentAddressedStore::with_directory(cas_dir.path())
-        .map_err(|err| anyhow::anyhow!("open time-travel CAS: {err}"))?;
+    let mut cas =
+        ReplayCasWriter::create().map_err(|err| anyhow::anyhow!("open time-travel CAS: {err}"))?;
 
     let mut builder = TraceBuilder::new(&ttr_trace_id, "incident-replay", env_snapshot);
-    let mut running_state = serde_json::to_vec(&summary.initial_state_snapshot)
-        .context("serialize initial_state_snapshot for time-travel CAS")?;
+    let mut state_hash = cas
+        .put(
+            &serde_json::to_vec(&summary.initial_state_snapshot)
+                .context("serialize initial_state_snapshot for time-travel CAS")?,
+        )
+        .map_err(|err| anyhow::anyhow!("store pre_state in time-travel CAS: {err}"))?;
     let capability_ref = format!("policy:{}", sanitize_ttr_env_value(&summary.policy_version));
 
     for (idx, event) in summary.timeline.iter().enumerate() {
@@ -1665,20 +1669,19 @@ pub(crate) fn build_incident_time_travel_report(
         .context("serialize timeline step input")?;
         let step_output =
             serde_json::to_vec(&event.payload).context("serialize timeline step payload")?;
-        let pre_state_hash = cas
-            .put(&running_state)
-            .map_err(|err| anyhow::anyhow!("store pre_state in time-travel CAS: {err}"))?;
+        // The previous post-state is already in this invocation's CAS.
+        let pre_state_hash = state_hash;
         let result_hash = cas
             .put(&step_output)
             .map_err(|err| anyhow::anyhow!("store step result in time-travel CAS: {err}"))?;
-        running_state = serde_json::to_vec(&serde_json::json!({
+        let running_state = serde_json::to_vec(&serde_json::json!({
             "prev_state_hash": pre_state_hash.as_str(),
             "sequence_number": event.sequence_number,
             "event_type": event.event_type,
             "result_hash": result_hash.as_str(),
         }))
         .context("serialize post-step state commitment")?;
-        let post_state_hash = cas
+        state_hash = cas
             .put(&running_state)
             .map_err(|err| anyhow::anyhow!("store post_state in time-travel CAS: {err}"))?;
 
@@ -1687,7 +1690,7 @@ pub(crate) fn build_incident_time_travel_report(
             &capability_ref,
             pre_state_hash,
             result_hash,
-            post_state_hash,
+            state_hash.clone(),
             step_output.clone(),
         );
         let fallback_ns = u64::try_from(idx).unwrap_or(u64::MAX).saturating_mul(1_000);
@@ -1699,18 +1702,27 @@ pub(crate) fn build_incident_time_travel_report(
         builder.record_step(step_input, step_output, vec![effect], timestamp_ns);
     }
 
-    let (trace, _builder_audit) = builder
+    let (trace, _) = builder
         .build()
         .map_err(|err| anyhow::anyhow!("build time-travel workflow trace: {err}"))?;
     let mut engine = ReplayEngine::new();
     engine
         .register_trace(trace)
         .map_err(|err| anyhow::anyhow!("register time-travel workflow trace: {err}"))?;
-    let ttr_replay = engine
-        .verify_replay_from_cas(&ttr_trace_id, &cas)
-        .map_err(|err| anyhow::anyhow!("verify time-travel replay from CAS: {err}"))?;
-    let mut navigator = engine
-        .navigator(&ttr_trace_id)
+    let ttr_replay = {
+        let cas = cas
+            .seal()
+            .map_err(|err| anyhow::anyhow!("seal time-travel CAS: {err}"))?;
+        engine
+            .verify_replay_from_cas(&ttr_trace_id, &cas)
+            .map_err(|err| anyhow::anyhow!("verify time-travel replay from CAS: {err}"))?
+    };
+    // This command owns the only consumer. Transfer the verified trace to
+    // the navigator, which revalidates it before building prefix digests.
+    let trace = engine
+        .remove_trace(&ttr_trace_id)
+        .context("time-travel trace missing after replay")?;
+    let mut navigator = StepNavigator::new(trace)
         .map_err(|err| anyhow::anyhow!("open time-travel step navigator: {err}"))?;
     if let Some(target_seq) = step {
         navigator

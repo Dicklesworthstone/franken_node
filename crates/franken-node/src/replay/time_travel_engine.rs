@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use crate::security::constant_time;
-use crate::storage::cas::{ContentAddressedStore, ContentHash, content_hash};
+use crate::storage::cas::{CasReader, ContentHash, content_hash};
 
 // ---------------------------------------------------------------------------
 // Schema version
@@ -1213,7 +1213,7 @@ fn cas_read_for_replay(
     effect: &SideEffect,
     field: &str,
     hash: &ContentHash,
-    cas: &ContentAddressedStore,
+    cas: &impl CasReader,
 ) -> Result<Vec<u8>, TimeTravelError> {
     cas.get(hash)
         .map_err(|source| TimeTravelError::ReplayFailed {
@@ -1231,7 +1231,7 @@ fn replay_side_effect_from_cas(
     trace_id: &str,
     step: &TraceStep,
     effect: &SideEffect,
-    cas: &ContentAddressedStore,
+    cas: &impl CasReader,
 ) -> Result<SideEffect, TimeTravelError> {
     let pre_state = cas_read_for_replay(
         trace_id,
@@ -1531,7 +1531,7 @@ impl ReplayEngine {
     pub fn verify_replay_from_cas(
         &mut self,
         trace_id: &str,
-        cas: &ContentAddressedStore,
+        cas: &impl CasReader,
     ) -> Result<ReplayResult, TimeTravelError> {
         self.replay_with_adapter(trace_id, |step, _env| {
             let mut replayed_effects = Vec::with_capacity(step.side_effects.len());
@@ -1914,6 +1914,7 @@ pub fn build_demo_trace(trace_id: &str, workflow_name: &str, step_count: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::cas::ContentAddressedStore;
     use proptest::prelude::*;
     use proptest::test_runner::TestRunner;
 
@@ -6098,6 +6099,55 @@ mod tests {
                     .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase())
             );
         }
+    }
+
+    #[test]
+    fn replay_requires_all_three_blobs_even_when_payload_is_in_the_trace() {
+        use crate::storage::cas::ReplayCasWriter;
+
+        let fields: [(&str, &[u8]); 3] = [
+            ("pre_state_hash", b"opening"),
+            ("result_hash", b"accepted"),
+            ("post_state_hash", b"closing"),
+        ];
+        let effect = SideEffect::recorded(
+            "debit",
+            "policy:billing",
+            content_hash(b"opening"),
+            content_hash(b"accepted"),
+            content_hash(b"closing"),
+            b"accepted".to_vec(),
+        );
+        let mut builder = TraceBuilder::new("debit", "billing", demo_env());
+        builder.record_step(vec![3], b"accepted".to_vec(), vec![effect], 41);
+        let mut engine = ReplayEngine::new();
+        engine.register_trace(builder.build().unwrap().0).unwrap();
+        for (missing, _) in fields {
+            let mut writer = ReplayCasWriter::create().unwrap();
+            for (name, bytes) in fields {
+                if name != missing {
+                    writer.put(bytes).unwrap();
+                }
+            }
+            let reader = writer.seal().unwrap();
+            let error = engine.verify_replay_from_cas("debit", &reader).unwrap_err();
+            assert!(matches!(
+                error,
+                TimeTravelError::ReplayFailed { reason, .. }
+                    if reason.contains(missing) && reason.contains("step 0 effect debit")
+            ));
+            let log = engine.drain_audit_log();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].event_code, event_codes::TTR_004);
+        }
+        let mut complete = ReplayCasWriter::create().unwrap();
+        for (_, bytes) in fields {
+            complete.put(bytes).unwrap();
+        }
+        let reader = complete.seal().unwrap();
+        let result = engine.verify_replay_from_cas("debit", &reader).unwrap();
+        assert_eq!(result.verdict, ReplayVerdict::Identical);
+        assert_eq!(result.steps_replayed, 1);
     }
 
     #[test]

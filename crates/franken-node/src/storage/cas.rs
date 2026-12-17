@@ -18,6 +18,10 @@
 //!   its hash hex, so writes are idempotent (dedup) and there is no mutation
 //!   surface. A crash mid-write leaves only an orphan `*.tmp` file (reclaimable
 //!   via `prune_orphans`), never a torn blob.
+//! * **Single-use replay.** For an already authenticated timeline, a
+//!   [`ReplayCasWriter`] builds a private, file-backed pack. It becomes readable
+//!   only after a successful flush and sync. Its index never leaves the process.
+//!   Durable stores continue to publish individual blobs by atomic rename.
 //! * **Hardened.** Domain-separated + length-prefixed SHA-256 (collision
 //!   resistance under a stable preimage), bounded reads (parser-bomb defence),
 //!   per-blob + total-capacity caps with saturating arithmetic, read-time
@@ -28,9 +32,11 @@
 //! --no-default-features --test <shim> cas` (default build currently blocked by
 //! unrelated sibling franken_engine compile breakage).
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -166,6 +172,135 @@ fn io_err(path: &Path, source: std::io::Error) -> CasError {
     }
 }
 
+fn verified_blob(hash: &ContentHash, bytes: Vec<u8>) -> Result<Vec<u8>, CasError> {
+    let actual = content_hash(&bytes);
+    if !ct_eq(actual.as_str(), hash.as_str()) {
+        return Err(CasError::IntegrityViolation {
+            hash: hash.as_str().to_string(),
+            actual: actual.as_str().to_string(),
+        });
+    }
+    Ok(bytes)
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Read from one of the two file-backed stores that verify every returned blob.
+/// Replay must never accept an adapter that simply repeats the recorded bytes.
+pub trait CasReader: sealed::Sealed {
+    fn get(&self, hash: &ContentHash) -> Result<Vec<u8>, CasError>;
+}
+
+impl sealed::Sealed for ContentAddressedStore {}
+impl CasReader for ContentAddressedStore {
+    fn get(&self, hash: &ContentHash) -> Result<Vec<u8>, CasError> {
+        ContentAddressedStore::get(self, hash)
+    }
+}
+
+fn pack_error(source: io::Error) -> CasError {
+    io_err(Path::new("<private replay CAS>"), source)
+}
+
+/// Append-only CAS for a single replay. The writer owns the only file handle,
+/// so the index is authoritative for capacity even at the deduplication limit.
+/// No paths, offsets or allocation sizes are supplied by the incident.
+pub struct ReplayCasWriter {
+    file: BufWriter<fs::File>,
+    ranges: BTreeMap<ContentHash, (u64, usize)>,
+    end: u64,
+    max_blob_bytes: u64,
+    max_entries: usize,
+}
+
+impl ReplayCasWriter {
+    /// Create an anonymous pack with the same limits as the directory store.
+    pub fn create() -> Result<Self, CasError> {
+        Self::with_limits(DEFAULT_MAX_BLOB_BYTES, DEFAULT_MAX_ENTRIES)
+    }
+
+    fn with_limits(max_blob_bytes: u64, max_entries: usize) -> Result<Self, CasError> {
+        Ok(Self {
+            file: BufWriter::new(tempfile::tempfile().map_err(pack_error)?),
+            ranges: BTreeMap::new(),
+            end: 0,
+            max_blob_bytes,
+            max_entries,
+        })
+    }
+
+    /// Store the exact bytes once, subject to the per-blob and distinct entry caps.
+    pub fn put(&mut self, bytes: &[u8]) -> Result<ContentHash, CasError> {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if len > self.max_blob_bytes {
+            return Err(CasError::BlobTooLarge {
+                len,
+                max: self.max_blob_bytes,
+            });
+        }
+        let hash = content_hash(bytes);
+        if self.ranges.contains_key(&hash) {
+            return Ok(hash);
+        }
+        if self.ranges.len() >= self.max_entries {
+            return Err(CasError::CapacityExceeded {
+                max: self.max_entries,
+            });
+        }
+        let end = self
+            .end
+            .checked_add(len)
+            .ok_or_else(|| pack_error(io::Error::other("replay CAS offset overflow")))?;
+        self.file.write_all(bytes).map_err(pack_error)?;
+        self.ranges.insert(hash.clone(), (self.end, bytes.len()));
+        self.end = end;
+        Ok(hash)
+    }
+
+    /// Consume the writer before any reads. A partial or failed write must
+    /// never publish an index over a different byte layout.
+    pub fn seal(self) -> Result<impl CasReader, CasError> {
+        let file = self
+            .file
+            .into_inner()
+            .map_err(|e| pack_error(e.into_error()))?;
+        if file.metadata().map_err(pack_error)?.len() != self.end {
+            return Err(pack_error(io::Error::other("replay CAS length mismatch")));
+        }
+        file.sync_all().map_err(pack_error)?;
+        Ok(ReplayCas {
+            file: Mutex::new(file),
+            ranges: self.ranges,
+        })
+    }
+}
+
+struct ReplayCas {
+    file: Mutex<fs::File>,
+    ranges: BTreeMap<ContentHash, (u64, usize)>,
+}
+
+impl sealed::Sealed for ReplayCas {}
+impl CasReader for ReplayCas {
+    fn get(&self, hash: &ContentHash) -> Result<Vec<u8>, CasError> {
+        let &(offset, len) = self.ranges.get(hash).ok_or_else(|| CasError::NotFound {
+            hash: hash.as_str().to_owned(),
+        })?;
+        let mut bytes = vec![0; len];
+        {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| pack_error(io::Error::other("replay CAS lock poisoned")))?;
+            file.seek(SeekFrom::Start(offset)).map_err(pack_error)?;
+            file.read_exact(&mut bytes).map_err(pack_error)?;
+        }
+        verified_blob(hash, bytes)
+    }
+}
+
 /// A bounded, file-backed content-addressed store rooted at a directory.
 #[derive(Debug, Clone)]
 pub struct ContentAddressedStore {
@@ -246,14 +381,7 @@ impl ContentAddressedStore {
         // than being silently truncated by the bounded reader.
         let limit = self.max_blob_bytes.saturating_add(1);
         let bytes = crate::bounded_read(&path, limit).map_err(|source| io_err(&path, source))?;
-        let actual = content_hash(&bytes);
-        if !ct_eq(actual.as_str(), hash.as_str()) {
-            return Err(CasError::IntegrityViolation {
-                hash: hash.as_str().to_string(),
-                actual: actual.as_str().to_string(),
-            });
-        }
-        Ok(bytes)
+        verified_blob(hash, bytes)
     }
 
     /// Whether `hash` is present (does not verify integrity; use [`get`] for
@@ -370,6 +498,89 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cas = ContentAddressedStore::with_directory(dir.path()).expect("open cas");
         (dir, cas)
+    }
+
+    #[test]
+    fn replay_pack_matches_directory_hashes_capacity_and_random_reads() {
+        let dir = tempfile::tempdir().expect("directory CAS");
+        let durable = ContentAddressedStore::with_limits(dir.path(), 16_384, 4).unwrap();
+        let mut writer = ReplayCasWriter::with_limits(16_384, 4).unwrap();
+        let large = vec![0xA5; 16_384];
+        let samples: [&[u8]; 4] = [b"", b"opening", &large, b"closing"];
+        let mut hashes = Vec::new();
+        for bytes in samples {
+            let hash = writer.put(bytes).unwrap();
+            assert_eq!(hash, durable.put(bytes).unwrap());
+            hashes.push(hash);
+        }
+        assert_eq!(writer.put(b"opening").unwrap(), hashes[1]);
+        assert_eq!(writer.put(b"").unwrap(), hashes[0]);
+        assert_eq!(writer.end, 16_398);
+        assert!(matches!(
+            writer.put(b"other"),
+            Err(CasError::CapacityExceeded { max: 4 })
+        ));
+        assert!(matches!(
+            writer.put(&vec![0; 16_385]),
+            Err(CasError::BlobTooLarge {
+                len: 16_385,
+                max: 16_384
+            })
+        ));
+        let reader = writer.seal().unwrap();
+        for index in [3, 0, 2, 1, 3, 1, 2] {
+            let bytes = reader.get(&hashes[index]).unwrap();
+            assert_eq!(bytes, samples[index]);
+            assert_eq!(bytes, durable.get(&hashes[index]).unwrap());
+        }
+        assert!(matches!(
+            reader.get(&content_hash(b"other")),
+            Err(CasError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn replay_pack_rechecks_bytes_and_rejects_short_reads() {
+        let mut writer = ReplayCasWriter::create().unwrap();
+        let pre = writer.put(b"before").unwrap();
+        let result = writer.put(b"accepted").unwrap();
+        let post = writer.put(b"after").unwrap();
+        let mut handle = writer.file.get_ref().try_clone().unwrap();
+        let reader = writer.seal().unwrap();
+        assert_eq!(reader.get(&result).unwrap(), b"accepted");
+        handle.seek(SeekFrom::Start(6)).unwrap();
+        handle.write_all(b"rejected").unwrap();
+        assert!(matches!(
+            reader.get(&result),
+            Err(CasError::IntegrityViolation { hash, actual })
+                if hash == result.as_str() && actual == content_hash(b"rejected").as_str()
+        ));
+        assert_eq!(reader.get(&post).unwrap(), b"after");
+        handle.set_len(18).unwrap();
+        assert!(matches!(
+            reader.get(&post),
+            Err(CasError::Io { source, .. }) if source.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        assert_eq!(reader.get(&pre).unwrap(), b"before");
+    }
+
+    #[test]
+    fn replay_pack_seal_requires_the_complete_written_extent() {
+        let mut writer = ReplayCasWriter::create().unwrap();
+        writer.put(b"private record").unwrap();
+        writer.file.flush().unwrap();
+        writer.file.get_ref().set_len(3).unwrap();
+        assert!(matches!(writer.seal(), Err(CasError::Io { .. })));
+
+        let mut empty = ReplayCasWriter::with_limits(0, 0).unwrap();
+        assert!(matches!(
+            empty.put(b""),
+            Err(CasError::CapacityExceeded { max: 0 })
+        ));
+        assert!(matches!(
+            empty.seal().unwrap().get(&content_hash(b"")),
+            Err(CasError::NotFound { .. })
+        ));
     }
 
     #[test]
