@@ -1,302 +1,188 @@
-//! Metamorphic tests for proof-carrying decode repair functionality.
-//!
-//! These tests verify metamorphic relations for fragment reconstruction and repair proofs,
-//! using property-based testing to explore correctness properties without exact oracles.
+//! Transformations of real repair inputs, signed proofs and verifier registries.
 
-#[cfg(test)]
 mod tests {
-    use crate::repair::proof_carrying_decode::*;
+    use crate::repair::proof_carrying_decode::{
+        AlgorithmId, DecodeResult, Fragment, ProofCarryingDecodeError, ProofCarryingDecoder,
+        ProofMode, ProofVerificationApi, VerificationResult,
+    };
     use proptest::prelude::*;
-    use std::collections::HashMap;
+    use sha2::{Digest, Sha256};
 
-    // Helper to generate valid fragments
-    fn arb_fragment() -> impl Strategy<Value = Fragment> {
+    fn fragment() -> impl Strategy<Value = Fragment> {
         (
             "[a-z0-9-]{1,20}",
-            prop::collection::vec(any::<u8>(), 1..100),
+            prop::collection::vec(any::<u8>(), 0..=128),
         )
-            .prop_map(|(id, data)| Fragment {
-                fragment_id: id,
-                data,
-            })
+            .prop_map(|(fragment_id, data)| Fragment { fragment_id, data })
     }
 
-    fn arb_fragment_list() -> impl Strategy<Value = Vec<Fragment>> {
-        prop::collection::vec(arb_fragment(), 1..10)
-    }
-
-    fn arb_algorithm_id() -> impl Strategy<Value = AlgorithmId> {
-        "[a-z_]{1,20}".prop_map(AlgorithmId::new)
-    }
-
-    fn arb_proof_mode() -> impl Strategy<Value = ProofMode> {
-        prop_oneof![Just(ProofMode::Mandatory), Just(ProofMode::Advisory),]
-    }
-
-    impl Arbitrary for Fragment {
-        type Parameters = ();
-        type Strategy = BoxedStrategy<Self>;
-
-        fn arbitrary_with(_: ()) -> Self::Strategy {
-            arb_fragment().boxed()
-        }
-    }
-
-    impl Arbitrary for AlgorithmId {
-        type Parameters = ();
-        type Strategy = BoxedStrategy<Self>;
-
-        fn arbitrary_with(_: ()) -> Self::Strategy {
-            arb_algorithm_id().boxed()
-        }
-    }
-
-    impl Arbitrary for ProofMode {
-        type Parameters = ();
-        type Strategy = BoxedStrategy<Self>;
-
-        fn arbitrary_with(_: ()) -> Self::Strategy {
-            arb_proof_mode().boxed()
-        }
-    }
-
-    #[test]
-    fn mr_equivalence_fragment_order_independence() {
-        // MR1: For order-independent algorithms, fragment order shouldn't affect decode result
-        proptest!(|(
-            mut fragments: Vec<Fragment>,
-            algorithm: AlgorithmId,
-            epoch: u64,
-            trace_id: String
-        )| {
-            prop_assume!(fragments.len() > 1);
-            prop_assume!(!trace_id.is_empty());
-
-            // Ensure fragments have unique IDs
-            for (i, fragment) in fragments.iter_mut().enumerate() {
-                fragment.fragment_id = format!("frag-{}", i);
+    fn fragments(min: usize) -> impl Strategy<Value = Vec<Fragment>> {
+        prop::collection::vec(fragment(), min..=16).prop_map(|mut list| {
+            for (i, item) in list.iter_mut().enumerate() {
+                item.fragment_id = format!("{i}-{}", item.fragment_id);
             }
-
-            let mut decoder1 = ProofCarryingDecoder::new(ProofMode::Advisory, "signer", "secret");
-            let mut decoder2 = ProofCarryingDecoder::new(ProofMode::Advisory, "signer", "secret");
-
-            let object_id = "test-object";
-            let original_fragments = fragments.clone();
-
-            // Shuffle the fragments for decoder2
-            fragments.reverse(); // Simple permutation
-
-            let result1 = decoder1.decode(object_id, &original_fragments, &algorithm, epoch, &trace_id);
-            let result2 = decoder2.decode(object_id, &fragments, &algorithm, epoch, &trace_id);
-
-            // For algorithms that don't depend on fragment order, results should be equivalent
-            match (&result1, &result2) {
-                (Ok(decode1), Ok(decode2)) => {
-                    // Both succeeded - this is the important case for order independence
-                    // We can't directly compare because proofs contain timestamps/randomness,
-                    // but we can check that both succeeded
-                }
-                (Err(_), Err(_)) => {
-                    // Both failed - also acceptable (algorithm might inherently require order)
-                }
-                _ => {
-                    // One succeeded, one failed - this suggests order dependency
-                    // This is not necessarily a bug, just documents the algorithm's behavior
-                }
-            }
-        });
+            list
+        })
     }
 
-    #[test]
-    fn mr_invertive_encode_decode_roundtrip() {
-        // MR2: encode(decode(fragments)) should recover original semantic content
-        proptest!(|(
-            fragments: Vec<Fragment>,
-            algorithm: AlgorithmId,
-            epoch: u64,
-            trace_id: String
-        )| {
-            prop_assume!(!fragments.is_empty());
-            prop_assume!(!trace_id.is_empty());
+    fn ordered_bytes(inputs: &[Fragment]) -> Vec<u8> {
+        inputs.iter().flat_map(|f| f.data.iter().copied()).collect()
+    }
 
-            // Ensure fragments have unique IDs
-            let mut unique_fragments = fragments;
-            for (i, fragment) in unique_fragments.iter_mut().enumerate() {
-                fragment.fragment_id = format!("unique-frag-{}", i);
-            }
+    fn output_digest(bytes: &[u8]) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"proof_carrying_output_v1:");
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+        hex::encode(digest.finalize())
+    }
 
+    proptest! {
+        #[test]
+        fn mr_fragment_permutation_reorders_signed_hashes(
+            mut inputs in fragments(2),
+            epoch in any::<u64>(),
+            trace in any::<String>(),
+        ) {
+            let id = AlgorithmId::new("simple_concat");
             let mut decoder = ProofCarryingDecoder::new(ProofMode::Advisory, "signer", "secret");
-            let verifier = ProofVerificationApi::new("secret", vec![algorithm.clone()]);
-
-            let object_id = "roundtrip-test";
-            let decode_result = decoder.decode(object_id, &unique_fragments, &algorithm, epoch, &trace_id);
-
-            if let Ok(decoded) = decode_result {
-                if let Some(proof) = &decoded.proof {
-                    // Verify the proof we got back. `verify` now takes the original
-                    // fragment hashes (mirrors prod test helper) and the recomputed
-                    // output hash (bound into the proof as `output_hash`).
-                    let original_fragment_hashes: Vec<String> = unique_fragments
-                        .iter()
-                        .map(|fragment| hex::encode(fragment.hash()))
-                        .collect();
-                    let verification_result =
-                        verifier.verify(proof, &original_fragment_hashes, &proof.output_hash);
-
-                    prop_assert!(
-                        matches!(verification_result, VerificationResult::Valid),
-                        "Decode->verify roundtrip should produce valid proof"
-                    );
-
-                    // The decoded result should contain information derivable from original
-                    // fragments. `algorithm_id`/`epoch` are no longer fields of DecodeResult;
-                    // they are bound into the proof (epoch as `timestamp_epoch_secs`).
-                    prop_assert!(decoded.object_id == object_id, "Object ID should be preserved");
-                    prop_assert!(proof.algorithm_id == algorithm, "Algorithm ID should be preserved");
-                    prop_assert!(proof.timestamp_epoch_secs == epoch, "Epoch should be preserved");
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn mr_additive_fragment_monotonicity() {
-        // MR3: Adding valid fragments should not cause decode to fail if it was succeeding
-        proptest!(|(
-            base_fragments: Vec<Fragment>,
-            extra_fragment: Fragment,
-            algorithm: AlgorithmId,
-            epoch: u64,
-            trace_id: String
-        )| {
-            prop_assume!(!base_fragments.is_empty());
-            prop_assume!(!trace_id.is_empty());
-
-            // Ensure unique IDs
-            let mut unique_base = base_fragments;
-            for (i, fragment) in unique_base.iter_mut().enumerate() {
-                fragment.fragment_id = format!("base-{}", i);
-            }
-
-            let extra_frag = Fragment {
-                fragment_id: "extra-fragment".to_string(),
-                data: extra_fragment.data,
-            };
-
-            let mut extended_fragments = unique_base.clone();
-            extended_fragments.push(extra_frag);
-
-            let mut decoder1 = ProofCarryingDecoder::new(ProofMode::Advisory, "signer", "secret");
-            let mut decoder2 = ProofCarryingDecoder::new(ProofMode::Advisory, "signer", "secret");
-
-            let base_result = decoder1.decode("test", &unique_base, &algorithm, epoch, &trace_id);
-            let extended_result = decoder2.decode("test", &extended_fragments, &algorithm, epoch, &trace_id);
-
-            // If base succeeds, extended should not fail due to the extra fragment
-            // (This captures the intuition that more data shouldn't break a working decode)
-            match (&base_result, &extended_result) {
-                (Ok(_), Err(_)) => {
-                    // Base worked but extended failed - this might indicate a fragility
-                    // However, some algorithms might legitimately reject extra fragments,
-                    // so we document this behavior rather than asserting it's wrong
-                    println!("Fragment addition caused decode failure - algorithm may be strict about fragment sets");
-                }
-                _ => {
-                    // Both succeed, both fail, or base fails - all acceptable behaviors
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn mr_equivalence_proof_mode_determinism() {
-        // MR4: The same input with the same proof mode should yield deterministic verification
-        proptest!(|(
-            fragments: Vec<Fragment>,
-            algorithm: AlgorithmId,
-            epoch: u64,
-            trace_id: String,
-            proof_mode: ProofMode
-        )| {
-            prop_assume!(!fragments.is_empty());
-            prop_assume!(!trace_id.is_empty());
-
-            // Ensure unique fragment IDs
-            let mut unique_fragments = fragments;
-            for (i, fragment) in unique_fragments.iter_mut().enumerate() {
-                fragment.fragment_id = format!("determinism-test-{}", i);
-            }
-
-            // Create two identical decoders
-            let mut decoder1 = ProofCarryingDecoder::new(proof_mode, "signer", "secret");
-            let mut decoder2 = ProofCarryingDecoder::new(proof_mode, "signer", "secret");
-
-            let result1 = decoder1.decode("test", &unique_fragments, &algorithm, epoch, &trace_id);
-            let result2 = decoder2.decode("test", &unique_fragments, &algorithm, epoch, &trace_id);
-
-            // Both should succeed or both should fail for identical inputs
+            let original = decoder.decode("test", &inputs, &id, epoch, &trace).unwrap();
+            prop_assert_eq!(&original.output_data, &ordered_bytes(&inputs));
+            let original = original.proof.unwrap();
+            inputs.reverse();
+            let reversed = decoder.decode("test", &inputs, &id, epoch, &trace).unwrap();
+            let expected = ordered_bytes(&inputs);
+            prop_assert_eq!(reversed.output_data, expected.as_slice());
+            let reversed = reversed.proof.unwrap();
+            let mut hashes = original.input_fragment_hashes.clone();
+            hashes.reverse();
+            prop_assert_eq!(&reversed.input_fragment_hashes, &hashes);
+            // Even equal or empty data has distinct, ordered fragment IDs.
+            prop_assert_ne!(&original.attestation, &reversed.attestation);
+            let verifier = ProofVerificationApi::new("secret", vec![id]);
             prop_assert_eq!(
-                result1.is_ok(),
-                result2.is_ok(),
-                "Identical decoder setups should produce consistent success/failure"
+                verifier.verify(&reversed, &hashes, &output_digest(&expected)),
+                VerificationResult::Valid
             );
+            let stale = verifier.verify(
+                &reversed, &original.input_fragment_hashes, &output_digest(&expected)
+            );
+            prop_assert_eq!(stale, VerificationResult::InvalidFragmentHash {
+                index: 0,
+                expected: original.input_fragment_hashes[0].clone(),
+                actual: hashes[0].clone(),
+            });
+        }
 
-            // If both succeed, basic properties should be the same
-            if let (Ok(decode1), Ok(decode2)) = (&result1, &result2) {
-                prop_assert_eq!(&decode1.object_id, &decode2.object_id, "Object ID should be deterministic");
-                // `algorithm_id`/`epoch` are no longer fields of DecodeResult; they are
-                // bound into the proof (epoch as `timestamp_epoch_secs`).
-                if let (Some(p1), Some(p2)) = (&decode1.proof, &decode2.proof) {
-                    prop_assert_eq!(&p1.algorithm_id, &p2.algorithm_id, "Algorithm ID should be deterministic");
-                    prop_assert_eq!(p1.timestamp_epoch_secs, p2.timestamp_epoch_secs, "Epoch should be deterministic");
-                }
-            }
-        });
-    }
+        #[test]
+        fn mr_invertive_encode_decode_roundtrip(
+            inputs in fragments(1),
+            name in "[a-z_]{1,20}",
+            epoch in any::<u64>(),
+            trace in any::<String>(),
+        ) {
+            let id = AlgorithmId::new(name);
+            let mut decoder = ProofCarryingDecoder::new(ProofMode::Advisory, "signer", "secret");
+            decoder.register_algorithm(id.clone()).unwrap();
+            let original = decoder.decode("roundtrip", &inputs, &id, epoch, &trace).unwrap();
+            let encoded = serde_json::to_vec(&original).unwrap();
+            let restored: DecodeResult = serde_json::from_slice(&encoded).unwrap();
+            prop_assert_eq!(&restored, &original);
+            let expected = ordered_bytes(&inputs);
+            prop_assert_eq!(restored.output_data, expected.as_slice());
+            let proof = restored.proof.unwrap();
+            let hashes: Vec<_> = inputs.iter().map(|f| hex::encode(f.hash())).collect();
+            let verifier = ProofVerificationApi::new("secret", vec![id.clone()]);
+            prop_assert_eq!(
+                verifier.verify(&proof, &hashes, &output_digest(&expected)),
+                VerificationResult::Valid
+            );
+            prop_assert_eq!(restored.object_id.as_str(), "roundtrip");
+            prop_assert_eq!(proof.object_id, restored.object_id);
+            prop_assert_eq!(proof.algorithm_id, id);
+            prop_assert_eq!(proof.timestamp_epoch_secs, epoch);
+            prop_assert_eq!(proof.trace_id, trace);
+        }
 
-    #[test]
-    fn mr_inclusive_algorithm_capability_subset() {
-        // MR5: Algorithms with stricter requirements should reject a superset of what lenient ones reject
-        proptest!(|(
-            fragments: Vec<Fragment>,
-            epoch: u64,
-            trace_id: String
-        )| {
-            prop_assume!(!fragments.is_empty());
-            prop_assume!(!trace_id.is_empty());
+        #[test]
+        fn mr_additive_fragment_monotonicity(
+            mut inputs in fragments(1),
+            extra in fragment(),
+            epoch in any::<u64>(),
+            trace in any::<String>(),
+        ) {
+            let id = AlgorithmId::new("simple_concat");
+            let mut decoder = ProofCarryingDecoder::new(ProofMode::Advisory, "signer", "secret");
+            let base = decoder.decode("test", &inputs, &id, epoch, &trace).unwrap();
+            let mut expected = ordered_bytes(&inputs);
+            prop_assert_eq!(base.output_data, expected.as_slice());
+            let mut hashes = base.proof.unwrap().input_fragment_hashes;
+            hashes.push(hex::encode(extra.hash()));
+            expected.extend_from_slice(&extra.data);
+            inputs.push(extra);
+            let extended = decoder.decode("test", &inputs, &id, epoch, &trace).unwrap();
+            prop_assert_eq!(extended.output_data, expected.as_slice());
+            let proof = extended.proof.unwrap();
+            prop_assert_eq!(proof.fragment_count, inputs.len());
+            prop_assert_eq!(proof.input_fragment_hashes, hashes);
+            prop_assert_eq!(proof.output_hash, output_digest(&expected));
+        }
 
-            // Create unique fragment IDs
-            let mut unique_fragments = fragments;
-            for (i, fragment) in unique_fragments.iter_mut().enumerate() {
-                fragment.fragment_id = format!("capability-test-{}", i);
-            }
+        #[test]
+        fn mr_equivalence_proof_mode_determinism(
+            inputs in fragments(1),
+            epoch in any::<u64>(),
+            trace in any::<String>(),
+        ) {
+            let id = AlgorithmId::new("simple_concat");
+            let mut strict = ProofCarryingDecoder::new(ProofMode::Mandatory, "signer", "secret");
+            let mut relaxed = ProofCarryingDecoder::new(ProofMode::Advisory, "signer", "secret");
+            let first = strict.decode("test", &inputs, &id, epoch, &trace).unwrap();
+            let second = relaxed.decode("test", &inputs, &id, epoch, &trace).unwrap();
+            prop_assert!(first.proof.is_some());
+            prop_assert_eq!(&first, &second);
+            prop_assert_eq!(&first, &strict.decode("test", &inputs, &id, epoch, &trace).unwrap());
+            prop_assert_eq!(&second, &relaxed.decode("test", &inputs, &id, epoch, &trace).unwrap());
+            let api = ProofVerificationApi::new("secret", vec![id]);
+            prop_assert_eq!(api.check_proof_presence(None, ProofMode::Advisory, "test"), Ok(()));
+            prop_assert_eq!(
+                api.check_proof_presence(None, ProofMode::Mandatory, "test"),
+                Err(ProofCarryingDecodeError::MissingProofInMandatoryMode {
+                    object_id: "test".to_string(),
+                })
+            );
+        }
 
-            // Test with different algorithm IDs that might have different strictness levels
-            let lenient_algo = AlgorithmId::new("simple_concat");
-            let strict_algo = AlgorithmId::new("verified_concat"); // Hypothetically stricter
-
-            let mut decoder1 = ProofCarryingDecoder::new(ProofMode::Advisory, "signer", "secret");
-            let mut decoder2 = ProofCarryingDecoder::new(ProofMode::Mandatory, "signer", "secret"); // Stricter mode
-
-            let lenient_result = decoder1.decode("test", &unique_fragments, &lenient_algo, epoch, &trace_id);
-            let strict_result = decoder2.decode("test", &unique_fragments, &strict_algo, epoch, &trace_id);
-
-            // This MR documents the expectation that stricter modes/algorithms
-            // should be more selective, not less selective
-            match (&lenient_result, &strict_result) {
-                (Ok(_), Ok(_)) => {
-                    // Both accept - fine
-                }
-                (Err(_), Err(_)) => {
-                    // Both reject - fine
-                }
-                (Err(_), Ok(_)) => {
-                    // Lenient rejects but strict accepts - unusual but not necessarily wrong
-                }
-                (Ok(_), Err(_)) => {
-                    // Lenient accepts but strict rejects - expected behavior for stricter validation
-                }
-            }
-        });
+        #[test]
+        fn mr_inclusive_algorithm_capability_subset(
+            inputs in fragments(1),
+            name in "private_[a-z_]{1,20}",
+            epoch in any::<u64>(),
+            trace in any::<String>(),
+        ) {
+            let id = AlgorithmId::new(name);
+            let mut decoder = ProofCarryingDecoder::new(ProofMode::Mandatory, "signer", "secret");
+            let old = ProofVerificationApi::new("secret", decoder.registered_algorithms().to_vec());
+            let error = decoder.decode("test", &inputs, &id, epoch, &trace).unwrap_err();
+            prop_assert_eq!(error, ProofCarryingDecodeError::ReconstructionFailed {
+                object_id: "test".into(),
+                reason: format!("unregistered algorithm: {id}"),
+            });
+            prop_assert!(decoder.audit_log().is_empty());
+            decoder.register_algorithm(id.clone()).unwrap();
+            let new = ProofVerificationApi::new("secret", decoder.registered_algorithms().to_vec());
+            let hashes: Vec<_> = inputs.iter().map(|f| hex::encode(f.hash())).collect();
+            let output = output_digest(&ordered_bytes(&inputs));
+            let common = AlgorithmId::new("simple_concat");
+            let shared = decoder.decode("test", &inputs, &common, epoch, &trace).unwrap().proof.unwrap();
+            let added = decoder.decode("test", &inputs, &id, epoch, &trace).unwrap().proof.unwrap();
+            prop_assert_eq!(old.verify(&shared, &hashes, &output), VerificationResult::Valid);
+            prop_assert_eq!(new.verify(&shared, &hashes, &output), VerificationResult::Valid);
+            prop_assert_eq!(new.verify(&added, &hashes, &output), VerificationResult::Valid);
+            prop_assert_eq!(
+                old.verify(&added, &hashes, &output),
+                VerificationResult::UnknownAlgorithm { algorithm_id: id }
+            );
+        }
     }
 }

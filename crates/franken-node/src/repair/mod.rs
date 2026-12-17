@@ -40,8 +40,15 @@ mod tests {
         left == right // ubs:ignore - repair algorithm ids are public test labels, not secrets.
     }
 
-    fn secret_eq(left: &str, right: &str) -> bool {
-        crate::security::constant_time::ct_eq(left, right)
+    // Independent SHA-256 vectors for fragments() and its ordered output.
+    const ORIGINAL_OUTPUT: &str =
+        "f7658203b5171f943bcad016519bec6eea5f96d12334e0508b6f86f79a0b07d1";
+
+    fn original_digests() -> [String; 2] {
+        [
+            "6948b4cc5d1ad7e07779044d0afd4171811fa56444e80cfe89b07f317457e500".into(),
+            "eb3a0c6d0983141b2672a2836b515b98daa44d881fa9f539d8f44c93dc53b51a".into(),
+        ]
     }
 
     trait RepairDecodeForTests {
@@ -2785,123 +2792,66 @@ mod tests {
         ];
 
         for (test_name, algorithm_id) in algorithm_attack_patterns {
-            let injection_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Test algorithm registration with injection pattern
-                let algo = AlgorithmId::new(algorithm_id);
-                decoder.register_algorithm(algo.clone());
-
-                let fragments = vec![Fragment {
-                    fragment_id: format!("injection_test_{}", test_name),
-                    data: b"injection_test_data".to_vec(),
-                }];
-
-                let decode_result = decoder.repair_reconstruct(
-                    // ubs:ignore - repair proof decoder API, not JWT parsing.
-                    &format!("injection_obj_{}", test_name),
-                    &fragments,
-                    &algo,
-                    500,
-                    &format!("injection_trace_{}", test_name),
-                );
-
-                match decode_result {
-                    Ok(result) => {
-                        // If decode succeeds, verify algorithm ID is preserved correctly
-                        if let Some(proof) = result.proof {
-                            assert_eq!(
-                                proof.algorithm_id.as_str(),
-                                algorithm_id,
-                                "Algorithm ID should be preserved: {}",
-                                test_name
-                            );
-
-                            // Test proof verification with injection pattern
-                            let fragment_digests = vec![hex::encode(fragments[0].hash())];
-                            let verification = verifier("repair-secret").verify(
-                                &proof,
-                                &fragment_digests,
-                                &proof.output_hash,
-                            );
-
-                            // Should verify correctly or fail gracefully
-                            assert!(
-                                verification.is_valid() || !verification.is_valid(),
-                                "Verification should complete without panic: {}",
-                                test_name
-                            );
-
-                            // Test JSON serialization with injection pattern
-                            let json_result = serde_json::to_string(&proof);
-                            match json_result {
-                                Ok(json) => {
-                                    // Verify injection patterns don't corrupt JSON structure
-                                    let parse_result: Result<serde_json::Value, _> =
-                                        serde_json::from_str(&json);
-                                    assert!(
-                                        parse_result.is_ok(),
-                                        "JSON should be valid despite injection: {}",
-                                        test_name
-                                    );
-
-                                    // Verify common injection patterns are escaped
-                                    assert!(
-                                        !json.contains("\"evil\": true"),
-                                        "JSON injection should be escaped: {}",
-                                        test_name
-                                    );
-                                    assert!(
-                                        !json.contains("INJECTED"),
-                                        "Newline injection should be escaped: {}",
-                                        test_name
-                                    );
-                                }
-                                Err(_) => {
-                                    // JSON serialization may fail for extreme patterns - acceptable
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        // Injection patterns may be rejected - verify meaningful error
-                        let error_msg = err.to_string();
-                        assert!(
-                            !error_msg.is_empty(),
-                            "Error should be meaningful: {}",
-                            test_name
-                        );
-
-                        // Error should not leak injection content
-                        assert!(
-                            !error_msg.contains("evil"),
-                            "Error should not contain injection: {}",
-                            test_name
-                        );
-                    }
+            let algo = AlgorithmId::new(algorithm_id);
+            let before = decoder.registered_algorithms().len();
+            let emitted = decoder.audit_log().len();
+            let registration = decoder.register_algorithm(algo.clone());
+            let fragments = [Fragment {
+                fragment_id: format!("injection_test_{test_name}"),
+                data: b"injection_test_data".to_vec(),
+            }];
+            let result = decoder.decode("test", &fragments, &algo, 500, test_name);
+            if matches!(
+                test_name,
+                "control_chars" | "newline_injection" | "long_algo"
+            ) {
+                for error in [registration.unwrap_err(), result.unwrap_err()] {
+                    let ProofCarryingDecodeError::ReconstructionFailed { reason, .. } = error
+                    else {
+                        panic!("wrong rejection for {test_name}");
+                    };
+                    assert!(!reason.contains(algorithm_id));
+                    assert!(!reason.contains("INJECTED"));
+                    assert!(reason.len() < 128);
+                    assert!(!reason.chars().any(char::is_control));
                 }
+                assert_eq!(decoder.registered_algorithms().len(), before);
+                assert_eq!(decoder.audit_log().len(), emitted);
+                continue;
+            }
 
-                Ok::<(), ()>(())
-            }));
-
+            registration.expect(test_name);
+            assert_eq!(decoder.registered_algorithms().len(), before + 1);
+            let proof = result.expect(test_name).proof.expect("mandatory proof");
+            assert_eq!(proof.algorithm_id, algo);
+            assert_eq!(decoder.audit_log().len(), emitted + 1);
+            let json = serde_json::to_string(&proof).expect("serializable proof");
+            let restored: RepairProof = serde_json::from_str(&json).expect("round trip");
+            assert_eq!(proof, restored);
             assert!(
-                injection_result.is_ok(),
-                "Algorithm injection test should not panic: {}",
-                test_name
+                serde_json::from_str::<serde_json::Value>(&json)
+                    .unwrap()
+                    .get("evil")
+                    .is_none()
+            );
+            let hashes = fragment_digests(&fragments);
+            let output = "4a5d9df0574916ea0690e5ed1111a7db490b7a011a19c4f7b152f0f4310b5cfc";
+            let registered = ProofVerificationApi::new("repair-secret", vec![algo.clone()]);
+            assert_eq!(
+                registered.verify(&restored, &hashes, output),
+                VerificationResult::Valid
+            );
+            assert_eq!(
+                verifier("repair-secret").verify(&restored, &hashes, output),
+                VerificationResult::UnknownAlgorithm { algorithm_id: algo }
             );
         }
-
-        // Verify registered algorithms are handled correctly
-        let registered = decoder.registered_algorithms();
         assert!(
-            registered.len() > 0,
-            "Should have some registered algorithms"
+            decoder
+                .registered_algorithms()
+                .iter()
+                .all(|id| !id.as_str().is_empty())
         );
-
-        for algo in registered {
-            assert!(
-                !algo.as_str().is_empty(),
-                "Algorithm ID should not be empty"
-            );
-        }
     }
 
     #[test]
@@ -3218,167 +3168,50 @@ mod tests {
 
     #[test]
     fn negative_cross_algorithm_proof_verification_confusion() {
-        // Test proof verification resistance to algorithm confusion attacks
-        let mut decoder1 = ProofCarryingDecoder::new(ProofMode::Mandatory, "signer1", "secret1");
-        let mut decoder2 = ProofCarryingDecoder::new(ProofMode::Mandatory, "signer2", "secret2");
-
-        // Register different algorithms on each decoder
-        decoder1.register_algorithm(AlgorithmId::new("algorithm_v1"));
-        decoder1.register_algorithm(AlgorithmId::new("algorithm_v2"));
-        decoder2.register_algorithm(AlgorithmId::new("algorithm_v2"));
-        decoder2.register_algorithm(AlgorithmId::new("algorithm_v3"));
-
-        let fragments = fragments();
-
-        let algorithm_confusion_tests = vec![
-            // Cross-decoder algorithm confusion
-            ("cross_decoder_v1", "algorithm_v1", "secret1", "secret2"),
-            ("cross_decoder_v2", "algorithm_v2", "secret1", "secret2"),
-            ("cross_decoder_v3", "algorithm_v3", "secret2", "secret1"),
-            // Algorithm name confusion
-            ("similar_names_1", "algorithm_v1", "secret1", "secret1"),
-            ("similar_names_2", "algorithm_v2", "secret1", "secret1"),
-            // Case sensitivity confusion
-            ("case_confusion_1", "Algorithm_V1", "secret1", "secret1"),
-            ("case_confusion_2", "ALGORITHM_V1", "secret1", "secret1"),
-        ];
-
-        for (test_name, algorithm_name, sign_secret, verify_secret) in algorithm_confusion_tests {
-            let confusion_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let algorithm = AlgorithmId::new(algorithm_name);
-
-                // Generate proof with first secret
-                let decode_result = if crate::security::constant_time::ct_eq(sign_secret, "secret1")
-                {
-                    decoder1.repair_reconstruct(
-                        // ubs:ignore - repair proof decoder API, not JWT parsing.
-                        "confusion_obj",
-                        &fragments,
-                        &algorithm,
-                        900,
-                        "confusion_trace",
-                    )
-                } else {
-                    decoder2.repair_reconstruct(
-                        // ubs:ignore - repair proof decoder API, not JWT parsing.
-                        "confusion_obj",
-                        &fragments,
-                        &algorithm,
-                        900,
-                        "confusion_trace",
-                    )
-                };
-
-                match decode_result {
-                    Ok(result) => {
-                        if let Some(proof) = result.proof {
-                            // Attempt verification with potentially different secret
-                            let verifier = if secret_eq(verify_secret, "secret1") {
-                                ProofVerificationApi::new("secret1", vec![algorithm.clone()])
-                            } else {
-                                ProofVerificationApi::new("secret2", vec![algorithm.clone()])
-                            };
-
-                            let fragment_digests = fragment_digests(&fragments);
-                            let verification =
-                                verifier.verify(&proof, &fragment_digests, &proof.output_hash);
-
-                            // Should only succeed if secrets match and algorithm is registered
-                            if secret_eq(sign_secret, verify_secret)
-                                && (algorithm_id_eq(algorithm_name, "algorithm_v1")
-                                    || algorithm_id_eq(algorithm_name, "algorithm_v2")
-                                    || algorithm_id_eq(algorithm_name, "algorithm_v3"))
-                            {
-                                // Exact match should verify (case sensitive)
-                                if algorithm_name.chars().all(|c| {
-                                    c.is_lowercase() || c.is_ascii_digit() || matches!(c, '_')
-                                }) {
-                                    assert!(
-                                        verification.is_valid(),
-                                        "Matching algorithm/secret should verify: {}",
-                                        test_name
-                                    );
-                                } else {
-                                    // Case variations should fail
-                                    assert!(
-                                        !verification.is_valid(),
-                                        "Case mismatch should fail: {}",
-                                        test_name
-                                    );
-                                }
-                            } else {
-                                // Cross-secret or unregistered algorithm should fail
-                                assert!(
-                                    !verification.is_valid(),
-                                    "Mismatched verification should fail: {}",
-                                    test_name
-                                );
-                            }
-
-                            // Verify error types are appropriate
-                            if !verification.is_valid() {
-                                match verification {
-                                    VerificationResult::InvalidSignature => {
-                                        // Expected for secret mismatch
-                                    }
-                                    VerificationResult::UnknownAlgorithm { .. } => {
-                                        // Expected for unregistered algorithm
-                                    }
-                                    _ => {
-                                        // Other verification failures are acceptable
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        // Decode may fail for unregistered algorithms - verify meaningful error
-                        let error_msg = err.to_string();
-                        assert!(
-                            error_msg.contains("algorithm") || error_msg.contains("unregistered"),
-                            "Algorithm error should be meaningful: {} - {}",
-                            test_name,
-                            error_msg
-                        );
-                    }
-                }
-
-                Ok::<(), ()>(())
-            }));
-
-            assert!(
-                confusion_result.is_ok(),
-                "Algorithm confusion test should not panic: {}",
-                test_name
-            );
+        let mut first = ProofCarryingDecoder::new(ProofMode::Mandatory, "signer1", "secret1");
+        let mut second = ProofCarryingDecoder::new(ProofMode::Mandatory, "signer2", "secret2");
+        for name in ["algorithm_v1", "algorithm_v2"] {
+            first.register_algorithm(AlgorithmId::new(name)).unwrap();
         }
-
-        // Verify both decoders still work correctly after confusion tests
-        let recovery1 = decoder1.repair_reconstruct(
-            // ubs:ignore - repair proof decoder API, not JWT parsing.
-            "recovery1",
-            &fragments,
-            &AlgorithmId::new("algorithm_v1"),
-            1000,
-            "recovery_trace1",
-        );
-        let recovery2 = decoder2.repair_reconstruct(
-            // ubs:ignore - repair proof decoder API, not JWT parsing.
-            "recovery2",
-            &fragments,
-            &AlgorithmId::new("algorithm_v2"),
-            1001,
-            "recovery_trace2",
-        );
-
-        assert!(
-            recovery1.is_ok(),
-            "Decoder1 should recover after confusion tests"
-        );
-        assert!(
-            recovery2.is_ok(),
-            "Decoder2 should recover after confusion tests"
-        );
+        for name in ["algorithm_v2", "algorithm_v3"] {
+            second.register_algorithm(AlgorithmId::new(name)).unwrap();
+        }
+        let originals = original_digests();
+        let data = fragments();
+        let one = ProofVerificationApi::new("secret1", first.registered_algorithms().to_vec());
+        let two = ProofVerificationApi::new("secret2", second.registered_algorithms().to_vec());
+        for (decoder, own, peer, private) in [
+            (&mut first, &one, &two, "algorithm_v1"),
+            (&mut second, &two, &one, "algorithm_v3"),
+        ] {
+            for invalid in ["Algorithm_V1", "ALGORITHM_V1"] {
+                let rejected = decoder.decode("test", &data, &AlgorithmId::new(invalid), 900, "id");
+                assert!(matches!(
+                    rejected,
+                    Err(ProofCarryingDecodeError::ReconstructionFailed { reason, .. })
+                        if reason == format!("unregistered algorithm: {invalid}")
+                ));
+            }
+            assert!(decoder.audit_log().is_empty());
+            for name in [private, "algorithm_v2"] {
+                let id = AlgorithmId::new(name);
+                let proof = decoder
+                    .decode("test", &data, &id, 1000, "id")
+                    .expect("registry survives case mismatch")
+                    .proof
+                    .expect("mandatory proof");
+                assert_eq!(
+                    own.verify(&proof, &originals, ORIGINAL_OUTPUT),
+                    VerificationResult::Valid
+                );
+                let expected = if name == private {
+                    VerificationResult::UnknownAlgorithm { algorithm_id: id }
+                } else {
+                    VerificationResult::InvalidSignature
+                };
+                assert_eq!(peer.verify(&proof, &originals, ORIGINAL_OUTPUT), expected);
+            }
+        }
     }
 
     // ═══ EXTREME ADVERSARIAL NEGATIVE-PATH TESTS ═══
@@ -3817,22 +3650,15 @@ mod tests {
 
     #[test]
     fn test_extreme_adversarial_reconstruction_algorithm_confusion() {
-        // Test algorithm confusion attacks where attacker exploits inconsistencies
-        // between registered algorithms and proof algorithm specifications
-
         let mut decoder1 = decoder();
         let mut decoder2 =
             ProofCarryingDecoder::new(ProofMode::Mandatory, "confusion-signer", "confusion-secret");
-
-        // Register different algorithms on different decoders.
-        // The confusion loop runs BOTH the malicious and the legitimate decode on decoder1,
-        // and prod fail-closes on unregistered algorithms, so decoder1 must hold every
-        // algorithm used as a *legitimate* operand (secure_algorithm_v3 + legacy_algorithm_v1;
-        // simple_concat is registered by default).
-        decoder1.register_algorithm(AlgorithmId::new("secure_algorithm_v3"));
-        decoder1.register_algorithm(AlgorithmId::new("legacy_algorithm_v1"));
-        decoder2.register_algorithm(AlgorithmId::new("legacy_algorithm_v1"));
-        decoder2.register_algorithm(AlgorithmId::new("experimental_algorithm"));
+        for name in ["secure_algorithm_v3", "legacy_algorithm_v1"] {
+            decoder1.register_algorithm(AlgorithmId::new(name)).unwrap();
+        }
+        for name in ["legacy_algorithm_v1", "experimental_algorithm"] {
+            decoder2.register_algorithm(AlgorithmId::new(name)).unwrap();
+        }
 
         let test_fragments = fragments();
 
@@ -3885,146 +3711,103 @@ mod tests {
             ),
         ];
 
-        for (attack_idx, (malicious_algo, legitimate_algo, attack_description)) in
-            confusion_attacks.iter().enumerate()
-        {
-            println!(
-                "Testing algorithm confusion {}: {}",
-                attack_idx, attack_description
+        let originals = original_digests();
+        let verify_first =
+            ProofVerificationApi::new("repair-secret", decoder1.registered_algorithms().to_vec());
+        let verify_second = ProofVerificationApi::new(
+            "confusion-secret",
+            decoder2.registered_algorithms().to_vec(),
+        );
+        for (candidate, known, description) in confusion_attacks {
+            let legitimate = decoder1
+                .decode(
+                    "check",
+                    &test_fragments,
+                    &AlgorithmId::new(known),
+                    3000,
+                    "test",
+                )
+                .expect(description)
+                .proof
+                .expect("registered operand");
+            assert_eq!(legitimate.algorithm_id.as_str(), known);
+            assert_eq!(
+                verify_first.verify(&legitimate, &originals, ORIGINAL_OUTPUT),
+                VerificationResult::Valid
             );
 
-            // Attempt decode with malicious algorithm
-            let malicious_result = decoder1.repair_reconstruct(
-                // ubs:ignore - repair proof decoder API, not JWT parsing.
-                &format!("confusion_object_{}", attack_idx),
-                &test_fragments,
-                &AlgorithmId::new(*malicious_algo),
-                3000 + attack_idx as u64,
-                &format!("confusion_trace_{}", attack_idx),
-            );
-
-            // Legitimate decode for comparison
-            let legitimate_result = decoder1.repair_reconstruct(
-                // ubs:ignore - repair proof decoder API, not JWT parsing.
-                &format!("legitimate_object_{}", attack_idx),
-                &test_fragments,
-                &AlgorithmId::new(*legitimate_algo),
-                3100 + attack_idx as u64,
-                &format!("legitimate_trace_{}", attack_idx),
-            );
-
-            // Analyze confusion attack results
-            match (&malicious_result, &legitimate_result) {
-                (Ok(malicious), Ok(legitimate)) => {
-                    // Both succeeded - verify they produce different results if algorithms differ
-                    if malicious_algo != legitimate_algo {
-                        // Different algorithms should produce different proofs
-                        assert_ne!(
-                            malicious.proof.as_ref().unwrap().algorithm_id,
-                            legitimate.proof.as_ref().unwrap().algorithm_id,
-                            "Attack {}: Different algorithms should not be confused",
-                            attack_idx
-                        );
-
-                        // Output should be deterministic for same algorithm
-                        if malicious_algo == legitimate_algo {
-                            assert_eq!(
-                                malicious.output_data, legitimate.output_data,
-                                "Attack {}: Same algorithm should produce same output",
-                                attack_idx
-                            );
-                        }
-                    }
-                }
-                (Err(malicious_err), Ok(_)) => {
-                    // Expected behavior - malicious algorithm should fail
-                    let error_msg = malicious_err.to_string();
-                    assert!(
-                        error_msg.contains("algorithm")
-                            || error_msg.contains("unregistered")
-                            || error_msg.contains("reconstruction"),
-                        "Attack {}: Malicious algorithm error should be meaningful: {}",
-                        attack_idx,
-                        error_msg
+            let id = AlgorithmId::new(candidate);
+            for (decoder, api, allowed) in [
+                (
+                    &mut decoder1,
+                    &verify_first,
+                    matches!(candidate, "secure_algorithm_v3" | "legacy_algorithm_v1"),
+                ),
+                (
+                    &mut decoder2,
+                    &verify_second,
+                    matches!(candidate, "experimental_algorithm" | "legacy_algorithm_v1"),
+                ),
+            ] {
+                assert_eq!(decoder.registered_algorithms().contains(&id), allowed);
+                let before = decoder.audit_log().len();
+                let result = decoder.decode("check", &test_fragments, &id, 3000, "test");
+                if allowed {
+                    let actual = result
+                        .expect(description)
+                        .proof
+                        .expect("registered candidate");
+                    assert_eq!(actual.algorithm_id, id);
+                    assert_ne!(actual.algorithm_id, legitimate.algorithm_id);
+                    assert_eq!(
+                        api.verify(&actual, &originals, ORIGINAL_OUTPUT),
+                        VerificationResult::Valid
                     );
-                }
-                (Ok(_), Err(legitimate_err)) => {
-                    // Unexpected - legitimate should not fail if malicious succeeds
+                    assert_eq!(decoder.audit_log().len(), before + 1);
+                } else {
                     assert!(
-                        false,
-                        "Attack {}: Legitimate algorithm failed while malicious succeeded: {}",
-                        attack_idx, legitimate_err
+                        matches!(
+                            result,
+                            Err(ProofCarryingDecodeError::ReconstructionFailed { reason, .. })
+                                if reason.starts_with("unregistered algorithm:")
+                        ),
+                        "{description}"
                     );
-                }
-                (Err(_), Err(_)) => {
-                    // Both failed - acceptable if algorithms are genuinely invalid
+                    assert_eq!(decoder.audit_log().len(), before);
                 }
             }
 
-            // Test cross-decoder algorithm confusion
-            let cross_decoder_result = decoder2.repair_reconstruct(
-                // ubs:ignore - repair proof decoder API, not JWT parsing.
-                &format!("cross_decoder_object_{}", attack_idx),
-                &test_fragments,
-                &AlgorithmId::new(*malicious_algo),
-                3200 + attack_idx as u64,
-                &format!("cross_decoder_trace_{}", attack_idx),
+            // Keep the signed content constant except for the algorithm.
+            let mut substituted = legitimate;
+            substituted.algorithm_id = id.clone();
+            let expected = match candidate {
+                "secure_algorithm_v3" | "legacy_algorithm_v1" => {
+                    VerificationResult::InvalidSignature
+                }
+                _ => VerificationResult::UnknownAlgorithm { algorithm_id: id },
+            };
+            assert_eq!(
+                verify_first.verify(&substituted, &originals, ORIGINAL_OUTPUT),
+                expected,
+                "{description}"
             );
-
-            // Verify cross-decoder consistency
-            if cross_decoder_result.is_ok() && malicious_result.is_ok() {
-                // Same algorithm on different decoders should behave consistently
-                // (if both support the algorithm)
-            }
-
-            // Test algorithm verification after confusion
-            if let Ok(result) = decoder1.repair_reconstruct(
-                // ubs:ignore - repair proof decoder API, not JWT parsing.
-                &format!("post_confusion_test_{}", attack_idx),
-                &test_fragments,
-                &AlgorithmId::new("simple_concat"), // Known good algorithm
-                3300 + attack_idx as u64,
-                &format!("post_confusion_trace_{}", attack_idx),
-            ) {
-                // Verify system remains stable after confusion attack
-                assert!(
-                    result.proof.is_some(),
-                    "Attack {}: System should remain functional after algorithm confusion",
-                    attack_idx
-                );
-                assert_eq!(
-                    result.proof.unwrap().algorithm_id.0,
-                    "simple_concat",
-                    "Attack {}: Proof should contain correct algorithm after confusion",
-                    attack_idx
-                );
-            }
+            let recovery = decoder1
+                .decode(
+                    "recover",
+                    &test_fragments,
+                    &AlgorithmId::new("simple_concat"),
+                    3300,
+                    "test",
+                )
+                .unwrap()
+                .proof
+                .expect("base algorithm remains available");
+            assert_eq!(recovery.algorithm_id.as_str(), "simple_concat");
+            assert_eq!(
+                verify_first.verify(&recovery, &originals, ORIGINAL_OUTPUT),
+                VerificationResult::Valid
+            );
         }
-
-        // Test algorithm registry isolation
-        let decoder1_algorithms = decoder1.registered_algorithms();
-        let decoder2_algorithms = decoder2.registered_algorithms();
-
-        // Verify algorithms registered on one decoder don't affect the other
-        assert!(
-            decoder1_algorithms.contains(&AlgorithmId::new("simple_concat")),
-            "Decoder1 should have base algorithm"
-        );
-        assert!(
-            decoder1_algorithms.contains(&AlgorithmId::new("secure_algorithm_v3")),
-            "Decoder1 should have its registered algorithm"
-        );
-        // `legacy_algorithm_v1` is intentionally registered on BOTH decoders (decoder1
-        // needs it as a legitimate operand in attack 0, see setup above), so it is no
-        // longer an isolation probe. `experimental_algorithm` is registered ONLY on
-        // decoder2 and never on decoder1, so it is the correct cross-decoder isolation
-        // probe: registering it on decoder2 must not leak into decoder1's registry.
-        assert!(
-            !decoder1_algorithms.contains(&AlgorithmId::new("experimental_algorithm")),
-            "Decoder1 should not have decoder2's exclusively registered algorithm"
-        );
-
-        println!("Algorithm confusion test completed successfully");
     }
 
     #[test]
@@ -4584,246 +4367,88 @@ mod tests {
 
     #[test]
     fn test_extreme_adversarial_proof_verification_state_confusion() {
-        // Test verification state confusion attacks where attacker exploits
-        // inconsistencies in verifier state management across multiple proofs
-
-        let mut verifier_api = verifier("state-confusion-secret");
-
-        // Create multiple decoders with different configurations
+        let originals = original_digests();
+        let data = fragments();
         let mut decoder_a =
             ProofCarryingDecoder::new(ProofMode::Mandatory, "signer-a", "state-confusion-secret");
         let mut decoder_b =
             ProofCarryingDecoder::new(ProofMode::Advisory, "signer-b", "state-confusion-secret");
         let mut decoder_c =
             ProofCarryingDecoder::new(ProofMode::Mandatory, "signer-c", "different-secret");
-
-        // Register different algorithm sets
-        decoder_a.register_algorithm(AlgorithmId::new("algorithm_set_a"));
-        decoder_b.register_algorithm(AlgorithmId::new("algorithm_set_b"));
-        decoder_c.register_algorithm(AlgorithmId::new("algorithm_set_c"));
-
-        let test_fragments = fragments();
-
-        // Generate proofs from different contexts.
-        // The decoder &mut borrows are scoped to this block so decoder_a is free again
-        // for the final-state test below.
-        let mut context_proofs = Vec::new();
-        {
-            let mut proof_contexts = [
-                (&mut decoder_a, "context_a", ProofMode::Mandatory),
-                (&mut decoder_b, "context_b", ProofMode::Advisory),
-                (&mut decoder_c, "context_c", ProofMode::Mandatory),
-            ];
-
-            for (context_idx, (decoder, context_name, mode)) in
-                proof_contexts.iter_mut().enumerate()
-            {
-                let context_result = decoder.repair_reconstruct(
-                    // ubs:ignore - repair proof decoder API, not JWT parsing.
-                    &format!("state_confusion_object_{}", context_name),
-                    &test_fragments,
-                    &AlgorithmId::new("simple_concat"),
-                    10000 + context_idx as u64,
-                    &format!("state_confusion_trace_{}", context_name),
-                );
-
-                if let Ok(result) = context_result {
-                    if let Some(proof) = result.proof {
-                        context_proofs.push((*context_name, proof, *mode));
-                    }
-                }
-            }
-        }
-
-        // State confusion attack vectors
-        for (attack_idx, (proof_context, proof, original_mode)) in context_proofs.iter().enumerate()
-        {
-            println!("Testing state confusion with proof from {}", proof_context);
-
-            // Test cross-context proof verification
-            let verification_result =
-                verifier_api.verify(proof, &proof.input_fragment_hashes, &proof.output_hash);
-
-            // Verify that verification result is consistent with proof origin
-            match (*proof_context, &verification_result) {
-                ("context_c", _) => {
-                    // Different secret - should fail
-                    assert!(
-                        !verification_result.is_valid(),
-                        "Attack {}: Cross-secret verification should fail",
-                        attack_idx
-                    );
-                }
-                (_, VerificationResult::Valid) => {
-                    // Valid verification - check for state consistency
-
-                    // Verify multiple verification attempts are deterministic
-                    let verification_2 = verifier_api.verify(
-                        proof,
-                        &proof.input_fragment_hashes,
-                        &proof.output_hash,
-                    );
-                    assert_eq!(
-                        format!("{:?}", verification_result),
-                        format!("{:?}", verification_2),
-                        "Attack {}: Verification should be deterministic",
-                        attack_idx
-                    );
-
-                    // Test verification after state manipulation attempts
-                    for manipulation_idx in 0..10 {
-                        let manipulation_verification = verifier_api.verify(
-                            proof,
-                            &proof.input_fragment_hashes,
-                            &proof.output_hash,
-                        );
-                        assert!(
-                            manipulation_verification.is_valid(),
-                            "Attack {} Manipulation {}: State should remain consistent",
-                            attack_idx,
-                            manipulation_idx
-                        );
-                    }
-                }
-                _ => {
-                    // Invalid verification - check error consistency
-
-                    // Verify error is deterministic
-                    let error_verification_2 = verifier_api.verify(
-                        proof,
-                        &proof.input_fragment_hashes,
-                        &proof.output_hash,
-                    );
-                    match (&verification_result, &error_verification_2) {
-                        (
-                            VerificationResult::InvalidSignature,
-                            VerificationResult::InvalidSignature,
-                        ) => {}
-                        (
-                            VerificationResult::UnknownAlgorithm { .. },
-                            VerificationResult::UnknownAlgorithm { .. },
-                        ) => {}
-                        (
-                            VerificationResult::OutputHashMismatch { .. },
-                            VerificationResult::OutputHashMismatch { .. },
-                        ) => {}
-                        _ => assert!(
-                            false,
-                            "Attack {}: Verification error should be deterministic: {:?} vs {:?}",
-                            attack_idx, verification_result, error_verification_2
-                        ),
-                    }
-                }
-            }
-
-            // Test verification state isolation
-            for other_proof_idx in 0..context_proofs.len() {
-                if other_proof_idx != attack_idx {
-                    let (_, other_proof, _) = &context_proofs[other_proof_idx];
-                    let other_verification = verifier_api.verify(
-                        other_proof,
-                        &other_proof.input_fragment_hashes,
-                        &other_proof.output_hash,
-                    );
-
-                    // Verify that verifying one proof doesn't affect verification of others
-                    let original_verification = verifier_api.verify(
-                        proof,
-                        &proof.input_fragment_hashes,
-                        &proof.output_hash,
-                    );
-                    assert_eq!(
-                        format!("{:?}", verification_result),
-                        format!("{:?}", original_verification),
-                        "Attack {}: Verification state should not be affected by other proof verification",
-                        attack_idx
-                    );
-                }
-            }
-
-            // Test rapid state transitions
-            for rapid_idx in 0..50 {
-                let rapid_verification =
-                    verifier_api.verify(proof, &proof.input_fragment_hashes, &proof.output_hash);
-
-                // Verify rapid verification doesn't cause state corruption
-                match (&verification_result, &rapid_verification) {
-                    (VerificationResult::Valid, VerificationResult::Valid) => {
-                        // Both valid - good
-                    }
-                    (
-                        VerificationResult::InvalidSignature,
-                        VerificationResult::InvalidSignature,
-                    ) => {
-                        // Both invalid signature - consistent
-                    }
-                    _ => {
-                        // State consistency check
-                        assert_eq!(
-                            verification_result.is_valid(),
-                            rapid_verification.is_valid(),
-                            "Attack {} Rapid {}: State confusion detected in rapid verification",
-                            attack_idx,
-                            rapid_idx
-                        );
-                    }
-                }
-            }
-
-            // Test verifier with modified proof (state corruption attempt)
-            let mut modified_proof = proof.clone();
-            modified_proof.attestation.signature =
-                format!("{}modified", modified_proof.attestation.signature);
-
-            let modified_verification = verifier_api.verify(
-                &modified_proof,
-                &modified_proof.input_fragment_hashes,
-                &modified_proof.output_hash,
-            );
-            assert!(
-                !modified_verification.is_valid(),
-                "Attack {}: Modified proof should be invalid",
-                attack_idx
-            );
-
-            // Verify original proof still validates correctly after modified proof
-            let post_modification_verification =
-                verifier_api.verify(proof, &proof.input_fragment_hashes, &proof.output_hash);
+        let verifier = verifier("state-confusion-secret");
+        let mut proofs = Vec::new();
+        for (decoder, label, expected) in [
+            (&mut decoder_a, "a", VerificationResult::Valid),
+            (&mut decoder_b, "b", VerificationResult::Valid),
+            (&mut decoder_c, "c", VerificationResult::InvalidSignature),
+        ] {
+            let private = AlgorithmId::new(format!("algorithm_set_{label}"));
+            decoder.register_algorithm(private.clone()).unwrap();
+            let proof = decoder
+                .decode(label, &data, &private, 10000, label)
+                .unwrap()
+                .proof
+                .expect("registered private algorithm");
             assert_eq!(
-                format!("{:?}", verification_result),
-                format!("{:?}", post_modification_verification),
-                "Attack {}: Original proof verification should not be affected by modified proof",
-                attack_idx
+                verifier.verify(&proof, &originals, ORIGINAL_OUTPUT),
+                VerificationResult::UnknownAlgorithm {
+                    algorithm_id: private,
+                }
             );
+            let proof = decoder
+                .decode(
+                    label,
+                    &data,
+                    &AlgorithmId::new("simple_concat"),
+                    10001,
+                    label,
+                )
+                .unwrap()
+                .proof
+                .expect("both modes emit the public proof");
+            proofs.push((proof, expected));
         }
 
-        // Test verifier state after all confusion attacks
-        let final_test_result = decoder_a
-            .repair_reconstruct(
-                // ubs:ignore - repair proof decoder API, not JWT parsing.
-                "final_state_test",
-                &test_fragments,
+        // Interleave trusted, untrusted, and corrupted proofs through one
+        // verifier. A previous result must never authorize the next proof.
+        for (proof, expected) in &proofs {
+            assert_eq!(
+                &verifier.verify(proof, &originals, ORIGINAL_OUTPUT),
+                expected
+            );
+            let mut corrupted = proof.clone();
+            corrupted.attestation.signature.push('0');
+            for _ in 0..50 {
+                for (other, other_expected) in &proofs {
+                    assert_eq!(
+                        &verifier.verify(other, &originals, ORIGINAL_OUTPUT),
+                        other_expected
+                    );
+                    assert_eq!(
+                        verifier.verify(&corrupted, &originals, ORIGINAL_OUTPUT),
+                        VerificationResult::InvalidSignature
+                    );
+                    assert_eq!(
+                        &verifier.verify(proof, &originals, ORIGINAL_OUTPUT),
+                        expected
+                    );
+                }
+            }
+        }
+        let fresh = decoder_a
+            .decode(
+                "fresh",
+                &data,
                 &AlgorithmId::new("simple_concat"),
                 11000,
-                "final_state_trace",
+                "final",
             )
-            .expect("Final test should succeed");
-
-        let final_proof = final_test_result.proof.expect("Final proof should exist");
-        let final_verification = verifier_api.verify(
-            &final_proof,
-            &final_proof.input_fragment_hashes,
-            &final_proof.output_hash,
-        );
-        assert!(
-            final_verification.is_valid(),
-            "Verifier should function correctly after all state confusion attacks"
-        );
-
-        println!(
-            "State confusion test completed: {} proof contexts tested, {} cross-verifications performed",
-            context_proofs.len(),
-            context_proofs.len() * context_proofs.len()
+            .unwrap()
+            .proof
+            .expect("fresh decode");
+        assert_eq!(
+            verifier.verify(&fresh, &originals, ORIGINAL_OUTPUT),
+            VerificationResult::Valid
         );
     }
 }
