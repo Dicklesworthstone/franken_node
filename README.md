@@ -6585,6 +6585,20 @@ The profile string is canonicalized at load time and recorded in every
 decision receipt; replays under a different profile produce a
 counterfactual diff, not a bug.
 
+#### Read a policy file through a file handle
+
+On Unix the native worker accepts numeric `O_RDONLY` in
+`node:fs/promises.open` under file-read permission. A caller can combine it
+with `O_NONBLOCK` and `O_NOCTTY`. The worker opens a regular file beneath
+the project root, checks protected paths, and records the open, metadata,
+reads and close separately. The handle can’t change file contents, mode
+or timestamps, even inside a writable output directory. The JavaScript
+verifier uses this path to read bounded signed-session policies.
+
+Other numeric flag combinations don’t qualify for this read path.
+String-mode opens and synchronous descriptor operations keep their
+existing permission checks and replay records.
+
 #### Write one result beside the input
 
 Suppose a build reads `input.json` and produces `result.json` beside it.

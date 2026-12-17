@@ -741,7 +741,7 @@ impl<P: HostIoProvider> FlowGatedHostIo<P> {
         };
         match (operation, response) {
             (
-                FsOperation::Open,
+                FsOperation::Open | FsOperation::OpenRead,
                 HostIoResponse::FsMeta {
                     result: FsMetaResult::Unsigned(fd),
                 },
@@ -776,7 +776,7 @@ impl<P: HostIoProvider> FlowGatedHostIo<P> {
                 }
             }
             (
-                FsOperation::CloseFd,
+                FsOperation::CloseFd | FsOperation::CloseReadFd,
                 HostIoResponse::FsMeta {
                     result: FsMetaResult::Unit,
                 },
@@ -1025,7 +1025,11 @@ impl<P: HostIoProvider> FlowGatedHostIo<P> {
             }),
             HostIoRequest::FsMeta {
                 operation:
-                    operation @ (FsOperation::Open | FsOperation::ReadFd | FsOperation::CloseFd),
+                    operation @ (FsOperation::Open
+                    | FsOperation::OpenRead
+                    | FsOperation::ReadFd
+                    | FsOperation::CloseFd
+                    | FsOperation::CloseReadFd),
                 path,
                 arguments,
                 ..

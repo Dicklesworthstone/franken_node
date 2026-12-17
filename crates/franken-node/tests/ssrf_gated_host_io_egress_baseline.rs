@@ -692,6 +692,39 @@ mod flow_gate_regressions {
     }
 
     #[test]
+    fn numeric_read_handles_keep_public_and_sensitive_sources_distinct_after_close() {
+        let root = tempfile::tempdir().expect("scratch root");
+        std::fs::write(root.path().join(".env"), b"private-policy-data").unwrap();
+        std::fs::write(root.path().join("input"), b"visible-policy-data").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = probe(root.path(), &calls);
+        let read = &[HostIoCapability::FsRead];
+        for (path, ignored, bytes) in [
+            ("input", ".env", b"visible-policy-data"),
+            (".env", "input", b"private-policy-data"),
+        ] {
+            let open = meta(FsOperation::OpenRead, path, vec!["flags=2304".into()]);
+            let HostIoResponse::FsMeta {
+                result: FsMetaResult::Unsigned(fd),
+            } = gate.perform(&open, read).unwrap()
+            else {
+                panic!("expected policy descriptor");
+            };
+            let close = meta(FsOperation::CloseReadFd, "", vec![format!("fd={fd}")]);
+            assert!(matches!(
+                gate.perform(&close, &[]),
+                Err(HostIoError::CapabilityMissing { .. })
+            ));
+            read_fd(&gate, fd, ignored, bytes);
+            gate.perform(&close, read).unwrap();
+        }
+        assert_probe_reached(&gate, &calls, &sinks(b"visible-policy-data")[0]);
+        for request in sinks(b"received private-policy-data in message") {
+            assert_flow_denied(&gate, &calls, &request);
+        }
+    }
+
+    #[test]
     fn failed_close_keeps_provenance_and_successful_close_keeps_observed_secrets() {
         let root = tempfile::tempdir().expect("scratch root");
         std::fs::write(root.path().join(".env"), b"descriptor-secret").expect("secret fixture");

@@ -702,6 +702,98 @@ try {
         assert not store.exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="descriptor-relative sandbox opens require Unix")
+def test_verifier_signed_session_reads_policy_without_write_permission(project_cli, tmp_path):
+    project, _, invoke = project_cli
+    initial = invoke("init", "--profile", "balanced", "--out-dir", ".")
+    binding = ROOT / "sdk/verifier/bindings/javascript/franken_verifier.mjs"
+    shutil.copyfile(binding, project / binding.name)
+    entry = project / "admit.mjs"
+    entry.write_text("""import { verifyArtifact, VerifierError, PROTOCOL } from './franken_verifier.mjs';
+import { readFileSync } from 'node:fs';
+const input = readFileSync('incident.json');
+try {
+    await verifyArtifact(input, 'invalid', {
+        format: 'signed-session', trustedSessionPolicyPath: 'policy.json',
+    });
+    throw new Error('unsigned incident accepted');
+} catch (error) {
+    if (!(error instanceof VerifierError)) throw error;
+    console.log(PROTOCOL, error.code);
+}
+""")
+    policy = project / "policy.json"
+    incident = project / "incident.json"
+    incident.write_text(json.dumps(initial))
+    step = {"operation": "workflow", "artifact_binding_hash": sha256(incident), "verdict": "pass"}
+    contract = {
+        "schema_version": "franken-verifier/signed-session-policy/v1",
+        "session_id": "signed-recovery",
+        "verifier_identity": "verifier://dispatch",
+        "steps": [step],
+    }
+
+    def metadata_hash(*fields):
+        body = b"".join(len(f).to_bytes(8, "big") + f for f in map(str.encode, fields))
+        framed = b"storage_cas_content_hash_v1:" + len(body).to_bytes(8, "little") + body
+        return "sha256:" + hashlib.sha256(framed).hexdigest()
+
+    def check(data, code, *, capture=False, too_large=False):
+        policy.write_bytes(data)
+        original = policy.stat()
+        command = ("run", entry.name, "--frozen-modules", "--runtime", "franken-engine",
+                   "--policy", "balanced")
+        report = invoke(*command, *(("--capture-replay",) if capture else ()))
+        dispatch = report["dispatch"]
+        assert dispatch["captured_output"]["stdout"] == f"franken-verifier-cli/v1 {code}\n"
+        assert dispatch["used_fallback_runtime"] is False
+        assert report["receipt"]["runtime_used"] == "franken_engine"
+        assert report["receipt"] == json.loads(Path(report["receipt_path"]).read_bytes())
+        assert policy.read_bytes() == data and policy.stat().st_mtime_ns == original.st_mtime_ns
+        effects = [row["receipt"] for row in dispatch["host_effect_ledger"]["entries"]]
+        assert all(r["effect_kind"] == "fs_read" for r in effects)
+        assert all(r["policy_outcome"]["outcome"] == "allowed" for r in effects)
+        expected = [metadata_hash("open_read", "policy.json", "flags=2304"),
+                    metadata_hash("fstat", "3", "fd=3")]
+        if not too_large:
+            expected.extend(metadata_hash("read_fd", "3", "fd=3", f"length={262145 - offset}")
+                            for offset in (0, len(data)))
+        expected.append(metadata_hash("close_read_fd", "3", "fd=3"))
+        assert [row["args_hash"] for row in effects[1:]] == expected
+        return report, effects
+
+    encoded = json.dumps(contract).encode()
+    original, effects = check(encoded, "ANCHOR_INVALID", capture=True)
+    invalid = json.dumps(dict(contract, steps=[dict(step, operation="unrecognized")])).encode()
+    changed, later = check(invalid, "SESSION_POLICY_INVALID")
+    assert changed["receipt"]["receipt_id"] != original["receipt"]["receipt_id"]
+    assert effects[3]["result_hash"] != later[3]["result_hash"]
+    check(b'{"steps":[],' + encoded[1:], "SESSION_POLICY_INVALID")
+    check(b" " * 262145, "SESSION_POLICY_TOO_LARGE", too_large=True)
+
+    recipient = tmp_path / "recipient"
+    recipient.mkdir(mode=0o700)
+    run_key = project / ".franken-node/keys/receipt-signing.pub"
+    identity = original["dispatch"]["runtime_evidence_identity_capture"]
+    root = recipient / "runtime.pub"
+    root.write_text(identity["product_root_verification_key_hex"])
+    incident_id = invoke("incident", "capture", "--from-run", original["receipt"]["receipt_id"])[
+        "incident_id"
+    ]
+    exported = invoke("incident", "bundle", "--id", incident_id, "--verify")
+    bundle = recipient / "session.fnbundle"
+    shutil.copyfile(project / exported["bundle_path"], bundle)
+    replay = invoke(
+        "incident", "replay", "--bundle", bundle, "--execute", "--require-policy-equivalence",
+        "--trusted-public-key", run_key, "--trusted-run-public-key", run_key,
+        "--trusted-runtime-public-key", root, cwd=recipient, owner=recipient,
+    )
+    assert replay["replay_kind"] == "native_reexecution"
+    assert replay["execution_result"]["matched"] and replay["execution_result"]["host_effects_match"]
+    assert replay["execution_result"]["divergences"] == []
+    assert not (recipient / policy.name).exists()
+
+
 def test_frozen_package_graph_binds_entry_dependency_and_selection(native_project):
     project, _, invoke = native_project
     package = project / "node_modules/price-book"

@@ -211,6 +211,8 @@ fn protected_destination_under_root(
 
 #[derive(Debug, Clone, Copy)]
 enum GuestDescriptor {
+    /// Numeric O_RDONLY was admitted with only fs_read, regardless of path.
+    ReadHandle,
     ReadOnly,
     FileContents,
     Full,
@@ -863,6 +865,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                     | Op::WriteFd
                     | Op::Fsync
                     | Op::CloseFd
+                    | Op::CloseReadFd
                     | Op::Fstat
                     | Op::Ftruncate
                     | Op::Fdatasync
@@ -877,8 +880,12 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                         };
                         let allowed = match operation {
                             Op::ReadFd | Op::Fstat | Op::CloseFd => true,
+                            Op::CloseReadFd => matches!(authority, GuestDescriptor::ReadHandle),
                             Op::Fchmod | Op::Futimes => matches!(authority, GuestDescriptor::Full),
-                            _ => !matches!(authority, GuestDescriptor::ReadOnly),
+                            _ => matches!(
+                                authority,
+                                GuestDescriptor::FileContents | GuestDescriptor::Full
+                            ),
                         };
                         if !allowed {
                             return Err(denied(
@@ -915,9 +922,13 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                         }
                         Ok(())
                     }
-                    Op::Open => {
+                    Op::Open | Op::OpenRead => {
                         if files.descriptors.len() >= MAX_DESCRIPTORS {
                             return Err(denied("guest descriptor admission bound exceeded"));
+                        }
+                        if *operation == Op::OpenRead {
+                            self.inspect_path(path)?;
+                            return Ok(Some(GuestDescriptor::ReadHandle));
                         }
                         return self.inspect_open_descriptor(path, arguments).map(Some);
                     }
@@ -979,7 +990,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
         {
             match (operation, &outcome, descriptor_authority) {
                 (
-                    FsOperation::Open,
+                    FsOperation::Open | FsOperation::OpenRead,
                     Ok(HostIoResponse::FsMeta {
                         result: FsMetaResult::Unsigned(fd),
                     }),
@@ -987,7 +998,7 @@ impl<P: HostIoProvider> OperatorStateGatedHostIo<P> {
                 ) => {
                     files.descriptors.insert(*fd, authority);
                 }
-                (FsOperation::CloseFd, Ok(_), _) => {
+                (FsOperation::CloseFd | FsOperation::CloseReadFd, Ok(_), _) => {
                     files.descriptors.remove(&Self::descriptor(arguments)?);
                 }
                 _ => {}
@@ -1332,6 +1343,70 @@ mod tests {
             b"input"
         );
         assert_eq!(fs::read(root.path().join("input.txt")).unwrap(), b"input");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn numeric_read_handles_never_inherit_write_scope_or_expose_operator_state() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        fs::write(root.path().join("out/input"), b"original").unwrap();
+        fs::write(root.path().join("franken_node.toml"), b"private").unwrap();
+        let (gate, calls) = scoped(root.path(), &["out"]);
+        let read = &[HostIoCapability::FsRead];
+        let request = |operation, path: &str, argument: &str| HostIoRequest::FsMeta {
+            operation,
+            path: path.into(),
+            arguments: vec![argument.into()],
+            data: Vec::new(),
+        };
+        assert_refused(
+            &gate,
+            &request(FsOperation::OpenRead, "franken_node.toml", "flags=0"),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let HostIoResponse::FsMeta {
+            result: FsMetaResult::Unsigned(fd),
+        } = gate
+            .perform(
+                &request(FsOperation::OpenRead, "out/input", "flags=2304"),
+                read,
+            )
+            .unwrap()
+        else {
+            panic!("expected numeric read handle");
+        };
+        let fd = format!("fd={fd}");
+        let before = calls.load(Ordering::SeqCst);
+        for operation in [
+            FsOperation::Fchmod,
+            FsOperation::Futimes,
+            FsOperation::Ftruncate,
+            FsOperation::Fsync,
+            FsOperation::Fdatasync,
+            FsOperation::WriteFd,
+        ] {
+            assert_refused(&gate, &meta(operation, "out/input", &[&fd, "length=0"]));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        assert!(matches!(
+            gate.perform(&request(FsOperation::Fstat, "", &fd), read),
+            Ok(HostIoResponse::FsMeta {
+                result: FsMetaResult::Metadata(metadata),
+            }) if metadata.is_file && metadata.size == 8
+        ));
+        let close = request(FsOperation::CloseReadFd, "", &fd);
+        gate.perform(&close, read).unwrap();
+        let after = calls.load(Ordering::SeqCst);
+        assert!(matches!(
+            gate.perform(&close, read),
+            Err(HostIoError::Fs { code, .. }) if code == "EBADF"
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), after);
+        assert_eq!(
+            fs::read(root.path().join("out/input")).unwrap(),
+            b"original"
+        );
     }
 
     #[cfg(unix)]
