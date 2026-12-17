@@ -7164,9 +7164,8 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
 
     let workspace = profile_selection_workspace(Some("balanced"));
     let state = tempfile::tempdir().expect("private state home");
-    let cache = state
-        .path()
-        .join("franken-node/runtime-evidence/native-ir3-v3");
+    let cache_dir = "franken-node/runtime-evidence/native-ir3-v3";
+    let cache = state.path().join(cache_dir);
     let untrusted = workspace.path().join("guest-cache");
     let data = workspace.path().join("data.txt");
     std::fs::write(
@@ -7174,12 +7173,12 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
         "const fs = require('fs'); console.log(fs.readFileSync('data.txt', 'utf8'));",
     )
     .unwrap();
-    let run = |value: &str, enabled: &str, capture: bool| {
+    let run = |home: &std::path::Path, value: &str, enabled: &str, capture: bool| {
         std::fs::write(&data, value).unwrap();
         let mut command = Command::new(franken_node_bin());
         command
             .current_dir(workspace.path())
-            .env("XDG_STATE_HOME", state.path())
+            .env("XDG_STATE_HOME", home)
             .env("FRANKEN_NATIVE_CACHE", enabled)
             .env("FRANKEN_NATIVE_CACHE_DIR", &untrusted)
             .args(["run", "read.cjs", "--runtime", "franken-engine", "--json"]);
@@ -7235,13 +7234,13 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
             .filter(|path| path.extension().is_some_and(|ext| ext == "frkncir3"))
             .collect::<Vec<_>>()
     };
-    run("disabled", "off", false);
-    run("replayed", "1", true);
+    run(state.path(), "disabled", "off", false);
+    run(state.path(), "replayed", "1", true);
     assert!(
         entries().is_empty(),
         "disabled and replay paths must stay cold"
     );
-    let first = run("first", "1", false);
+    let first = run(state.path(), "first", "1", false);
     assert_eq!(
         std::fs::metadata(&cache).unwrap().permissions().mode() & 0o7777,
         0o700
@@ -7261,6 +7260,9 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
         assert_eq!(length, (frame.len() - 84) as u64);
         let packed = u32::from_le_bytes(frame[84..88].try_into().unwrap()) as usize;
         let metadata: Value = serde_json::from_slice(&frame[88 + packed..]).unwrap();
+        let ir3_hash: [u8; 32] = serde_json::from_value(metadata["ir3_hash"].clone())
+            .expect("cached plan has a SHA-256 digest from the IR3 pass");
+        assert_ne!(ir3_hash.as_slice(), &frame[44..76]);
         let count = metadata["instruction_count"].as_u64().unwrap();
         assert!(count > 0 && count <= packed as u64);
         assert!(metadata["uncommon"].is_array());
@@ -7274,11 +7276,18 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
             0o600
         );
     }
-    let second = run("second", "1", false);
+    let second = run(state.path(), "second", "1", false);
     assert_ne!(first, second, "each read needs independent evidence");
     assert_eq!(entries().len(), files.len());
+    // A cold lowering in a different state home must reproduce the code
+    // and its digest, while the actual read and request IDs are fresh.
+    let other = tempfile::tempdir().unwrap();
+    let third = run(other.path(), "third", "1", false);
+    assert!(third != first && third != second);
     for (path, expected) in files.iter().zip(&before) {
         assert_eq!(&Sha256::digest(std::fs::read(path).unwrap()), expected);
+        let fresh = other.path().join(cache_dir).join(path.file_name().unwrap());
+        assert_eq!(&Sha256::digest(std::fs::read(fresh).unwrap()), expected);
     }
     std::fs::write(
         workspace.path().join("write.cjs"),
@@ -7303,7 +7312,7 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
         frame[44] ^= 1;
         std::fs::write(path, frame).unwrap();
     }
-    run("after-checksum-mismatch", "1", false);
+    run(state.path(), "after-checksum-mismatch", "1", false);
     for path in &files {
         let mut frame = std::fs::read(path).unwrap();
         frame[84..88].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -7311,11 +7320,11 @@ fn native_factory_reuse_keeps_guest_data_and_effects_fresh() {
         frame[44..76].copy_from_slice(&digest);
         std::fs::write(path, frame).unwrap();
     }
-    run("after-invalid-packed-length", "1", false);
+    run(state.path(), "after-invalid-packed-length", "1", false);
     for path in files {
         std::fs::write(path, b"truncated native program").unwrap();
     }
-    run("after-corruption", "1", false);
+    run(state.path(), "after-corruption", "1", false);
 }
 
 #[test]

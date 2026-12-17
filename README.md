@@ -8554,6 +8554,13 @@ excess permissions, short reads and trailing bytes. The key binds the
 factory to the executable and the engine's lowering inputs. Two programs
 can share a compiled factory and still see different file contents.
 
+The cache also records the compiler's SHA-256 digest of the canonical
+IR3 module. When a callback becomes hot, the interpreter hashes the
+loaded instructions and metadata again and checks the rest parameters
+before using an optimized plan. If the digest differs, the callback
+continues in the baseline interpreter. Entries created before the compiler
+digest was added have different keys and stay unused.
+
 Common instructions use a one-byte operation code and fixed-width
 little-endian operands. Instructions that need richer data keep their
 position in the stream and their full representation in a side table.
