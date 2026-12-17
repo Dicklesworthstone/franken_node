@@ -1610,10 +1610,13 @@ fn encode_bounded_native_session_payload<const PREFIX: usize>(
                     .saturating_mul(2)
                     .max(required.saturating_add(tail))
                     .min(self.cap);
-                let additional = capacity - self.bytes.len();
-                self.bytes
-                    .try_reserve_exact(additional)
-                    .map_err(io::Error::other)?;
+                // A request can already contain the per-session signing seed.
+                // Growing that Vec in place lets the allocator release the
+                // previous allocation without running its zeroizing guard.
+                let mut next = Zeroizing::new(Vec::new());
+                next.try_reserve_exact(capacity).map_err(io::Error::other)?;
+                next.extend_from_slice(&self.bytes);
+                self.bytes = next;
             }
             self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
@@ -1624,10 +1627,15 @@ fn encode_bounded_native_session_payload<const PREFIX: usize>(
         }
     }
 
-    // Reserve the fixed wire header up front. Process receipt commitments use
-    // PREFIX = 0 and must hash only the JSON. Never reserve the full response
-    // limit for small control messages.
-    let mut bytes = Vec::with_capacity(PREFIX + payload_cap.min(256));
+    // Ordinary session requests and terminal responses fit in one pipe
+    // chunk. Keep the smaller starting allocation for effect/control frames
+    // and unframed process receipt commitments, which hash only the JSON.
+    let initial = if PREFIX != 0 && payload_cap >= NATIVE_SESSION_MAX_REQUEST_BYTES {
+        NATIVE_SESSION_PIPE_READ_BYTES - NATIVE_SESSION_FRAME_HEADER_BYTES
+    } else {
+        256
+    };
+    let mut bytes = Vec::with_capacity(PREFIX + payload_cap.min(initial));
     bytes.resize(PREFIX, 0);
     let mut payload = BoundedPayload {
         bytes: Zeroizing::new(bytes),
@@ -2669,15 +2677,27 @@ fn native_effect_wal_request_hash(request: &HostIoRequest) -> std::result::Resul
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+/// Read only the requested bytes. The process-wide buffered stdin could
+/// otherwise retain a copy of the signing seed after the request is wiped.
+#[cfg(all(feature = "engine", unix))]
+struct NativeSessionInput<Fd>(Fd);
+
+#[cfg(all(feature = "engine", unix))]
+impl<Fd: std::os::fd::AsFd> Read for NativeSessionInput<Fd> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        rustix::io::read(&self.0, buf).map_err(Into::into)
+    }
+}
+
 #[cfg(feature = "engine")]
 fn read_native_session_frame(
     reader: &mut impl Read,
     payload_cap: usize,
-) -> std::result::Result<Vec<u8>, String> {
+) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
     const LENGTH_OFFSET: usize = 12 + 4;
     const LENGTH_END: usize = LENGTH_OFFSET + 8;
 
-    let mut header = vec![0_u8; NATIVE_SESSION_FRAME_HEADER_BYTES];
+    let mut header = [0_u8; NATIVE_SESSION_FRAME_HEADER_BYTES];
     reader
         .read_exact(&mut header)
         .map_err(|error| format!("native-session frame header was truncated: {error}"))?;
@@ -2696,11 +2716,14 @@ fn read_native_session_frame(
     let frame_len = NATIVE_SESSION_FRAME_HEADER_BYTES
         .checked_add(payload_len)
         .ok_or_else(|| "native-session frame length overflowed".to_string())?;
-    header.resize(frame_len, 0);
+    // Guard even a truncated payload. Allocate just once after validating
+    // the length, before the first byte of request data can be received.
+    let mut frame = Zeroizing::new(vec![0_u8; frame_len]);
+    frame[..NATIVE_SESSION_FRAME_HEADER_BYTES].copy_from_slice(&header);
     reader
-        .read_exact(&mut header[NATIVE_SESSION_FRAME_HEADER_BYTES..])
+        .read_exact(&mut frame[NATIVE_SESSION_FRAME_HEADER_BYTES..])
         .map_err(|error| format!("native-session frame payload was truncated: {error}"))?;
-    Ok(header)
+    Ok(frame)
 }
 
 #[cfg(all(feature = "engine", target_os = "linux"))]
@@ -13167,12 +13190,19 @@ impl EngineDispatcher {
         // watchdog accepts nonce-bound cancellation and durable admission ACKs. EOF or
         // a protocol fault still aborts this worker before it can outlive the
         // supervising process (including after SIGKILL).
-        let mut locked_stdin = stdin.lock();
-        let request_frame = Zeroizing::new(
-            read_native_session_frame(&mut locked_stdin, NATIVE_SESSION_MAX_REQUEST_BYTES)
-                .map_err(anyhow::Error::msg)?,
-        );
-        drop(locked_stdin);
+        let request_frame = {
+            #[cfg(unix)]
+            let mut input = NativeSessionInput(&stdin);
+            #[cfg(windows)]
+            let mut input = {
+                use std::os::windows::io::AsHandle as _;
+                std::fs::File::from(stdin.as_handle().try_clone_to_owned()?)
+            };
+            #[cfg(not(any(unix, windows)))]
+            let mut input = stdin.lock();
+            read_native_session_frame(&mut input, NATIVE_SESSION_MAX_REQUEST_BYTES)
+                .map_err(anyhow::Error::msg)?
+        };
         let cancellation = NativeEngineCancellation::new();
         let cancellation_for_control = cancellation.clone();
         let admission_acks = NativeEffectAdmissionAcks::new();
@@ -33092,6 +33122,96 @@ exec "$2" pinned-worker-image"#,
                 );
             }
         }
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_session_frame_reserves_one_chunk_for_full_sessions_only()
+    -> std::result::Result<(), String> {
+        let body =
+            "x".repeat(NATIVE_SESSION_PIPE_READ_BYTES - NATIVE_SESSION_FRAME_HEADER_BYTES - 2);
+        for cap in [
+            NATIVE_SESSION_MAX_REQUEST_BYTES,
+            NATIVE_SESSION_MAX_RESPONSE_BYTES,
+        ] {
+            let frame = encode_native_session_frame(&body, cap)?;
+            assert_eq!(frame.len(), NATIVE_SESSION_PIPE_READ_BYTES);
+            assert_eq!(frame.capacity(), frame.len());
+            assert_eq!(&frame[56..], format!("\"{body}\"").as_bytes());
+        }
+        let control =
+            encode_native_session_frame(&false, NATIVE_SESSION_MAX_EFFECT_WAL_EVENT_BYTES)?;
+        assert_eq!(&control[56..], b"false");
+        assert!(control.capacity() <= NATIVE_SESSION_FRAME_HEADER_BYTES + 256);
+        let raw =
+            encode_bounded_native_session_payload::<0>(&false, NATIVE_SESSION_MAX_REQUEST_BYTES)?;
+        assert_eq!(raw.as_slice(), b"false");
+        assert!(raw.capacity() <= 256);
+        Ok(())
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_session_frame_reader_guards_short_payloads_and_stops_at_the_limit()
+    -> std::result::Result<(), String> {
+        struct Fragments<'a>(&'a [u8], bool);
+        impl Read for Fragments<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let len = buf.len().min(7);
+                self.0.read(&mut buf[..len])
+            }
+        }
+        let frame = encode_native_session_frame(&"hello", 7)?;
+        let mut reader = Fragments(&frame, false);
+        let guarded: Zeroizing<Vec<u8>> = read_native_session_frame(&mut reader, 7)?;
+        assert_eq!(&guarded[56..], br#""hello""#);
+        assert!(reader.0.is_empty());
+        for cut in 0..frame.len() {
+            let mut reader = Fragments(&frame[..cut], false);
+            let error = read_native_session_frame(&mut reader, 7).unwrap_err();
+            let part = if cut < NATIVE_SESSION_FRAME_HEADER_BYTES {
+                "header"
+            } else {
+                "payload"
+            };
+            assert!(error.starts_with(&format!("native-session frame {part} was truncated:")));
+            assert!(!error.contains("hello"));
+        }
+        let mut reader = frame.as_slice();
+        assert_eq!(
+            read_native_session_frame(&mut reader, 6).unwrap_err(),
+            "native-session frame payload exceeded 6 bytes"
+        );
+        assert_eq!(reader, br#""hello""#);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "engine", unix))]
+    #[test]
+    fn native_session_frame_unbuffered_request_leaves_control_bytes_on_the_socket()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::ops::native_session_control::{read_control_frame, write_cancel_request};
+        use std::os::unix::net::UnixStream;
+
+        let nonce = "019a7f53-c180-7001-8001-000000000073";
+        let (mut parent, mut worker) = UnixStream::pair()?;
+        let mut wire = encode_native_session_frame(&"hello", 7)?;
+        write_cancel_request(&mut wire, nonce)?;
+        parent.write_all(&wire)?;
+        parent.shutdown(std::net::Shutdown::Write)?;
+        let request = read_native_session_frame(&mut NativeSessionInput(&worker), 7)?;
+        assert_eq!(&request[56..], br#""hello""#);
+        drop(request);
+        assert_eq!(
+            read_control_frame(&mut worker, nonce)?,
+            NativeSessionControlFrame::Cancel
+        );
+        assert_eq!(worker.read(&mut [0])?, 0);
+        Ok(())
     }
 
     #[cfg(feature = "engine")]
