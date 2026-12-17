@@ -45,6 +45,7 @@ use sha2::Sha256;
 
 use crate::config::TrustConfig;
 use crate::security::constant_time;
+use crate::storage::durable_adapter::open_tier1_connection;
 use crate::supply_chain::trust_card::{TrustCardError, get_registry_key};
 
 /// Project-relative location of the authoritative trust-card registry
@@ -57,7 +58,6 @@ const META_KEY_SCHEMA_VERSION: &str = "schema_version";
 const META_KEY_LEGACY_JSON_IMPORT: &str = "legacy_json_import";
 pub(crate) const SLOT_SNAPSHOT: &str = "snapshot";
 pub(crate) const SLOT_HIGH_WATER: &str = "high_water";
-const BUSY_TIMEOUT_MILLIS: u64 = 5_000;
 const REGISTRY_AUTHORITY_MARKER: &str = "franken-node/trust-card-registry-authority/v1\n";
 
 /// Path of the durable database backing the snapshot file at `snapshot_path`.
@@ -479,44 +479,10 @@ impl TrustCardRegistryStore {
                 detail: format!("create state dir: {err}"),
             })?;
         }
-        let connection = Connection::open(db_path.to_string_lossy().as_ref()).map_err(|err| {
-            TrustCardError::SnapshotWrite {
+        let connection =
+            open_tier1_connection(&db_path).map_err(|err| TrustCardError::SnapshotWrite {
                 path: db_path.clone(),
                 detail: format!("open durable registry store: {err}"),
-            }
-        })?;
-        let busy_timeout = format!("PRAGMA busy_timeout={BUSY_TIMEOUT_MILLIS};");
-        connection
-            .query(&busy_timeout)
-            .map_err(|err| TrustCardError::SnapshotWrite {
-                path: db_path.clone(),
-                detail: format!("pragma {busy_timeout}: {err}"),
-            })?;
-        let already_wal = connection
-            .query("PRAGMA journal_mode;")
-            .ok()
-            .is_some_and(|rows| {
-                matches!(
-                    rows.as_slice(),
-                    [row] if matches!(
-                        row.values(),
-                        [SqliteValue::Text(mode)] if mode.eq_ignore_ascii_case("wal")
-                    )
-                )
-            });
-        if !already_wal {
-            connection
-                .query("PRAGMA journal_mode=WAL;")
-                .map_err(|err| TrustCardError::SnapshotWrite {
-                    path: db_path.clone(),
-                    detail: format!("pragma PRAGMA journal_mode=WAL;: {err}"),
-                })?;
-        }
-        connection
-            .query("PRAGMA synchronous=FULL;")
-            .map_err(|err| TrustCardError::SnapshotWrite {
-                path: db_path.clone(),
-                detail: format!("pragma PRAGMA synchronous=FULL;: {err}"),
             })?;
         #[cfg(unix)]
         let db_identity = {

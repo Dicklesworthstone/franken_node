@@ -2301,28 +2301,7 @@ fn open_inventory_unlocked(protected_root: &Path, create: bool) -> Result<Option
         protect_sidecars(protected_root)?;
         let connection =
             Connection::open(database_name).context("open protected native-session inventory")?;
-        connection
-            .query("PRAGMA busy_timeout=5000;")
-            .context("configure native-session inventory durability")?;
-        let already_wal = connection
-            .query("PRAGMA journal_mode;")
-            .ok()
-            .is_some_and(|rows| {
-                matches!(
-                    rows.as_slice(),
-                    [row] if matches!(
-                        row.values(),
-                        [SqliteValue::Text(mode)] if mode.eq_ignore_ascii_case("wal")
-                    )
-                )
-            });
-        if !already_wal {
-            connection
-                .query("PRAGMA journal_mode=WAL;")
-                .context("configure native-session inventory durability")?;
-        }
-        connection
-            .query("PRAGMA synchronous=FULL;")
+        crate::storage::durable_adapter::configure_tier1_connection(&connection)
             .context("configure native-session inventory durability")?;
         if create {
             ensure_inventory_schema(&connection)?;

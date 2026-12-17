@@ -18,6 +18,7 @@
 //! constant-time-compares digests, flagging any mismatch, mirroring the
 //! model's fail-closed replay contract.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,6 +37,59 @@ use sha2::{Digest, Sha256};
 
 const DURABLE_ADAPTER_SCHEMA_VERSION: i64 = 1;
 const AUDIT_JOURNAL_TABLE: &str = "adapter_audit_journal";
+
+/// Open the exact file selected by the caller. A lossy path can alias a
+/// different database and an in-memory connection cannot retain evidence.
+pub(crate) fn open_tier1_connection(path: &Path) -> io::Result<Connection> {
+    let name = path
+        .to_str()
+        .filter(|name| !name.is_empty() && *name != ":memory:")
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "durable storage requires a nonempty UTF-8 filesystem path",
+            )
+        })?;
+    let connection = Connection::open(name)
+        .map_err(|err| io::Error::other(format!("open {}: {err}", path.display())))?;
+    configure_tier1_connection(&connection)?;
+    Ok(connection)
+}
+
+/// fsqlite initializes the VFS timeout and loads the journal mode from
+/// storage before returning the connection. Inspect that connection's
+/// state directly. Keep the explicit FULL pager request after any WAL
+/// transition, and refuse a connection that did not take the settings.
+pub(crate) fn configure_tier1_connection(connection: &Connection) -> io::Result<()> {
+    const TIMEOUT_MS: i64 = 5_000;
+    let apply = |pragma: &str| {
+        connection
+            .query(pragma)
+            .map(|_| ())
+            .map_err(|err| io::Error::other(format!("pragma {pragma}: {err}")))
+    };
+    if connection.pragma_state().busy_timeout_ms != TIMEOUT_MS {
+        apply(&format!("PRAGMA busy_timeout={TIMEOUT_MS};"))?;
+    }
+    if !connection
+        .pragma_state()
+        .journal_mode
+        .eq_ignore_ascii_case("wal")
+    {
+        apply("PRAGMA journal_mode=WAL;")?;
+    }
+    apply("PRAGMA synchronous=FULL;")?;
+    let state = connection.pragma_state();
+    if state.busy_timeout_ms != TIMEOUT_MS
+        || !state.journal_mode.eq_ignore_ascii_case("wal")
+        || !state.synchronous.eq_ignore_ascii_case("full")
+    {
+        return Err(io::Error::other(
+            "durable storage requires WAL, FULL sync and a 5000 ms busy timeout",
+        ));
+    }
+    Ok(())
+}
 
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
@@ -70,7 +124,11 @@ impl DurableFrankensqliteAdapter {
                 }
             })?;
         }
-        let connection = Self::open_tier1(&db_path)?;
+        let connection = open_tier1_connection(&db_path).map_err(|err| {
+            AdapterError::ConfigValidationFailed {
+                reason: err.to_string(),
+            }
+        })?;
         let adapter = Self {
             db_path,
             connection: Mutex::new(Some(connection)),
@@ -106,44 +164,6 @@ impl DurableFrankensqliteAdapter {
     #[must_use]
     pub fn db_path(&self) -> &Path {
         &self.db_path
-    }
-
-    fn open_tier1(db_path: &Path) -> Result<Connection, AdapterError> {
-        let connection = Connection::open(db_path.to_string_lossy().as_ref()).map_err(|err| {
-            AdapterError::ConfigValidationFailed {
-                reason: format!("open {}: {err}", db_path.display()),
-            }
-        })?;
-        connection
-            .query("PRAGMA busy_timeout=5000;")
-            .map_err(|err| AdapterError::ConfigValidationFailed {
-                reason: format!("pragma PRAGMA busy_timeout=5000;: {err}"),
-            })?;
-        let already_wal = connection
-            .query("PRAGMA journal_mode;")
-            .ok()
-            .is_some_and(|rows| {
-                matches!(
-                    rows.as_slice(),
-                    [row] if matches!(
-                        row.values(),
-                        [SqliteValue::Text(mode)] if mode.eq_ignore_ascii_case("wal")
-                    )
-                )
-            });
-        if !already_wal {
-            connection
-                .query("PRAGMA journal_mode=WAL;")
-                .map_err(|err| AdapterError::ConfigValidationFailed {
-                    reason: format!("pragma PRAGMA journal_mode=WAL;: {err}"),
-                })?;
-        }
-        connection
-            .query("PRAGMA synchronous=FULL;")
-            .map_err(|err| AdapterError::ConfigValidationFailed {
-                reason: format!("pragma PRAGMA synchronous=FULL;: {err}"),
-            })?;
-        Ok(connection)
     }
 
     fn with_connection<T>(
@@ -1453,6 +1473,92 @@ fn introspect_connection_schema(
 mod sqlmodel_schema_tests {
     use super::*;
     use crate::storage::frankensqlite_adapter::PersistenceClass;
+
+    fn assert_tier1_pragmas(connection: &Connection) {
+        for (sql, expected) in [
+            ("PRAGMA journal_mode;", SqliteValue::Text("wal".into())),
+            ("PRAGMA synchronous;", SqliteValue::Text("FULL".into())),
+            ("PRAGMA busy_timeout;", SqliteValue::Integer(5000)),
+        ] {
+            let rows = connection.query(sql).expect("read connection pragma");
+            assert_eq!(rows.len(), 1, "{sql}");
+            assert_eq!(rows[0].values(), &[expected], "{sql}");
+        }
+    }
+
+    #[test]
+    fn tier1_repairs_nondefault_settings_and_reopens_a_committed_file() {
+        let dir = tempfile::tempdir().expect("private store");
+        let path = dir.path().join("evidence.db");
+        let connection = open_tier1_connection(&path).expect("create");
+        assert_tier1_pragmas(&connection);
+        connection
+            .query("PRAGMA journal_mode=DELETE;")
+            .expect("switch journal");
+        connection
+            .query("PRAGMA busy_timeout=37;")
+            .expect("change timeout");
+        connection
+            .query("PRAGMA synchronous=NORMAL;")
+            .expect("change sync");
+        {
+            let changed = connection.pragma_state();
+            assert_eq!(changed.journal_mode, "delete");
+            assert_eq!(changed.busy_timeout_ms, 37);
+            assert_eq!(changed.synchronous, "NORMAL");
+        }
+        configure_tier1_connection(&connection).expect("restore tier 1");
+        assert_tier1_pragmas(&connection);
+        {
+            let mut tx = connection.transaction().expect("begin");
+            tx.execute("CREATE TABLE sample (n INTEGER PRIMARY KEY);")
+                .expect("schema");
+            tx.execute("INSERT INTO sample VALUES (19);")
+                .expect("insert");
+            tx.commit().expect("commit");
+        }
+        drop(connection);
+        let reopened = open_tier1_connection(&path).expect("reopen");
+        assert_tier1_pragmas(&reopened);
+        let rows = reopened
+            .query("SELECT n FROM sample;")
+            .expect("read committed row");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values(), &[SqliteValue::Integer(19)]);
+    }
+
+    #[test]
+    fn tier1_refuses_connections_that_cannot_provide_durable_wal() {
+        for name in ["", ":memory:"] {
+            assert!(matches!(
+                open_tier1_connection(Path::new(name)),
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput
+            ));
+        }
+        let memory = Connection::open(":memory:").expect("in-memory database");
+        assert!(configure_tier1_connection(&memory).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_paths_cannot_create_a_database_at_a_lossy_alias() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().expect("private store");
+        let path = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"store-\xff.db"));
+        let alias = dir.path().join("store-\u{fffd}.db");
+        assert!(matches!(
+            DurableFrankensqliteAdapter::new(&path),
+            Err(AdapterError::ConfigValidationFailed { .. })
+        ));
+        assert!(!path.exists());
+        assert!(!alias.exists());
+        let valid =
+            DurableFrankensqliteAdapter::new(&alias).expect("explicit replacement character");
+        assert_eq!(valid.db_path(), alias);
+        assert!(alias.is_file());
+    }
 
     #[test]
     fn durable_full_store_replaces_only_the_requested_mutable_key() {

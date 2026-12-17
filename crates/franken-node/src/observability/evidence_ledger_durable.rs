@@ -33,6 +33,7 @@ use fsqlite::{Connection, SqliteValue};
 use crate::observability::evidence_ledger::{
     EvidenceEntry, evidence_entry_hash_hex, sign_chained_evidence_entry,
 };
+use crate::storage::durable_adapter::open_tier1_connection;
 
 /// Historical spill-file candidates, oldest convention first. Shared with the
 /// ops metrics readers so legacy counting and one-time import agree.
@@ -46,42 +47,11 @@ const EVIDENCE_DB_FILE: &str = "evidence-ledger.db";
 const EVIDENCE_DB_SCHEMA_VERSION: &str = "franken-node/evidence-ledger-durable-store/v1";
 const META_KEY_SCHEMA_VERSION: &str = "schema_version";
 const META_KEY_LEGACY_SPILL_IMPORT: &str = "legacy_spill_import";
-const BUSY_TIMEOUT_MILLIS: u64 = 5_000;
 
 /// Database path backing the state directory's evidence ledger.
 #[must_use]
 pub fn durable_store_path(state_dir: &Path) -> PathBuf {
     state_dir.join(EVIDENCE_DB_FILE)
-}
-
-fn open_tier1_connection(db_path: &Path) -> io::Result<Connection> {
-    let connection = Connection::open(db_path.to_string_lossy().as_ref())
-        .map_err(|err| io::Error::other(format!("open {}: {err}", db_path.display())))?;
-    let busy_timeout = format!("PRAGMA busy_timeout={BUSY_TIMEOUT_MILLIS};");
-    connection
-        .query(&busy_timeout)
-        .map_err(|err| io::Error::other(format!("pragma {busy_timeout}: {err}")))?;
-    let already_wal = connection
-        .query("PRAGMA journal_mode;")
-        .ok()
-        .is_some_and(|rows| {
-            matches!(
-                rows.as_slice(),
-                [row] if matches!(
-                    row.values(),
-                    [SqliteValue::Text(mode)] if mode.eq_ignore_ascii_case("wal")
-                )
-            )
-        });
-    if !already_wal {
-        connection
-            .query("PRAGMA journal_mode=WAL;")
-            .map_err(|err| io::Error::other(format!("pragma PRAGMA journal_mode=WAL;: {err}")))?;
-    }
-    connection
-        .query("PRAGMA synchronous=FULL;")
-        .map_err(|err| io::Error::other(format!("pragma PRAGMA synchronous=FULL;: {err}")))?;
-    Ok(connection)
 }
 
 fn ensure_schema(connection: &Connection) -> io::Result<()> {
