@@ -12,6 +12,7 @@
 //! - INV-REPLAY-COMPLETE: all DecisionKind variants have replay coverage
 //! - INV-REPLAY-INDEPENDENT: replay has no wall-clock or random state dependency
 
+use std::collections::VecDeque;
 use std::fmt;
 
 use crate::observability::evidence_ledger::{DecisionKind, EvidenceEntry};
@@ -246,7 +247,7 @@ impl fmt::Display for ReplayResult {
 ///
 /// This is a deterministic, stateless function with no wall-clock or
 /// random state dependency.
-fn replay_decision(context: &ReplayContext) -> Option<(DecisionKind, String)> {
+fn replay_decision(context: &ReplayContext) -> Option<&Candidate> {
     let mut best: Option<(&Candidate, f64)> = None;
 
     // If any constraint is unsatisfied, no candidate can be selected
@@ -271,7 +272,20 @@ fn replay_decision(context: &ReplayContext) -> Option<(DecisionKind, String)> {
         }
     }
 
-    best.map(|(c, _)| (c.decision_kind, c.id.clone()))
+    best.map(|(candidate, _)| candidate)
+}
+
+/// Keep recent replay details in arrival order. Eviction never changes the
+/// validator's cumulative counters, even if a failed decision has aged out.
+pub(crate) fn retain_replay_detail<T>(history: &mut VecDeque<T>, item: T, limit: usize) {
+    if limit == 0 {
+        history.clear();
+        return;
+    }
+    while history.len() >= limit {
+        history.pop_front();
+    }
+    history.push_back(item);
 }
 
 // ── EvidenceReplayValidator ──────────────────────────────────────────
@@ -287,7 +301,7 @@ pub struct EvidenceReplayValidator {
     match_count: u64,
     mismatch_count: u64,
     unresolvable_count: u64,
-    results: Vec<(String, ReplayResult)>,
+    results: VecDeque<(String, ReplayResult)>,
 }
 
 impl EvidenceReplayValidator {
@@ -297,7 +311,7 @@ impl EvidenceReplayValidator {
             match_count: 0,
             mismatch_count: 0,
             unresolvable_count: 0,
-            results: Vec::new(),
+            results: VecDeque::new(),
         }
     }
 
@@ -313,7 +327,8 @@ impl EvidenceReplayValidator {
     pub fn unresolvable_count(&self) -> u64 {
         self.unresolvable_count
     }
-    pub fn results(&self) -> &[(String, ReplayResult)] {
+    /// Recent results, oldest first. Use `summary_report` for the whole run.
+    pub fn results(&self) -> &VecDeque<(String, ReplayResult)> {
         &self.results
     }
 
@@ -340,7 +355,7 @@ impl EvidenceReplayValidator {
                 entry.decision_id
             );
             self.unresolvable_count = self.unresolvable_count.saturating_add(1);
-            push_bounded(
+            retain_replay_detail(
                 &mut self.results,
                 (entry.decision_id.clone(), result.clone()),
                 MAX_RESULTS,
@@ -362,7 +377,7 @@ impl EvidenceReplayValidator {
                 entry.decision_id
             );
             self.unresolvable_count = self.unresolvable_count.saturating_add(1);
-            push_bounded(
+            retain_replay_detail(
                 &mut self.results,
                 (entry.decision_id.clone(), result.clone()),
                 MAX_RESULTS,
@@ -374,19 +389,13 @@ impl EvidenceReplayValidator {
         let replayed = replay_decision(context);
 
         let result = match replayed {
-            Some((kind, candidate_id)) => {
-                let expected_ref = ActionRef::from_entry(entry);
-                let got_ref = ActionRef {
-                    decision_kind: kind.label().to_string(),
-                    decision_id: candidate_id.clone(),
-                    epoch_id: context.epoch_id,
-                };
-
-                // Compute constant-time decision ID comparison once
-                let decision_id_match =
-                    constant_time::ct_eq(&expected_ref.decision_id, &got_ref.decision_id);
-
-                if expected_ref.decision_kind == got_ref.decision_kind && decision_id_match {
+            Some(candidate) => {
+                // Compare both fields even on a kind mismatch. Only a diff
+                // requires owned action references.
+                let decision_id_match = constant_time::ct_eq(&entry.decision_id, &candidate.id);
+                if entry.decision_kind.label() == candidate.decision_kind.label()
+                    && decision_id_match
+                {
                     eprintln!(
                         "{}: entry_id={}, decision_kind={}",
                         event_codes::REPLAY_MATCH,
@@ -395,6 +404,12 @@ impl EvidenceReplayValidator {
                     );
                     ReplayResult::Match
                 } else {
+                    let expected_ref = ActionRef::from_entry(entry);
+                    let got_ref = ActionRef {
+                        decision_kind: candidate.decision_kind.label().to_string(),
+                        decision_id: candidate.id.clone(),
+                        epoch_id: context.epoch_id,
+                    };
                     let mut diff = ReplayDiff::new();
                     if expected_ref.decision_kind != got_ref.decision_kind {
                         diff.add(
@@ -473,7 +488,7 @@ impl EvidenceReplayValidator {
                 self.unresolvable_count = self.unresolvable_count.saturating_add(1);
             }
         }
-        push_bounded(
+        retain_replay_detail(
             &mut self.results,
             (entry.decision_id.clone(), result.clone()),
             MAX_RESULTS,
@@ -520,7 +535,10 @@ pub struct ReplaySummary {
 
 impl ReplaySummary {
     pub fn all_match(&self) -> bool {
-        self.mismatches == 0 && self.unresolvable == 0 && self.total > 0
+        self.total > 0
+            && self.matches == self.total
+            && self.mismatches == 0
+            && self.unresolvable == 0
     }
 }
 
@@ -574,6 +592,10 @@ pub fn matching_context(entry: &EvidenceEntry) -> ReplayContext {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "evidence_replay_validator_edge_tests.rs"]
+mod edge_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1241,6 +1263,32 @@ mod tests {
         let c = ReplayContext::new(vec![], vec![], 1, "snap-001");
         v.validate(&e, &c);
         assert!(!v.summary_report().all_match());
+    }
+
+    #[test]
+    fn incomplete_counts_cannot_pass_even_without_a_recorded_failure() {
+        for matches in [0, 1, 3, u64::MAX] {
+            assert!(
+                !ReplaySummary {
+                    total: 2,
+                    matches,
+                    mismatches: 0,
+                    unresolvable: 0,
+                }
+                .all_match()
+            );
+        }
+    }
+
+    #[test]
+    fn reducing_detail_capacity_keeps_newest_and_zero_drops_all() {
+        let mut details = VecDeque::from([1, 2, 3, 4]);
+        retain_replay_detail(&mut details, 5, 2);
+        assert_eq!(details, [4, 5]);
+        retain_replay_detail(&mut details, 6, 0);
+        assert!(details.is_empty());
+        retain_replay_detail(&mut details, 7, 0);
+        assert!(details.is_empty());
     }
 
     #[test]

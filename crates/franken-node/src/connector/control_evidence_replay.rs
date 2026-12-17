@@ -14,6 +14,7 @@
 //! - **INV-CRG-COMPLETE**: All 5 control decision types have replay coverage.
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fmt;
 
 use crate::capacity_defaults::aliases::MAX_EVENTS;
@@ -22,8 +23,10 @@ const MAX_CANDIDATES: usize = 4096;
 
 use crate::connector::control_evidence::{ControlEvidenceEntry, DecisionKind, DecisionType};
 use crate::observability::evidence_ledger::{DecisionKind as LedgerDecisionKind, EvidenceEntry};
+use crate::push_bounded;
 use crate::tools::evidence_replay_validator::{
     Candidate, Constraint, EvidenceReplayValidator, ReplayContext, ReplayResult,
+    retain_replay_detail,
 };
 
 // ---------------------------------------------------------------------------
@@ -249,16 +252,16 @@ pub struct ReplayGateEvent {
 /// Summary of replay gate results.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayGateSummary {
-    pub total: usize,
-    pub reproduced: usize,
-    pub diverged: usize,
-    pub errors: usize,
+    pub total: u64,
+    pub reproduced: u64,
+    pub diverged: u64,
+    pub errors: u64,
 }
 
 impl ReplayGateSummary {
     /// Gate passes only when all verdicts are REPRODUCED.
     pub fn gate_pass(&self) -> bool {
-        self.diverged == 0 && self.errors == 0 && self.total > 0
+        self.total > 0 && self.reproduced == self.total && self.diverged == 0 && self.errors == 0
     }
 }
 
@@ -284,16 +287,16 @@ impl fmt::Display for ReplayGateSummary {
 /// validator — no custom replay logic here.
 pub struct ControlReplayGate {
     validator: EvidenceReplayValidator,
-    events: Vec<ReplayGateEvent>,
-    verdicts: Vec<(String, DecisionType, ReplayVerdict)>,
+    events: VecDeque<ReplayGateEvent>,
+    verdicts: VecDeque<(String, DecisionType, ReplayVerdict)>,
 }
 
 impl ControlReplayGate {
     pub fn new() -> Self {
         Self {
             validator: EvidenceReplayValidator::new(),
-            events: Vec::new(),
-            verdicts: Vec::new(),
+            events: VecDeque::new(),
+            verdicts: VecDeque::new(),
         }
     }
 
@@ -365,12 +368,9 @@ impl ControlReplayGate {
             }
         };
 
-        // RPL-005: gate decision
-        let gate_status = if verdict.is_reproduced() {
-            "PASS"
-        } else {
-            "BLOCK"
-        };
+        // RPL-002/003/004 describe this entry. RPL-005 describes the
+        // cumulative release decision, including any earlier failures.
+        let gate_status = if self.gate_pass() { "PASS" } else { "BLOCK" };
         self.emit_event(
             event_codes::RPL_005_GATE_DECISION,
             &entry.decision_id,
@@ -387,7 +387,7 @@ impl ControlReplayGate {
 
         let decision_id = entry.decision_id.clone();
         let decision_type = entry.decision_type;
-        push_bounded(
+        retain_replay_detail(
             &mut self.verdicts,
             (decision_id, decision_type, verdict.clone()),
             MAX_VERDICTS,
@@ -416,49 +416,39 @@ impl ControlReplayGate {
             .collect()
     }
 
-    /// Check if the gate passes (all verdicts are REPRODUCED).
+    /// Require every decision since construction to have been reproduced.
     pub fn gate_pass(&self) -> bool {
-        !self.verdicts.is_empty() && self.verdicts.iter().all(|(_, _, v)| v.is_reproduced())
+        self.validator.summary_report().all_match()
     }
 
-    /// Summary of replay results.
+    /// The canonical validator counts every attempt, including early errors.
+    /// Recent detail is bounded and cannot be used to authorize a release.
     pub fn summary(&self) -> ReplayGateSummary {
+        let counts = self.validator.summary_report();
         ReplayGateSummary {
-            total: self.verdicts.len(),
-            reproduced: self
-                .verdicts
-                .iter()
-                .filter(|(_, _, v)| v.is_reproduced())
-                .count(),
-            diverged: self
-                .verdicts
-                .iter()
-                .filter(|(_, _, v)| v.is_diverged())
-                .count(),
-            errors: self
-                .verdicts
-                .iter()
-                .filter(|(_, _, v)| v.is_error())
-                .count(),
+            total: counts.total,
+            reproduced: counts.matches,
+            diverged: counts.mismatches,
+            errors: counts.unresolvable,
         }
     }
 
-    /// All events.
-    pub fn events(&self) -> &[ReplayGateEvent] {
+    /// Recent events in emission order.
+    pub fn events(&self) -> &VecDeque<ReplayGateEvent> {
         &self.events
     }
 
     /// Drain and return all events.
     pub fn take_events(&mut self) -> Vec<ReplayGateEvent> {
-        std::mem::take(&mut self.events)
+        std::mem::take(&mut self.events).into()
     }
 
-    /// All verdicts.
-    pub fn verdicts(&self) -> &[(String, DecisionType, ReplayVerdict)] {
+    /// Most recent verdicts in decision order.
+    pub fn verdicts(&self) -> &VecDeque<(String, DecisionType, ReplayVerdict)> {
         &self.verdicts
     }
 
-    /// Generate a JSON report of per-decision-type replay results.
+    /// Report whole-run totals alongside the retained per-type details.
     pub fn to_report(&self) -> serde_json::Value {
         let mut per_type = serde_json::Map::new();
         for dt in DecisionType::all() {
@@ -493,6 +483,7 @@ impl ControlReplayGate {
                 "diverged": summary.diverged,
                 "errors": summary.errors,
             },
+            "retained_verdicts": self.verdicts.len(),
             "per_decision_type": per_type,
         })
     }
@@ -506,7 +497,7 @@ impl ControlReplayGate {
         detail: String,
         trace_id: &str,
     ) {
-        push_bounded(
+        retain_replay_detail(
             &mut self.events,
             ReplayGateEvent {
                 code: code.to_string(),
@@ -525,19 +516,6 @@ impl Default for ControlReplayGate {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Push an item to a bounded Vec, evicting oldest entries if at capacity.
-fn push_bounded<T>(vec: &mut Vec<T>, item: T, max: usize) {
-    if max == 0 {
-        vec.clear();
-        return;
-    }
-    if vec.len() >= max {
-        let overflow = vec.len().saturating_sub(max).saturating_add(1);
-        vec.drain(0..overflow.min(vec.len()));
-    }
-    vec.push(item);
 }
 
 // ===========================================================================
@@ -827,6 +805,19 @@ mod tests {
             errors: 0,
         };
         assert!(s.gate_pass());
+    }
+
+    #[test]
+    fn summary_requires_a_verdict_for_every_attempt() {
+        for reproduced in [0, 1, 3, u64::MAX] {
+            let summary = ReplayGateSummary {
+                total: 2,
+                reproduced,
+                diverged: 0,
+                errors: 0,
+            };
+            assert!(!summary.gate_pass());
+        }
     }
 
     #[test]
@@ -1494,6 +1485,43 @@ mod tests {
         gate.verify_from_entry(&e1, "snap-001");
         gate.verify_from_entry(&e2, "snap-001");
         assert_eq!(gate.verdicts().len(), 2);
+    }
+
+    #[test]
+    fn successful_history_wrap_drains_events_in_order_without_resetting_counts() {
+        let mut gate = ControlReplayGate::new();
+        let mut entry = make_entry(
+            DecisionType::FencingDecision,
+            DecisionOutcome::Grant,
+            "first",
+            1,
+        );
+        let mut context = build_replay_context(&entry, "snap");
+        let count = MAX_VERDICTS.max(MAX_EVENTS / 3) + 2;
+        for i in 0..count {
+            entry.decision_id = format!("claim-{i}");
+            context.candidates[0].id.clone_from(&entry.decision_id);
+            assert!(gate.verify(&entry, &context).is_reproduced());
+        }
+        let events = gate.take_events();
+        assert_eq!(events.len(), MAX_EVENTS);
+        assert!(gate.events().is_empty());
+        for (index, event) in events.iter().enumerate() {
+            let ordinal = count * 3 - MAX_EVENTS + index;
+            let expected = ["RPL-001", "RPL-002", "RPL-005"][ordinal % 3];
+            assert_eq!(event.code, expected);
+            assert_eq!(event.decision_id, format!("claim-{}", ordinal / 3));
+        }
+        assert_eq!(gate.verdicts().len(), MAX_VERDICTS);
+        assert_eq!(gate.summary().total, u64::try_from(count).unwrap());
+        assert_eq!(gate.summary().reproduced, gate.summary().total);
+        assert!(gate.gate_pass());
+        let mut mismatched = context;
+        mismatched.epoch_id += 1;
+        assert!(gate.verify(&entry, &mismatched).is_error());
+        assert_eq!(gate.events().len(), 3);
+        assert_eq!(gate.summary().errors, 1);
+        assert!(!gate.gate_pass());
     }
 
     // ── Adversarial ───────────────────────────────────────────────

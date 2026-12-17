@@ -7,7 +7,7 @@
 //! - Error handling boundaries
 //! - Determinism under extreme conditions
 
-use crate::capacity_defaults::aliases::{MAX_FIELDS, MAX_RESULTS};
+use crate::capacity_defaults::aliases::MAX_RESULTS;
 use crate::observability::evidence_ledger::{DecisionKind, EvidenceEntry};
 use crate::tools::evidence_replay_validator::*;
 
@@ -58,18 +58,11 @@ mod floating_point_edge_tests {
             "policy-snapshot",
         );
 
-        // Should handle NaN/infinity gracefully without panicking
         let result = validator.validate(&entry, &context);
-
-        // NaN comparisons are always false, so it should pick the first valid score
-        // or handle this edge case appropriately
-        match result {
-            ReplayResult::Match
-            | ReplayResult::Mismatch { .. }
-            | ReplayResult::Unresolvable { .. } => {
-                // Any of these outcomes is acceptable as long as it doesn't panic
-            }
-        }
+        let ReplayResult::Mismatch { got, .. } = result else {
+            panic!("the only finite candidate differs from the recorded ID");
+        };
+        assert_eq!(got.decision_id, "normal");
     }
 
     #[test]
@@ -88,7 +81,7 @@ mod floating_point_edge_tests {
             Candidate {
                 id: "second".to_string(),
                 decision_kind: DecisionKind::Admit,
-                score: 0.3, // Should be equal to 0.1 + 0.2 but might not be due to FP precision
+                score: 0.3, // One ULP below the first and third scores.
                 metadata: serde_json::json!({}),
             },
             Candidate {
@@ -117,6 +110,9 @@ mod floating_point_edge_tests {
 
         // Results should be identical (deterministic)
         assert_eq!(result1, result2);
+        assert!(
+            matches!(result1, ReplayResult::Mismatch { got, .. } if got.decision_id == "first")
+        );
     }
 
     #[test]
@@ -170,10 +166,7 @@ mod floating_point_edge_tests {
 
         // Should handle extreme values without issues
         let result = validator.validate(&entry, &context);
-        assert!(matches!(
-            result,
-            ReplayResult::Match | ReplayResult::Mismatch { .. }
-        ));
+        assert!(matches!(result, ReplayResult::Mismatch { got, .. } if got.decision_id == "max"));
     }
 }
 
@@ -199,6 +192,7 @@ mod input_validation_edge_tests {
             payload: serde_json::json!({}),
             size_bytes: 0,
             signature: String::new(),
+            prev_entry_hash: String::new(),
         };
 
         // Context with empty candidate IDs
@@ -250,6 +244,7 @@ mod input_validation_edge_tests {
             payload: serde_json::json!({}),
             size_bytes: 0,
             signature: String::new(),
+            prev_entry_hash: String::new(),
         };
 
         let context = ReplayContext::new(
@@ -291,6 +286,7 @@ mod input_validation_edge_tests {
             payload: serde_json::json!({}),
             size_bytes: 0,
             signature: String::new(),
+            prev_entry_hash: String::new(),
         };
 
         let context = ReplayContext::new(
@@ -332,6 +328,7 @@ mod input_validation_edge_tests {
             payload: serde_json::json!({}),
             size_bytes: 0,
             signature: String::new(),
+            prev_entry_hash: String::new(),
         };
 
         let context = ReplayContext::new(
@@ -589,9 +586,9 @@ mod resource_exhaustion_tests {
         let mut candidates = Vec::new();
         for i in 0..10_000 {
             candidates.push(Candidate {
-                id: format!("candidate_{:05}", i),
+                id: format!("candidate_{i:05}"),
                 decision_kind: DecisionKind::Admit,
-                score: (i as f64) / 10_000.0, // Ascending scores
+                score: f64::from(i) / 10_000.0, // Ascending scores
                 metadata: serde_json::json!({"index": i}),
             });
         }
@@ -611,9 +608,9 @@ mod resource_exhaustion_tests {
         let result = validator.validate(&entry, &context);
 
         // Should select the highest scoring candidate
-        if let ReplayResult::Mismatch { got, .. } = &result {
-            assert!(got.decision_id.contains("09999")); // Should be the last (highest scoring) candidate
-        }
+        assert!(
+            matches!(result, ReplayResult::Mismatch { got, .. } if got.decision_id == "candidate_09999")
+        );
     }
 
     #[test]
@@ -625,8 +622,8 @@ mod resource_exhaustion_tests {
         let mut constraints = Vec::new();
         for i in 0..10_000 {
             constraints.push(Constraint {
-                id: format!("constraint_{:05}", i),
-                description: format!("Constraint {} description", i),
+                id: format!("constraint_{i:05}"),
+                description: format!("Constraint {i} description"),
                 satisfied: true, // All satisfied
             });
         }
@@ -657,8 +654,8 @@ mod resource_exhaustion_tests {
         let mut constraints = Vec::new();
         for i in 0..1000 {
             constraints.push(Constraint {
-                id: format!("constraint_{:04}", i),
-                description: format!("Constraint {}", i),
+                id: format!("constraint_{i:04}"),
+                description: format!("Constraint {i}"),
                 satisfied: i % 2 == 0, // Half satisfied, half not
             });
         }
@@ -687,22 +684,19 @@ mod resource_exhaustion_tests {
 
         // Validate more entries than MAX_RESULTS to test bounded accumulation
         for i in 0..(MAX_RESULTS + 100) {
-            let entry = test_replay_entry(&format!("DEC-{:05}", i), DecisionKind::Admit, 1);
+            let entry = test_replay_entry(&format!("DEC-{i:05}"), DecisionKind::Admit, 1);
             let context = matching_context(&entry);
             validator.validate(&entry, &context);
         }
 
-        // Results should be bounded to MAX_RESULTS
-        assert!(
-            validator.results().len() <= MAX_RESULTS,
-            "Results should be bounded to {} but got {}",
-            MAX_RESULTS,
-            validator.results().len()
-        );
-
-        // Should contain the most recent results
-        let last_result_id = &validator.results().last().unwrap().0;
-        assert!(last_result_id.contains(&format!("{:05}", MAX_RESULTS + 99)));
+        assert_eq!(validator.results().len(), MAX_RESULTS);
+        for (i, (id, verdict)) in validator.results().iter().enumerate() {
+            assert_eq!(id, &format!("DEC-{:05}", i + 100));
+            assert!(verdict.is_match());
+        }
+        let summary = validator.summary_report();
+        assert_eq!(summary.total, u64::try_from(MAX_RESULTS + 100).unwrap());
+        assert!(summary.all_match());
     }
 
     #[test]
@@ -761,6 +755,7 @@ mod error_handling_edge_tests {
             payload: serde_json::json!({}),
             size_bytes: usize::MAX,
             signature: String::new(),
+            prev_entry_hash: String::new(),
         };
 
         let context = ReplayContext::new(
@@ -798,12 +793,11 @@ mod error_handling_edge_tests {
         let context = matching_context(&entry);
 
         // This should increment counters using saturating arithmetic
-        let result = validator.validate(&entry, &context);
-        assert!(result.is_match());
-
-        // Counters should saturate at MAX, not overflow
+        assert!(validator.validate(&entry, &context).is_match());
+        assert!(validator.validate(&entry, &context).is_match());
         assert_eq!(validator.total_validations(), u64::MAX);
         assert_eq!(validator.match_count(), u64::MAX);
+        assert!(!validator.summary_report().all_match());
     }
 
     #[test]
@@ -900,23 +894,18 @@ mod determinism_stress_tests {
             "policy-snapshot",
         );
 
-        // Run multiple validations to ensure deterministic behavior
-        let mut results = Vec::new();
+        // The diff's expected ID changes each round. The selected ID stays
+        // the first tied candidate even when the recorded ID changes.
         for i in 0..100 {
             let mut validator = EvidenceReplayValidator::new();
-            let entry = test_replay_entry(&format!("DEC-{:03}", i), DecisionKind::Admit, 1);
+            let entry = test_replay_entry(&format!("DEC-{i:03}"), DecisionKind::Admit, 1);
             let result = validator.validate(&entry, &context);
-            results.push(result);
-        }
-
-        // All results should be identical (deterministic selection with tied scores)
-        let first_result = &results[0];
-        for (i, result) in results.iter().enumerate() {
-            assert_eq!(
-                result, first_result,
-                "Non-deterministic behavior at iteration {}",
-                i
-            );
+            let ReplayResult::Mismatch { expected, got, .. } = &result else {
+                panic!("unexpected verdict at iteration {i}");
+            };
+            assert_eq!(expected.decision_id, entry.decision_id);
+            assert_eq!(got.decision_id, "candidate_a");
+            assert_eq!(result, validator.validate(&entry, &context));
         }
     }
 
@@ -926,12 +915,11 @@ mod determinism_stress_tests {
         let mut validator = EvidenceReplayValidator::new();
 
         for i in 0..1000 {
-            let entry =
-                test_replay_entry(&format!("STRESS-{:04}", i), DecisionKind::Admit, i as u64);
+            let entry = test_replay_entry(&format!("STRESS-{i:04}"), DecisionKind::Admit, i);
             let context = matching_context(&entry);
 
             let result = validator.validate(&entry, &context);
-            assert!(result.is_match(), "Validation failed at iteration {}", i);
+            assert!(result.is_match(), "Validation failed at iteration {i}");
         }
 
         // All should have succeeded

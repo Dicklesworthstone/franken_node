@@ -1098,6 +1098,10 @@ name = "cancellation_protocol_conformance"
 path = "tests/cancellation_protocol_conformance.rs"
 
 [[test]]
+name = "control_evidence_replay"
+path = "../../tests/conformance/control_evidence_replay.rs"
+
+[[test]]
 name = "cli_subcommand_goldens"
 path = "tests/cli_subcommand_goldens.rs"
 required-features = ["test-support"]
