@@ -112,12 +112,14 @@ jobs:
             --features extended-surfaces,asupersync-transport,test-support \
             | tee inline-bin-tests.stdout.txt
           python3 -c '
-          import json, pathlib, sys
+          import json, pathlib, subprocess, sys
           sys.path.insert(0, "scripts")
           import check_inline_lib_tests as g
           listed = g.inline_test_names(pathlib.Path("inline-bin-tests.list").read_text())
-          observed = g.test_results_from_run(pathlib.Path("inline-bin-tests.stdout.txt").read_text())
-          ok_count = sum(1 for v in observed.values() if v == "ok")
+          captured = pathlib.Path("inline-bin-tests.stdout.txt").read_text()
+          result = subprocess.CompletedProcess(["cargo", "test"], int(sys.argv[1]), captured, "")
+          evidence = g.shard_evidence(listed, result)
+          ok_count = evidence["passed_count"] if evidence["passed"] else 0
           summary = {
               "schema_version": "franken-node/inline-test-execution-summary/v1",
               "target_name": "franken-node",
@@ -129,8 +131,9 @@ jobs:
               "exit_code": 0 if ok_count >= 558 else 1,
           }
           pathlib.Path("inline-bin-tests.summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-          assert ok_count >= 558, summary
-          '
+          if ok_count < 558:
+              raise SystemExit(1)
+          ' "${PIPESTATUS[0]}"
 
       - name: Upload inline binary test summary
         if: always()

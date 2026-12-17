@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import subprocess
@@ -19,6 +20,7 @@ from check_inline_lib_tests import (  # noqa: E402
     SCHEMA_SHARD_RECEIPT,
     build_shard_plan,
     classify_outcome,
+    compute_receipt_sha256,
     evaluate,
     inline_module_command,
     inline_test_names,
@@ -28,6 +30,7 @@ from check_inline_lib_tests import (  # noqa: E402
     readme_documents_inline_lane_compiled_out,
     run_shards,
     select_bounded_shards,
+    shard_evidence,
     summarize_shard_execution,
     verify_receipt_sha256,
 )
@@ -65,6 +68,12 @@ Finished `test` profile [unoptimized + debuginfo] target(s) in 9m 37s
 0 tests, 0 benchmarks
 """
 
+INLINE_OUTPUT = """running 2 tests
+test security::threshold_sig::tests::rejects_duplicate_signer - should panic ... ok
+test runtime::lane_scheduler::tests::control_lane_preempts_background ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.02s
+"""
+
 
 class InlineLibTestParserTest(unittest.TestCase):
     def test_extracts_test_names(self) -> None:
@@ -96,6 +105,9 @@ class InlineLibTestParserTest(unittest.TestCase):
     def test_threshold_is_enforced(self) -> None:
         self.assertTrue(evaluate(LIST_OUTPUT, min_tests=2)["passed"])
         self.assertFalse(evaluate(LIST_OUTPUT, min_tests=3)["passed"])
+        duplicate = evaluate(LIST_OUTPUT + LIST_OUTPUT, min_tests=3)
+        self.assertEqual(duplicate["duplicate_count"], 2)
+        self.assertFalse(duplicate["passed"])
 
 
 class InlineLibGateCliTest(unittest.TestCase):
@@ -404,6 +416,108 @@ security::threshold_sig::tests::rejects_duplicate: test
 
 
 class InlineLibShardReceiptTest(unittest.TestCase):
+    def test_recorded_rch_report_cannot_cover_new_tests_or_inconsistent_results(self) -> None:
+        log = (ROOT / "artifacts/section_10_14/bd-12n3/rch_cargo_test_idempotency_key_derivation.log")
+        captured = log.read_text(encoding="utf-8")
+        names = [
+            "separator_collision_inputs_do_not_alias_after_derivation_fix",
+            "payload_hash_and_fingerprint_use_length_prefixed_hash_inputs",
+            "derivation_enforces_domain_and_epoch_separation",
+            "registry_rejection_happens_before_derivation",
+            "published_idempotency_vectors_match_derivation",
+            "collision_check_10k_is_clean",
+        ]
+
+        def replay(output, targets=names):
+            return shard_evidence(targets, subprocess.CompletedProcess(["cargo", "test"], 0, output, ""))
+
+        self.assertTrue(replay(captured)["passed"])
+        later = "malformed_computation_name_audit_output_sanitizes_control_chars"
+        self.assertIn(f"fn {later}(", (ROOT / "tests/conformance/idempotency_key_derivation.rs").read_text())
+        old = replay(captured, [*names, later])
+        self.assertFalse(old["passed"])
+        self.assertEqual(old["libtest"]["missing_tests"], [later])
+        row = f"test {names[-1]} ... ok"
+        for label, output in {
+            "zero": "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out",
+            "partial": captured.replace(row, "").replace("6 passed", "5 passed"),
+            "substitution": captured.replace(row, f"test {later} ... ok"),
+            "duplicate": captured + "\n" + row,
+            "conflict": captured.replace(row, f"test {names[-1]} ... FAILED"),
+            "counts": captured.replace("6 passed", "7 passed"),
+            "truncated": captured.partition("test result:")[0],
+            "multiple": captured + "\n" + captured,
+            "all ignored": captured.replace("... ok", "... ignored").replace(
+                "6 passed; 0 failed; 0 ignored", "0 passed; 0 failed; 6 ignored"
+            ),
+        }.items():
+            with self.subTest(label=label):
+                result = replay(output)
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["outcome_class"], "incomplete_evidence")
+
+    def test_empty_selection_and_short_discovery_never_launch_a_shard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for listing in (ZERO_OUTPUT, LIST_OUTPUT, LIST_OUTPUT + LIST_OUTPUT):
+                path = root / "tests.list"
+                path.write_text(listing, encoding="utf-8")
+                rc = main([str(path), "--run-shards", "--min-tests", "3", "--shard-budget", "1",
+                           "--rch-bin", str(root / "absent-rch"),
+                           "--output-dir", str(root), "--receipt-jsonl", str(root / "out.jsonl")])
+                self.assertEqual(rc, 1)
+                self.assertFalse((root / "out.jsonl").exists())
+            for listing in (ZERO_OUTPUT, LIST_OUTPUT + LIST_OUTPUT):
+                plan = build_shard_plan(listing, max_tests_per_shard=1)
+                rc, reports = run_shards(plan, root / "out.jsonl", root, False, False,
+                                          lambda *_: self.fail("no valid selection"))
+                self.assertEqual((rc, reports), (1, []))
+
+    def test_fail_fast_and_partial_resume_cannot_count_historical_shards(self) -> None:
+        plan = build_shard_plan(LIST_OUTPUT, max_tests_per_shard=1)
+        plan["workspace_revision"] = hashlib.sha256(LIST_OUTPUT.encode()).hexdigest()
+        names = [shard["target_set"][0] for shard in plan["shards"]]
+        # Feed one captured-style report per exact filter, then interrupt
+        # the same plan after the first command returns without any rows.
+        completed = {
+            "runtime::lane_scheduler::tests::control_lane_preempts_background":
+                "test runtime::lane_scheduler::tests::control_lane_preempts_background ... ok\n",
+            "security::threshold_sig::tests::rejects_duplicate_signer":
+                "test security::threshold_sig::tests::rejects_duplicate_signer ... ok\n",
+        }
+        calls = []
+
+        def runner(cmd, timeout):
+            calls.append(cmd[-3])
+            output = completed[cmd[-3]]
+            if output:
+                output += "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n"
+            return subprocess.CompletedProcess(cmd, 0, "", output)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            path = root / "results.jsonl"
+            self.assertEqual(run_shards(plan, path, root, False, True, runner)[0], 0)
+            first = completed[names[0]]
+            completed[names[0]] = ""
+            rc, reports = run_shards(plan, path, root, False, True, runner)
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0]["exit_code"], 0)
+            self.assertFalse(reports[0]["passed"])
+            self.assertEqual(summarize_shard_execution(plan, reports, rc)["executed_tests"], 0)
+            completed[names[0]] = first
+            calls.clear()
+            rc, reports = run_shards(plan, path, root, True, True, runner)
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, names[:1])
+            self.assertEqual(summarize_shard_execution(plan, reports, rc)["executed_tests"], 2)
+            subset = select_bounded_shards(plan, 1)
+            rc, reports = run_shards(subset, path, root, True, True, runner)
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, names[:1])
+            self.assertEqual(summarize_shard_execution(subset, reports, rc)["executed_tests"], 1)
+
     def test_run_shards_writes_receipts_and_output_files(self) -> None:
         plan = build_shard_plan(LIST_OUTPUT, max_tests_per_shard=1)
         calls: list[list[str]] = []
@@ -415,13 +529,16 @@ class InlineLibShardReceiptTest(unittest.TestCase):
             return subprocess.CompletedProcess(
                 command,
                 0,
-                stdout=f"running 1 test\ntest {test_name} ... ok\n",
+                stdout=(
+                    f"running 1 test\ntest {test_name} ... ok\n"
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n"
+                ),
                 stderr="",
             )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            rc = run_shards(
+            rc, reports = run_shards(
                 plan,
                 receipt_jsonl=root / "receipts.jsonl",
                 output_dir=root / "shards",
@@ -437,6 +554,7 @@ class InlineLibShardReceiptTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(len(calls), 2)
             self.assertEqual(len(receipts), 2)
+            self.assertEqual(reports, receipts)
             self.assertEqual(receipts[0]["schema_version"], SCHEMA_SHARD_RECEIPT)
             self.assertTrue(receipts[0]["passed"])
             self.assertEqual(receipts[0]["outcome_class"], "passed")
@@ -455,7 +573,7 @@ class InlineLibShardReceiptTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            rc = run_shards(
+            rc, _ = run_shards(
                 plan,
                 receipt_jsonl=root / "receipts.jsonl",
                 output_dir=root / "shards",
@@ -478,7 +596,7 @@ class InlineLibShardReceiptTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            rc = run_shards(
+            rc, _ = run_shards(
                 plan,
                 receipt_jsonl=root / "receipts.jsonl",
                 output_dir=root / "shards",
@@ -494,14 +612,15 @@ class InlineLibShardReceiptTest(unittest.TestCase):
             self.assertEqual(receipt["timeout_seconds"], 3)
             self.assertIn("timed out", receipt["stderr_summary"])
 
-    def test_resume_skips_previously_passed_shard(self) -> None:
+    def test_resume_requires_the_latest_verified_shard_and_actual_transcripts(self) -> None:
         plan = build_shard_plan(LIST_OUTPUT, max_tests_per_shard=2)
+        plan["workspace_revision"] = hashlib.sha256(LIST_OUTPUT.encode()).hexdigest()
         calls = 0
 
         def runner(command: list[str], timeout_seconds: int) -> subprocess.CompletedProcess[str]:
             nonlocal calls
             calls += 1
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout=INLINE_OUTPUT, stderr="")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -517,17 +636,51 @@ class InlineLibShardReceiptTest(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            rc = run_shards(
-                plan,
-                receipt_jsonl=root / "receipts.jsonl",
-                output_dir=root / "shards",
-                resume=True,
-                fail_fast=False,
-                runner=runner,
-            )
+            def resume():
+                rc, receipts = run_shards(
+                    plan, root / "receipts.jsonl", root / "shards", True, False, runner
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(receipts), 1)
+                summary = summarize_shard_execution(plan, receipts, rc)
+                self.assertEqual(summary["executed_tests"], 2)
+                return receipts[0]
 
-            self.assertEqual(rc, 0)
-            self.assertEqual(calls, 0)
+            genuine = resume()
+            self.assertEqual(calls, 1, "a naked pass flag must rerun")
+            self.assertEqual(resume(), genuine)
+            self.assertEqual(calls, 1, "the validated result must be reused")
+            with Path(genuine["stdout_path"]).open("a", encoding="utf-8") as log:
+                log.write("late output\n")
+            next_attempt = resume()
+            self.assertEqual(calls, 2)
+            self.assertNotEqual(next_attempt["stdout_path"], genuine["stdout_path"])
+            self.assertTrue(Path(genuine["stdout_path"]).read_text().endswith("late output\n"))
+            for expected, field, replacement in [
+                (3, "receipt_sha256", "sha256:" + "0" * 64),
+                (4, "exit_code", 1),
+                (5, "command", ["cargo", "test", "--lib"]),
+                (6, "observed_results", {"unrelated": "ok"}),
+                (7, "target_set", ["unrelated"]),
+                (8, "plan_id", "other-plan"),
+                (9, "exit_code", False),
+            ]:
+                with self.subTest(field=field):
+                    tampered = {**next_attempt, field: replacement}
+                    if field != "receipt_sha256":
+                        tampered["receipt_sha256"] = compute_receipt_sha256(tampered)
+                    with (root / "receipts.jsonl").open("a", encoding="utf-8") as log:
+                        log.write(json.dumps(tampered) + "\n")
+                    next_attempt = resume()
+                    self.assertEqual(calls, expected)
+
+            plan["workspace_revision"] = hashlib.sha256(NOISE_OUTPUT.encode()).hexdigest()
+            resume()
+            self.assertEqual(calls, 10)
+            plan["workspace_revision"] = None
+            resume()
+            resume()
+            self.assertEqual(calls, 12)
 
     def test_classify_outcome_distinguishes_compile_and_infra_failures(self) -> None:
         self.assertEqual(classify_outcome(0, "", ""), "passed")
@@ -607,7 +760,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(franken_node_inline_tests)
             self.assertIn("nested.rs:5", bad["nested_inner_tests"][0])
 
     def test_run_shards_collects_observed_results_from_stderr_stream(self) -> None:
-        plan = build_shard_plan(LIST_OUTPUT, max_tests_per_shard=2)
+        plan = build_shard_plan(
+            LIST_OUTPUT + "\nperf::timing::tests::manual_timing_probe: test\n",
+            max_tests_per_shard=3,
+        )
 
         def runner(command: list[str], timeout_seconds: int) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(
@@ -619,12 +775,13 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(franken_node_inline_tests)
                     "test security::threshold_sig::tests::rejects_duplicate_signer - should panic ... ok\n"
                     "test runtime::lane_scheduler::tests::control_lane_preempts_background ... ok\n"
                     "test perf::timing::tests::manual_timing_probe ... ignored, manual benchmark\n"
+                    "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 50 filtered out\n"
                 ),
             )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            rc = run_shards(
+            rc, reports = run_shards(
                 plan,
                 receipt_jsonl=root / "receipts.jsonl",
                 output_dir=root / "shards",
@@ -642,6 +799,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(franken_node_inline_tests)
             self.assertEqual(receipt["passed_count"], 2)
             self.assertEqual(receipt["failed_count"], 0)
             self.assertEqual(receipt["ignored_count"], 1)
+            summary = summarize_shard_execution(plan, reports, rc)
+            self.assertEqual(summary["executed_tests"], 2)
+            self.assertEqual(summary["ignored_tests"], 1)
             self.assertTrue(verify_receipt_sha256(receipt))
 
     def test_select_bounded_shards_prioritizes_changed_modules_and_rotates(self) -> None:
@@ -692,8 +852,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(franken_node_inline_tests)
                 101,
                 stdout=(
                     "running 2 tests\n"
-                    "test security::threshold_sig::tests::accepts_quorum ... ok\n"
-                    "test security::threshold_sig::tests::rejects_duplicate_signer ... FAILED\n"
+                    "test runtime::lane_scheduler::tests::background_yields_to_realtime ... ok\n"
+                    "test runtime::lane_scheduler::tests::control_lane_preempts_background ... FAILED\n"
                     "test result: FAILED. 1 passed; 1 failed; 0 ignored\n"
                 ),
                 stderr="",
@@ -702,7 +862,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(franken_node_inline_tests)
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             receipt_jsonl = root / "receipts.jsonl"
-            rc = run_shards(
+            rc, reports = run_shards(
                 plan,
                 receipt_jsonl=receipt_jsonl,
                 output_dir=root / "shards",
@@ -722,7 +882,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(franken_node_inline_tests)
             rec["passed"] = True
             self.assertFalse(verify_receipt_sha256(rec))
 
-            summary = summarize_shard_execution(plan, receipt_jsonl, rc)
+            summary = summarize_shard_execution(plan, reports, rc)
             self.assertEqual(summary["exit_code"], 1)
             self.assertEqual(summary["failed_tests"], 1)
 

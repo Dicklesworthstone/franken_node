@@ -22,6 +22,7 @@ import shlex
 import subprocess
 import sys
 import tomllib
+import uuid
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -166,11 +167,13 @@ def evaluate(cargo_list_output: str, min_tests: int) -> dict[str, object]:
         raise ValueError("min_tests must be at least 1")
 
     tests = inline_test_names(cargo_list_output)
+    duplicates = len(tests) - len(set(tests))
     return {
         "schema_version": SCHEMA_LIST,
         "test_count": len(tests),
+        "duplicate_count": duplicates,
         "min_tests": min_tests,
-        "passed": len(tests) >= min_tests,
+        "passed": not duplicates and len(tests) >= min_tests,
         "sample_tests": tests[:10],
     }
 
@@ -375,6 +378,7 @@ def libtest_result(
     modules: Sequence[str] = (),
     required_tests: Sequence[str] = (),
     only_passes_under: str | None = None,
+    planned_tests: Sequence[str] = (),
 ) -> dict[str, object]:
     """Require passing rows for every requested module and test, even on exit zero."""
     output = result.stdout + "\n" + result.stderr
@@ -386,10 +390,16 @@ def libtest_result(
         if not any(name.startswith(f"{module}::") and len(name) > len(module) + 2 for name in passing)
     ]
     missing_tests = sorted(set(required_tests).difference(passing))
+    planned = set(planned_tests)
+    if planned:
+        # A libtest listing includes explicitly ignored tests. Require those
+        # rows too, but never credit them as passes or accept an all-ignored run.
+        missing_tests.extend(sorted(planned.difference(observed)))
     unexpected = [
         name for name, status in rows
-        if only_passes_under is not None
-        and (status != "ok" or not name.startswith(only_passes_under))
+        if (planned and name not in planned)
+        or (only_passes_under is not None
+            and (status != "ok" or not name.startswith(only_passes_under)))
     ]
     summaries = [
         line.strip() for line in strip_ansi(output).splitlines()
@@ -400,7 +410,8 @@ def libtest_result(
     ignored = sum(status == "ignored" for status in observed.values())
     passed = (
         result.returncode == 0
-        and bool(modules or required_tests)
+        and bool(modules or required_tests or planned)
+        and len(planned) == len(planned_tests)
         and bool(passing)
         and not missing
         and not missing_tests
@@ -424,6 +435,7 @@ def libtest_result(
             "missing_modules": missing,
             "missing_tests": missing_tests,
             "unexpected_rows": unexpected,
+            **({"observed_results": observed} if planned else {}),
         },
     }
 
@@ -510,21 +522,102 @@ def classify_outcome(exit_code: int, stdout: str, stderr: str) -> str:
     return "unknown_failure"
 
 
-def existing_passed_receipts(receipt_jsonl: Path) -> set[tuple[str, str]]:
-    passed: set[tuple[str, str]] = set()
-    if not receipt_jsonl.exists():
-        return passed
-    for raw_line in receipt_jsonl.read_text(encoding="utf-8").splitlines():
-        if not raw_line.strip():
-            continue
+def workspace_revision(root: Path) -> str | None:
+    """Reusing a prior result requires identifiable, unchanged build inputs."""
+    revisions = []
+    siblings = ("franken_engine", "frankentui", "fastapi_rust", "sqlmodel_rust")
+    for repo in [root, *(root.parent / name for name in siblings)]:
         try:
-            receipt = json.loads(raw_line)
-        except json.JSONDecodeError:
-            continue
-        passed_value = receipt.get("passed")
-        if isinstance(passed_value, bool) and passed_value:
-            passed.add((str(receipt.get("shard_id")), str(receipt.get("target_hash"))))
-    return passed
+            identity = subprocess.check_output(
+                ["git", "rev-parse", "--verify", "HEAD"], cwd=repo,
+                stderr=subprocess.DEVNULL, timeout=15,
+            ).decode("ascii").strip()
+            dirty = subprocess.check_output(
+                ["git", "--no-optional-locks", "status", "--porcelain", "--",
+                 ".cargo", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+                 "build.rs", "crates", "sdk", "tests", "scripts"],
+                cwd=repo, stderr=subprocess.DEVNULL, timeout=15,
+            )
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return None
+        if dirty or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", identity):
+            return None
+        revisions.append(identity)
+    return target_hash(revisions)
+
+
+def latest_shard_receipts(receipt_jsonl: Path) -> dict[str, dict[str, object]]:
+    """Later failures and invalid receipts supersede earlier successes."""
+    latest = {}
+    if not receipt_jsonl.exists():
+        return latest
+    with receipt_jsonl.open("rb") as source:
+        for line in source:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                record = None
+            if not isinstance(record, dict) or not isinstance(record.get("shard_id"), str):
+                # We cannot tell which attempt a truncated record replaced.
+                latest.clear()
+            else:
+                latest[record["shard_id"]] = record
+    return latest
+
+
+def shard_evidence(targets: Sequence[str], completed: subprocess.CompletedProcess[str]) -> dict:
+    report = libtest_result("inline-shard", completed, planned_tests=targets)
+    details = report["details"]
+    observed = details.pop("observed_results", {})
+    passed = report["status"] == "PASS"
+    outcome = classify_outcome(completed.returncode, completed.stdout, completed.stderr)
+    if not passed and completed.returncode == 0:
+        outcome = "incomplete_evidence"
+    return {
+        "exit_code": completed.returncode,
+        "passed": passed,
+        "outcome_class": outcome,
+        "passed_count": sum(v == "ok" for v in observed.values()),
+        "failed_count": sum(v == "FAILED" for v in observed.values()),
+        "ignored_count": sum(v == "ignored" for v in observed.values()),
+        "stdout_sha256": hashlib.sha256(completed.stdout.encode()).hexdigest(),
+        "stderr_sha256": hashlib.sha256(completed.stderr.encode()).hexdigest(),
+        "observed_results": observed,
+        "libtest": details,
+    }
+
+
+def verified_prior_pass(
+    prior: dict, expected: dict, output_dir: Path,
+) -> bool:
+    """A receipt checksum alone cannot show that the named tests ran."""
+    if (not prior or not expected["workspace_revision"]
+            or prior.get("passed") is not True
+            or any(prior.get(k) != v for k, v in expected.items())):
+        return False
+    attempt = prior.get("attempt")
+    if not isinstance(attempt, str) or not re.fullmatch("[0-9a-f]{32}", attempt):
+        return False
+    try:
+        if not verify_receipt_sha256(prior):
+            return False
+        streams = []
+        for stream in ("stdout", "stderr"):
+            path = output_dir / f"{expected['shard_id']}.{attempt}.{stream}.txt"
+            if (prior.get(f"{stream}_path") != str(path)
+                    or path.is_symlink() or not path.is_file()):
+                return False
+            streams.append(path.read_bytes().decode("utf-8"))
+        actual = shard_evidence(
+            expected["target_set"], subprocess.CompletedProcess(expected["command"], 0, *streams)
+        )
+        # Compare canonical encodings, including JSON booleans versus
+        # numeric counts. Python equality alone considers False equal to 0.
+        return actual["passed"] and verify_receipt_sha256({**prior, **expected, **actual})
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 Runner = Callable[[Sequence[str], int], subprocess.CompletedProcess[str]]
@@ -555,17 +648,34 @@ def run_shards(
     resume: bool,
     fail_fast: bool,
     runner: Runner = default_runner,
-) -> int:
+) -> tuple[int, list[dict]]:
+    reports = []
+    selected = [name for shard in plan["shards"] for name in shard["target_set"]]
+    if (
+        not selected
+        or len(set(selected)) != len(selected)
+        or len(selected) != plan["total_tests"]
+        or len(plan["shards"]) != plan["total_shards"]
+    ):
+        return 1, reports
     output_dir.mkdir(parents=True, exist_ok=True)
     receipt_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    passed_receipts = existing_passed_receipts(receipt_jsonl) if resume else set()
+    previous = latest_shard_receipts(receipt_jsonl) if resume else {}
+    attempt = uuid.uuid4().hex
     exit_status = 0
 
     with receipt_jsonl.open("a", encoding="utf-8") as handle:
         for shard in plan["shards"]:
             shard_id = str(shard["shard_id"])
-            shard_target_hash = str(shard["target_hash"])
-            if (shard_id, shard_target_hash) in passed_receipts:
+            identity = {
+                "schema_version": SCHEMA_SHARD_RECEIPT,
+                "plan_id": plan["plan_id"],
+                "workspace_revision": plan.get("workspace_revision"),
+                **shard,
+            }
+            prior = previous.get(shard_id)
+            if prior and verified_prior_pass(prior, identity, output_dir):
+                reports.append(prior)
                 continue
 
             command = list(shard["command"])
@@ -583,53 +693,39 @@ def run_shards(
                 if stderr:
                     stderr = f"{stderr}\n"
                 stderr = f"{stderr}command timed out after {timeout_seconds} seconds"
+            except OSError as exc:
+                returncode, stdout, stderr = 127, "", str(exc)
             ended_at = utc_timestamp()
-            stdout_path = output_dir / f"{shard_id}.stdout.txt"
-            stderr_path = output_dir / f"{shard_id}.stderr.txt"
-            stdout_path.write_text(stdout, encoding="utf-8")
-            stderr_path.write_text(stderr, encoding="utf-8")
-            observed = dict(test_rows_from_run(f"{stdout}\n{stderr}"))
-            passed_count = sum(1 for v in observed.values() if v == "ok")
-            failed_count = sum(1 for v in observed.values() if v == "FAILED")
-            ignored_count = sum(1 for v in observed.values() if v == "ignored")
-            outcome_class = classify_outcome(returncode, stdout, stderr)
+            stdout_path = output_dir / f"{shard_id}.{attempt}.stdout.txt"
+            stderr_path = output_dir / f"{shard_id}.{attempt}.stderr.txt"
+            for path, data in ((stdout_path, stdout), (stderr_path, stderr)):
+                with path.open("xb") as stream:
+                    stream.write(data.encode("utf-8"))
+            evidence = shard_evidence(
+                shard["target_set"], subprocess.CompletedProcess(command, returncode, stdout, stderr)
+            )
             receipt: dict[str, object] = {
-                "schema_version": SCHEMA_SHARD_RECEIPT,
-                "plan_id": plan["plan_id"],
-                "shard_id": shard_id,
-                "shard_index": shard["shard_index"],
-                "total_shards": shard["total_shards"],
-                "target_hash": shard_target_hash,
-                "target_set": shard["target_set"],
-                "test_filter": shard["test_filter"],
-                "exact": shard["exact"],
-                "command": command,
-                "command_display": shell_command(command),
-                "timeout_seconds": timeout_seconds,
+                **identity,
+                **evidence,
+                "attempt": attempt,
                 "started_at": started_at,
                 "ended_at": ended_at,
-                "exit_code": returncode,
-                "passed": returncode == 0,
-                "outcome_class": outcome_class,
-                "passed_count": passed_count,
-                "failed_count": failed_count,
-                "ignored_count": ignored_count,
                 "stdout_path": str(stdout_path),
                 "stderr_path": str(stderr_path),
                 "stdout_summary": stream_summary(stdout),
                 "stderr_summary": stream_summary(stderr),
-                "observed_results": observed,
             }
             receipt["receipt_sha256"] = compute_receipt_sha256(receipt)
             handle.write(json.dumps(receipt, sort_keys=True) + "\n")
             handle.flush()
+            reports.append(receipt)
 
-            if returncode != 0:
+            if not evidence["passed"]:
                 exit_status = 1
-                if fail_fast or outcome_class in {"rch_infra_failure", "timeout"}:
+                if fail_fast or evidence["outcome_class"] in {"rch_infra_failure", "timeout"}:
                     break
 
-    return exit_status
+    return exit_status, reports
 
 
 def cargo_lib_test_enabled(cargo_toml: Path) -> bool:
@@ -654,24 +750,18 @@ def cargo_bin_test_enabled(cargo_toml: Path, bin_name: str = "franken-node") -> 
 
 def summarize_shard_execution(
     plan: dict[str, object],
-    receipt_jsonl: Path,
+    reports: Sequence[dict],
     exit_code: int,
 ) -> dict[str, object]:
-    merged_results: dict[str, str] = {}
-    if receipt_jsonl.is_file():
-        for raw_line in receipt_jsonl.read_text(encoding="utf-8").splitlines():
-            if not raw_line.strip():
-                continue
-            try:
-                rec = json.loads(raw_line)
-            except json.JSONDecodeError:
-                continue
-            if rec.get("plan_id") != plan.get("plan_id"):
-                continue
-            results = rec.get("observed_results", {})
-            if isinstance(results, dict):
-                for name, status in results.items():
-                    merged_results[str(name)] = str(status)
+    # Count only this invocation's selected, executed or verified shards.
+    # A previous rotation or a test skipped by fail-fast cannot contribute.
+    selected = {shard["shard_id"]: set(shard["target_set"]) for shard in plan["shards"]}
+    merged_results = {
+        name: status
+        for rec in reports
+        for name, status in rec["observed_results"].items()
+        if name in selected.get(rec["shard_id"], ()) and (status != "ok" or rec["passed"])
+    }
     observed_ok = sum(1 for status in merged_results.values() if status == "ok")
     observed_failed = sum(1 for status in merged_results.values() if status == "FAILED")
     observed_ignored = sum(1 for status in merged_results.values() if status == "ignored")
@@ -957,7 +1047,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--receipt-jsonl", type=Path, default=DEFAULT_RECEIPT_JSONL)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_SHARD_OUTPUT_DIR)
-    parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--resume", action="store_true",
+        help="Reuse only verified results for the same clean workspace, targets and command.",
+    )
     parser.add_argument(
         "--fail-fast",
         action="store_true",
@@ -1044,6 +1137,14 @@ def main(argv: list[str] | None = None) -> int:
         output = sys.stdin.read()
 
     if args.emit_shard_plan or args.run_shards:
+        discovery = evaluate(output, args.min_tests)
+        if not discovery["passed"]:
+            print(
+                f"Invalid inline test discovery ({discovery['test_count']} rows, "
+                f"{discovery['duplicate_count']} duplicates, minimum {args.min_tests})",
+                file=sys.stderr,
+            )
+            return 1
         plan = build_shard_plan(
             output,
             max_tests_per_shard=args.max_tests_per_shard,
@@ -1077,7 +1178,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
         if not args.run_shards:
             return 0 if plan["total_shards"] else 1
-        rc = run_shards(
+        plan["workspace_revision"] = workspace_revision(Path(__file__).resolve().parents[1])
+        rc, reports = run_shards(
             plan,
             receipt_jsonl=args.receipt_jsonl,
             output_dir=args.output_dir,
@@ -1085,7 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
             fail_fast=args.fail_fast,
         )
         if args.summary_json:
-            summary = summarize_shard_execution(plan, args.receipt_jsonl, rc)
+            summary = summarize_shard_execution(plan, reports, rc)
             args.summary_json.parent.mkdir(parents=True, exist_ok=True)
             args.summary_json.write_text(
                 json.dumps(summary, indent=2, sort_keys=True) + "\n",
@@ -1103,8 +1205,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not result["passed"]:
             print(
-                "Expected cargo test --lib -- --list to discover inline tests; "
-                "the library test harness may be disabled.",
+                f"Expected unique inline tests at or above the minimum "
+                f"({result['duplicate_count']} duplicate rows).",
                 file=sys.stderr,
             )
 
