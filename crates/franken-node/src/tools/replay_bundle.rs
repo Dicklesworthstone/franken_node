@@ -744,12 +744,14 @@ struct PreparedEvent {
     original_index: usize,
 }
 
+// Keep fields in canonical JSON order. The payload and snapshot have already
+// been canonicalized when their event was prepared.
 #[derive(Serialize)]
 struct PreparedEventSortKey<'a> {
     event_type: EventType,
     payload: &'a Value,
-    state_snapshot: &'a Option<Value>,
     policy_version: &'a Option<String>,
+    state_snapshot: &'a Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -1432,70 +1434,72 @@ fn validate_nonempty_field(field: &str, value: &str) -> Result<(), ReplayBundleE
     Ok(())
 }
 
-fn prepared_event_sort_key(
-    event_type: EventType,
-    payload: &Value,
-    state_snapshot: &Option<Value>,
-    policy_version: &Option<String>,
-) -> Result<Vec<u8>, ReplayBundleError> {
-    let key = PreparedEventSortKey {
-        event_type,
-        payload,
-        state_snapshot,
-        policy_version,
-    };
-    let value = serde_json::to_value(key)?;
-    let canonical = canonicalize_value(&value, "$.event_sort_key")?;
-    canonical_json_bytes(&canonical)
-}
-
 fn compute_same_timestamp_causal_depths(prepared: &[PreparedEvent]) -> Vec<u64> {
-    let mut depths = vec![None; prepared.len()];
-    let mut visiting_epoch = vec![0_usize; prepared.len()];
-    let mut computed = Vec::with_capacity(prepared.len());
-    for index in 0..prepared.len() {
-        let epoch = index.saturating_add(1);
-        let depth =
-            same_timestamp_causal_depth(index, prepared, &mut depths, &mut visiting_epoch, epoch);
-        computed.push(depth);
+    let mut depths = vec![0_u64; prepared.len()];
+    let mut seen = vec![false; prepared.len()];
+    let mut chain = Vec::new();
+    for start in 0..prepared.len() {
+        let mut current = start;
+        // A parent may occur later in a raw log. Keep the pending children on
+        // the heap even for a chain spanning the entire input. A back edge to
+        // an unfinished node observes zero, the original cycle tie-break.
+        while !seen[current] {
+            seen[current] = true;
+            let event = &prepared[current];
+            let Some(parent) = event
+                .causal_parent
+                .and_then(|id| id.checked_sub(1))
+                .and_then(|id| usize::try_from(id).ok())
+            else {
+                break;
+            };
+            if parent == current
+                || parent >= prepared.len()
+                || prepared[parent].timestamp_micros != event.timestamp_micros
+            {
+                break;
+            }
+            chain.push(current);
+            current = parent;
+        }
+        let mut depth = depths[current];
+        while let Some(child) = chain.pop() {
+            depth = depth.saturating_add(1);
+            depths[child] = depth;
+        }
     }
-    computed
+    depths
 }
 
-fn same_timestamp_causal_depth(
-    index: usize,
-    prepared: &[PreparedEvent],
-    depths: &mut [Option<u64>],
-    visiting_epoch: &mut [usize],
-    epoch: usize,
-) -> u64 {
-    if let Some(depth) = depths[index] {
-        return depth;
+fn order_prepared_events(prepared: &mut [PreparedEvent]) -> Result<(), ReplayBundleError> {
+    if prepared.iter().any(|event| event.causal_parent.is_some()) {
+        let depths = compute_same_timestamp_causal_depths(prepared);
+        for (event, depth) in prepared.iter_mut().zip(depths) {
+            event.causal_depth = depth;
+        }
     }
-    if visiting_epoch[index] == epoch {
-        depths[index] = Some(0);
-        return 0;
+    prepared.sort_by_key(|event| (event.timestamp_micros, event.causal_depth));
+    for tied in prepared.chunk_by_mut(|left, right| {
+        left.timestamp_micros == right.timestamp_micros && left.causal_depth == right.causal_depth
+    }) {
+        if tied.len() == 1 {
+            continue;
+        }
+        for event in tied.iter_mut() {
+            event.sort_key = serde_json::to_vec(&PreparedEventSortKey {
+                event_type: event.event_type,
+                payload: &event.payload,
+                policy_version: &event.policy_version,
+                state_snapshot: &event.state_snapshot,
+            })?;
+        }
+        tied.sort_unstable_by(|left, right| {
+            left.sort_key
+                .cmp(&right.sort_key)
+                .then_with(|| left.original_index.cmp(&right.original_index))
+        });
     }
-    visiting_epoch[index] = epoch;
-    let depth = prepared[index]
-        .causal_parent
-        .and_then(|parent| {
-            let parent_index = usize::try_from(parent.checked_sub(1)?).ok()?;
-            if parent_index >= prepared.len()
-                || parent_index == index
-                || prepared[parent_index].timestamp_micros != prepared[index].timestamp_micros
-            {
-                return None;
-            }
-            Some(
-                same_timestamp_causal_depth(parent_index, prepared, depths, visiting_epoch, epoch)
-                    .saturating_add(1),
-            )
-        })
-        .unwrap_or(0);
-    visiting_epoch[index] = 0;
-    depths[index] = Some(depth);
-    depth
+    Ok(())
 }
 
 pub fn generate_replay_bundle(
@@ -1521,12 +1525,6 @@ pub fn generate_replay_bundle(
             Some(snapshot) => Some(canonicalize_value(snapshot, "$.state_snapshot")?),
             None => None,
         };
-        let sort_key = prepared_event_sort_key(
-            event.event_type,
-            &payload,
-            &state_snapshot,
-            &event.policy_version,
-        )?;
         prepared.push(PreparedEvent {
             normalized_timestamp,
             timestamp_micros,
@@ -1535,24 +1533,13 @@ pub fn generate_replay_bundle(
             causal_parent: event.causal_parent,
             state_snapshot,
             policy_version: event.policy_version.clone(),
-            sort_key,
+            sort_key: Vec::new(),
             causal_depth: 0,
             original_index: idx,
         });
     }
 
-    let causal_depths = compute_same_timestamp_causal_depths(&prepared);
-    for (event, causal_depth) in prepared.iter_mut().zip(causal_depths) {
-        event.causal_depth = causal_depth;
-    }
-
-    prepared.sort_by(|left, right| {
-        left.timestamp_micros
-            .cmp(&right.timestamp_micros)
-            .then_with(|| left.causal_depth.cmp(&right.causal_depth))
-            .then_with(|| left.sort_key.cmp(&right.sort_key))
-            .then_with(|| left.original_index.cmp(&right.original_index))
-    });
+    order_prepared_events(&mut prepared)?;
 
     let mut original_to_new = vec![0_u64; event_log.len()];
     for (new_index, event) in prepared.iter().enumerate() {
@@ -1560,8 +1547,18 @@ pub fn generate_replay_bundle(
             u64::try_from(new_index.saturating_add(1)).unwrap_or(u64::MAX);
     }
 
+    let initial_state_snapshot = prepared
+        .iter_mut()
+        .find_map(|event| event.state_snapshot.take())
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let policy_version = prepared
+        .iter_mut()
+        .find_map(|event| event.policy_version.take())
+        .filter(|version| !version.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_POLICY_VERSION.to_string());
+
     let timeline: Vec<TimelineEvent> = prepared
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(index, event)| {
             let sequence_number = u64::try_from(index.saturating_add(1)).unwrap_or(u64::MAX);
@@ -1580,26 +1577,15 @@ pub fn generate_replay_bundle(
             };
             TimelineEvent {
                 sequence_number,
-                timestamp: event.normalized_timestamp.clone(),
+                timestamp: event.normalized_timestamp,
                 event_type: event.event_type,
-                payload: event.payload.clone(),
+                payload: event.payload,
                 causal_parent,
             }
         })
         .collect();
 
     let created_at = derive_created_at(&timeline);
-
-    let initial_state_snapshot = prepared
-        .iter()
-        .find_map(|event| event.state_snapshot.clone())
-        .unwrap_or_else(|| Value::Object(Map::new()));
-
-    let policy_version = prepared
-        .iter()
-        .find_map(|event| event.policy_version.clone())
-        .filter(|version| !version.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_POLICY_VERSION.to_string());
 
     let cached_timeline = prepare_cached_canonical_timeline(&timeline)?;
     #[cfg(debug_assertions)]
@@ -3699,6 +3685,97 @@ mod tests {
         assert_eq!(depths.first(), Some(&0));
         assert_eq!(depths.get(1), Some(&1));
         assert_eq!(depths.get(4_095), Some(&4_095));
+    }
+
+    #[test]
+    fn same_timestamp_reverse_chain_orders_the_full_event_limit_without_sort_keys() {
+        let mut prepared: Vec<_> = (0..MAX_PREPARED_EVENTS)
+            .map(|index| {
+                let parent =
+                    (index + 1 < MAX_PREPARED_EVENTS).then(|| u64::try_from(index + 2).unwrap());
+                same_timestamp_prepared_event(index, parent)
+            })
+            .collect();
+        order_prepared_events(&mut prepared).unwrap();
+        for (depth, event) in prepared.iter().enumerate() {
+            assert_eq!(event.original_index, MAX_PREPARED_EVENTS - 1 - depth);
+            assert_eq!(event.causal_depth, u64::try_from(depth).unwrap());
+            assert!(event.sort_key.is_empty());
+        }
+    }
+
+    #[test]
+    fn same_timestamp_depths_preserve_back_edges_and_chains_into_a_cycle() {
+        // 1 -> 2 -> 3 -> 1, then 5 -> 4 -> 3. The last event references
+        // the first but has a different timestamp.
+        let mut prepared: Vec<_> = [2, 3, 1, 3, 4, 6, 0, u64::MAX, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| same_timestamp_prepared_event(index, Some(id)))
+            .collect();
+        prepared[8].timestamp_micros += 1;
+        assert_eq!(
+            compute_same_timestamp_causal_depths(&prepared),
+            [3, 2, 1, 2, 3, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn tied_event_keys_order_policy_before_snapshot_and_keep_original_parent_identity() {
+        let event = |policy: &str, snapshot: &str| {
+            RawEvent::new(
+                "2026-02-20T10:00:00Z",
+                EventType::StateChange,
+                serde_json::json!({"z": [{"b":2,"a":1}], "a":"€\n"}),
+            )
+            .with_policy_version(policy)
+            .with_state_snapshot(serde_json::json!({"epoch": snapshot}))
+        };
+        let events = [
+            event("v2", "a"),
+            event("v1", "z"),
+            event("v1", "z"),
+            RawEvent::new(
+                "2026-02-20T05:00:00-05:00",
+                EventType::ExternalSignal,
+                Value::Null,
+            )
+            .with_causal_parent(3),
+        ];
+        let bundle = generate_replay_bundle("INC-KEY-ORDER", &events).unwrap();
+        assert_eq!(bundle.policy_version, "v1");
+        assert_eq!(
+            bundle.initial_state_snapshot,
+            serde_json::json!({"epoch":"z"})
+        );
+        assert_eq!(bundle.timeline[3].event_type, EventType::ExternalSignal);
+        assert_eq!(bundle.timeline[3].causal_parent, Some(2));
+        assert_eq!(bundle.timeline[0].payload, events[0].payload);
+        assert!(validate_bundle_integrity(&bundle).unwrap());
+    }
+
+    #[test]
+    fn only_equal_timestamp_and_depth_use_canonical_sort_bytes() {
+        let mut prepared = [
+            same_timestamp_prepared_event(0, None),
+            same_timestamp_prepared_event(1, None),
+            same_timestamp_prepared_event(2, Some(1)),
+            same_timestamp_prepared_event(3, None),
+        ];
+        prepared[3].timestamp_micros += 1;
+        prepared[1].state_snapshot = Some(serde_json::json!({"epoch":7}));
+        prepared[1].policy_version = Some("v1".to_owned());
+        order_prepared_events(&mut prepared).unwrap();
+        assert_eq!(
+            prepared[0].sort_key.as_slice(),
+            br#"{"event_type":"policy_eval","payload":{"index":0},"policy_version":null,"state_snapshot":null}"#
+        );
+        assert_eq!(
+            prepared[1].sort_key.as_slice(),
+            br#"{"event_type":"policy_eval","payload":{"index":1},"policy_version":"v1","state_snapshot":{"epoch":7}}"#
+        );
+        assert!(prepared[2].sort_key.is_empty());
+        assert!(prepared[3].sort_key.is_empty());
     }
 
     fn fixture_signing_key() -> ed25519_dalek::SigningKey {
