@@ -2405,7 +2405,7 @@ impl CapabilityGate {
         // bd-1vjbv: Modernized signature verification - support both HMAC (legacy) and Ed25519 (modern)
         let signature_valid = if let Some(verifying_key) = &self.verifying_key {
             // Modern Ed25519 signature verification
-            self.verify_ed25519_signature(&cap.signature, &payload, verifying_key)?
+            Self::verify_ed25519_signature(&cap.signature, &payload, verifying_key)
         } else {
             // Legacy HMAC verification for backwards compatibility
             let expected_signature = keyed_digest(&self.verification_secret, &payload)?;
@@ -2516,9 +2516,11 @@ impl CapabilityGate {
         // SECURITY FIX: Atomic check-and-consume to prevent TOCTOU race
         // Previous code had TOCTOU: check if consumed, then later consume, allowing
         // race where two threads both pass check but both consume same single-use token.
-        let replay_key = cap.single_use.then(|| replay_store_key(cap));
-
         if cap.single_use {
+            // In-memory consumption checks the token ID atomically. Only
+            // persistent stores need the scope and signature transcript.
+            // An unavailable store must still be consulted and fail closed.
+            let replay_key = (!self.replay_store.is_memory_only()).then(|| replay_store_key(cap));
             if consume_single_use {
                 // Consume path: atomic check-and-consume to prevent replay races
                 if self.replay_store.is_memory_only()
@@ -2687,25 +2689,22 @@ impl CapabilityGate {
         push_bounded(&mut self.audit_log, event, MAX_AUDIT_LOG_ENTRIES);
     }
 
-    // bd-1vjbv: Ed25519 signature verification helper
     fn verify_ed25519_signature(
-        &self,
         signature_hex: &str,
         payload: &str,
         verifying_key: &VerifyingKey,
-    ) -> Result<bool, RemoteCapError> {
-        // Decode hex signature
-        let Ok(signature_bytes) = hex::decode(signature_hex) else {
-            return Ok(false);
-        };
-
-        if signature_bytes.len() != 64 {
-            return Ok(false); // Invalid signature length
+    ) -> bool {
+        // The signed wire format uses lowercase hex. The durable replay key
+        // commits to that exact spelling, so accept only one encoding per
+        // signature. Bound the work before inspecting any input bytes.
+        let mut signature_bytes = [0; 64];
+        if signature_hex.len() != 2 * signature_bytes.len()
+            || signature_hex.as_bytes().iter().any(u8::is_ascii_uppercase)
+            || hex::decode_to_slice(signature_hex, &mut signature_bytes).is_err()
+        {
+            return false;
         }
-
-        let Ok(signature) = Signature::from_slice(&signature_bytes) else {
-            return Ok(false);
-        };
+        let signature = Signature::from_bytes(&signature_bytes);
 
         // Verify directly with the pre-parsed VerifyingKey to avoid re-parsing
         // overhead (~6µs Edwards point decompression per call).
@@ -2713,7 +2712,7 @@ impl CapabilityGate {
         message.extend_from_slice(b"remote_cap_ed25519_v1:");
         message.extend_from_slice(payload.as_bytes());
 
-        Ok(verifying_key.verify_strict(&message, &signature).is_ok())
+        verifying_key.verify_strict(&message, &signature).is_ok()
     }
 }
 
@@ -3251,6 +3250,63 @@ mod tests {
         assert_eq!(event.event_code, "REMOTECAP_CONSUMED");
         assert!(event.allowed);
         assert_eq!(event.token_id.as_deref(), Some(cap.token_id()));
+    }
+
+    #[test]
+    fn ed25519_requires_one_canonical_signature_per_durable_marker() {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let now = 1_700_000_000;
+        let cap = ed25519_signed_cap(&key, "operator", now, 300, true, "canonical");
+        let store = tempfile::tempdir().expect("private store");
+        let open = || {
+            CapabilityGate::with_ed25519_and_replay_store(key.verifying_key(), store.path())
+                .expect("durable gate")
+        };
+        let mut gate = open();
+        let endpoint = "https://telemetry.example.com/v1";
+        let op = RemoteOperation::TelemetryExport;
+        for signature in [
+            cap.signature.to_ascii_uppercase(),
+            "g".repeat(128),
+            "a".repeat(127),
+            "0".repeat(128),
+            "ab".repeat(4096),
+        ] {
+            let mut invalid = cap.clone();
+            invalid.signature = signature;
+            assert_eq!(
+                gate.authorize_network(Some(&invalid), op, endpoint, now, "invalid"),
+                Err(RemoteCapError::InvalidSignature)
+            );
+            let event = gate.audit_log().last().expect("signed rejection");
+            assert_eq!(event.event_code, "REMOTECAP_DENIED");
+            assert_eq!(event.denial_code.as_deref(), Some("REMOTECAP_INVALID"));
+            assert!(!event.allowed);
+        }
+        let markers = || {
+            std::fs::read_dir(store.path().join("consumed"))
+                .expect("replay directory")
+                .count()
+        };
+        gate.recheck_network(Some(&cap), op, endpoint, now, "read-only")
+            .expect("unconsumed");
+        assert_eq!(markers(), 0);
+        gate.authorize_network(Some(&cap), op, endpoint, now, "consume")
+            .expect("canonical signature");
+        drop(gate);
+        let mut restarted = open();
+        let replay = RemoteCapError::ReplayDetected {
+            token_id: cap.token_id.clone(),
+        };
+        assert_eq!(
+            restarted.recheck_network(Some(&cap), op, endpoint, now + 1, "read-back"),
+            Err(replay.clone())
+        );
+        assert_eq!(
+            restarted.authorize_network(Some(&cap), op, endpoint, now + 1, "again"),
+            Err(replay)
+        );
+        assert_eq!(markers(), 1);
     }
 
     #[test]
