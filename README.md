@@ -8795,11 +8795,12 @@ report with the temporary workspace's receipt key or a caller-supplied
 
 The [installed application runner](scripts/bench_installed_apps.py) launches
 the published CLIs for Acorn, Babel's parser, Esprima, js-yaml, Semver,
-markdown-it and TypeScript. Inputs include Commander's source, the js-yaml
+markdown-it, TypeScript and uuid. Inputs include Commander's source, the js-yaml
 loader, a full workflow document, every package version in Cargo.lock, this
-README and a TypeScript SDK source file. Each runtime gets private on-disk
-state, read-only package and input mounts, and a network namespace with no
-external connection. No package installation happens during the run.
+README, a TypeScript SDK source file and the project's URL. Each runtime gets
+private on-disk state, read-only package and input mounts, and a network
+namespace with no external connection. No package installation happens
+during the run.
 
 Use Linux with bubblewrap, Python 3.11 or later and Python cryptography.
 Supply the exact unpacked trees listed in the script's `PINS` under
@@ -8819,8 +8820,12 @@ with 131,072 parser tokens and 256 MiB of engine memory, add
 `--large-inputs --warmup 5 --runs 30` and use a new output directory.
 Keep both reports. `report.json` retains failed applications and the process
 diagnostics. Only successful runs with identical output, empty stderr and
-verified native ledger signatures receive timing ratios. An invalid
-application makes the command exit 1. The directory contains private signing
+verified native ledger signatures receive timing ratios. The uuid CLI loads
+an ES module graph and emits a single UUID, so its timings include little
+output processing. Python independently checks the version 5 result.
+The report includes the signed module and route counts for each successful
+application. An invalid application makes the command exit 1.
+The directory contains private signing
 keys, so share only the reviewed report.
 
 ---

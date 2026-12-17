@@ -80,6 +80,11 @@ def test_installed_application_output_gate_rejects_drift_errors_and_short_result
     assert not matches({"error": "TimeoutExpired"}, expected, 1)
     assert not matches(good, {"error": "reference missing"}, 1)
 
+    # Even unanimous byte agreement must fail when an independent result
+    # is available and the last byte differs.
+    assert matches(good, expected, len(source), source)
+    assert not matches(good, expected, len(source), source[:-1] + bytes([source[-1] ^ 1]))
+
 
 def test_identical_samples_give_unit_ratio_ci():
     samples = [10.0, 11.0, 12.0, 10.5, 11.5]

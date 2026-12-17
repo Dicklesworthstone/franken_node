@@ -29,6 +29,7 @@ import statistics
 import subprocess
 import sys
 import tomllib
+import uuid
 from pathlib import Path
 from typing import NamedTuple
 
@@ -59,6 +60,7 @@ PINS = {
     "uc.micro@3.0.0": "15c7579f08a70fecc00dd7efe923ddbbd273fcc1047faf5def4097e6952dceb7",
     "semver@7.5.4": "4632f7397b9e74ecb6a2957abd37457a22344d990a9e85408f73797b0b04df40",
     "typescript@6.0.3": "13fe5c7bc503b26ba4a8c8b2ea97e9ffabd39c4e4fe08f1141c0bb5843527c5c",
+    "uuid@14.0.1": "f47af49cfee88d9a1d44af003d793244ce63b552c448467cc0bb5f2385af874a",
 }
 
 
@@ -68,11 +70,14 @@ class Application(NamedTuple):
     arguments: list[str]
     inputs: dict[str, Path]
     minimum_output: int
+    expected_stdout: bytes | None = None
 
 
 def applications(modules: Path) -> dict[str, Application]:
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     versions = [package["version"] for package in lock["package"]]
+    project_url = "https://github.com/Dicklesworthstone/franken_node"
+    project_id = f"{uuid.uuid5(uuid.NAMESPACE_URL, project_url)}\n".encode("ascii")
     return {
         "acorn": Application(
             ("acorn@8.17.0",), "./bin/acorn", ["--ecma2022", "--compact", "command.js"],
@@ -107,6 +112,12 @@ def applications(modules: Path) -> dict[str, Application]:
              "false", "sdk-types.ts"],
             {"sdk-types.ts": modules / "@oh-my-pi/pi-ai/src/providers/openai-responses-wire.ts"},
             2_000,
+        ),
+        # A multi-module ESM CLI with a small deterministic result isolates
+        # fresh process startup from large-output serialization costs.
+        "uuid": Application(
+            ("uuid@14.0.1",), "./dist-node/bin/uuid", ["v5", project_url, "URL"],
+            {}, len(project_id), project_id,
         ),
     }
 
@@ -234,11 +245,14 @@ def observe(prefix: list[str], argv: list[str]) -> dict:
         return {"error": type(exc).__name__}
 
 
-def matches(observed: dict, expected: dict, minimum: int) -> bool:
+def matches(observed: dict, expected: dict, minimum: int, oracle: bytes | None = None) -> bool:
     return (
         observed.get("exit") == 0 and observed.get("stderr_bytes") == 0
         and observed["bytes"] >= minimum and observed["bytes"] == expected.get("bytes")
         and observed["sha256"] == expected.get("sha256")
+        and (oracle is None or (
+            observed["bytes"] == len(oracle) and observed["sha256"] == hashlib.sha256(oracle).hexdigest()
+        ))
     )
 
 
@@ -276,10 +290,12 @@ def verify_records(state: Path, public_key: bytes, entry: str, launches: int) ->
         ):
             raise ValueError("unexpected execution or inconsistent signed receipt")
         hashes[path.stem] = receipt["receipt_hash"]
-        graph_pins.add(receipt["native_module_graph"]["graph_input_hash"])
+        graph = receipt["native_module_graph"]
+        graph_pins.add((graph["graph_input_hash"], graph["modules"], graph["routes"]))
     if len(graph_pins) != 1:
         raise ValueError("native source graph changed between rounds")
-    return {"graph_input_hash": graph_pins.pop(), "receipt_hashes": hashes}
+    pin, modules, routes = graph_pins.pop()
+    return {"graph_input_hash": pin, "modules": modules, "routes": routes, "receipt_hashes": hashes}
 
 
 def compare(app: Application, roots: dict[str, Path], binaries: dict[str, Path],
@@ -309,7 +325,8 @@ def compare(app: Application, roots: dict[str, Path], binaries: dict[str, Path],
         }
         report["rounds"].append({"phase": phase, "order": order, "observed": observed})
         reference = report["rounds"][0]["observed"]["node"]
-        if not all(matches(row, reference, app.minimum_output) for row in observed.values()):
+        if not all(matches(row, reference, app.minimum_output, app.expected_stdout)
+                   for row in observed.values()):
             report["failed_phase"] = phase
             return report
         if index >= 0:
