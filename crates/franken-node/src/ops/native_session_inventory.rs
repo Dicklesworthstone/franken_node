@@ -2103,20 +2103,31 @@ fn protect_sidecars(protected_root: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn lock_file_identity(file: Option<&std::fs::File>) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let metadata = file?.metadata().ok()?;
-    Some((metadata.dev(), metadata.ino()))
+struct InventoryWriteLock<'a> {
+    protected_root: &'a Path,
+    file: std::fs::File,
+    database_identity: Option<(u64, u64)>,
 }
 
-#[cfg(not(unix))]
-fn lock_file_identity(_file: Option<&std::fs::File>) -> Option<(u64, u64)> {
-    None
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InventoryOpen {
+    Existing,
+    // Retaining the source capsule can leave an empty reservation before
+    // admission. The ticket reads the fence generation without running DDL.
+    AdmissionTicket,
+    EnsureSchema,
 }
 
-fn lock_inventory_file(protected_root: &Path, create: bool) -> Result<Option<std::fs::File>> {
+impl InventoryWriteLock<'_> {
+    fn open(&self, mode: InventoryOpen) -> Result<Connection> {
+        open_inventory_file(self.protected_root, &self.file, mode)
+    }
+}
+
+fn lock_inventory_file(
+    protected_root: &Path,
+    create: bool,
+) -> Result<Option<InventoryWriteLock<'_>>> {
     let database_path = protected_root.join(INVENTORY_FILE);
     database_path
         .to_str()
@@ -2162,16 +2173,41 @@ fn lock_inventory_file(protected_root: &Path, create: bool) -> Result<Option<std
     };
     file.lock()
         .context("acquire native-session inventory write lock")?;
-    Ok(Some(file))
+    // A competing holder may have kept us waiting. A prewarmed connection
+    // can bypass the VFS open below, so recheck its name under the lock too.
+    #[cfg(unix)]
+    let database_identity = {
+        use std::os::unix::fs::MetadataExt as _;
+        let current = validate_private_path_metadata_if_present(&database_path)?
+            .context("native-session inventory disappeared while waiting for the lock")?;
+        if current.dev() != observed.dev() || current.ino() != observed.ino() {
+            bail!("native-session inventory lock target identity changed");
+        }
+        Some((current.dev(), current.ino()))
+    };
+    #[cfg(not(unix))]
+    let database_identity = None;
+    Ok(Some(InventoryWriteLock {
+        protected_root,
+        file,
+        database_identity,
+    }))
 }
 
 fn open_inventory(protected_root: &Path, create: bool) -> Result<Option<Connection>> {
-    let _write_lock = if create {
-        lock_inventory_file(protected_root, true)?
-    } else {
-        None
-    };
-    open_inventory_unlocked(protected_root, create)
+    if create {
+        let lock = lock_inventory_file(protected_root, true)?
+            .context("native-session inventory was not created")?;
+        return lock.open(InventoryOpen::EnsureSchema).map(Some);
+    }
+    let path = protected_root.join(INVENTORY_FILE);
+    path.to_str()
+        .context("native-session inventory path must be UTF-8; refusing a lossy path alias")?;
+    if !validate_private_path_if_present(&path)? {
+        return Ok(None);
+    }
+    let file = open_forensic_file(&path)?;
+    open_inventory_file(protected_root, &file, InventoryOpen::Existing).map(Some)
 }
 
 #[cfg(unix)]
@@ -2236,28 +2272,12 @@ fn inventory_tables_present(tx: &Transaction<'_>) -> Result<(bool, bool)> {
     Ok((count == 3, has_drains))
 }
 
-fn inventory_schema_is_current(connection: &Connection) -> bool {
-    connection
-        .query(
-            "SELECT COUNT(*) FROM sqlite_master
-             WHERE type = 'table'
-               AND name IN (
-                   'native_sessions',
-                   'native_session_drains',
-                   'native_session_admission_serialization'
-               );",
-        )
-        .is_ok_and(|rows| {
-            matches!(
-                rows.as_slice(),
-                [row] if matches!(row.values(), [SqliteValue::Integer(3)])
-            )
-        })
-}
-
 fn ensure_inventory_schema(connection: &Connection) -> Result<()> {
-    if !inventory_schema_is_current(connection) {
-        let mut tx = connection.transaction()?;
+    // Keep the catalog check and any necessary DDL in one snapshot. Ordinary
+    // retries and fleet operations can use the same short catalog as tickets.
+    let mut tx = connection.transaction()?;
+    let (complete, _) = inventory_tables_present(&tx)?;
+    if !complete {
         tx.execute(
             "CREATE TABLE IF NOT EXISTS native_sessions (
                 session_nonce TEXT PRIMARY KEY NOT NULL,
@@ -2280,36 +2300,45 @@ fn ensure_inventory_schema(connection: &Connection) -> Result<()> {
                 transaction_nonce TEXT NOT NULL
             );",
         )?;
-        tx.commit()?;
     }
+    tx.commit()?;
     Ok(())
 }
 
-fn open_inventory_unlocked(protected_root: &Path, create: bool) -> Result<Option<Connection>> {
+fn open_inventory_file(
+    protected_root: &Path,
+    file: &std::fs::File,
+    mode: InventoryOpen,
+) -> Result<Connection> {
     let database_path = protected_root.join(INVENTORY_FILE);
     let database_name = database_path
         .to_str()
         .context("native-session inventory path must be UTF-8; refusing a lossy path alias")?;
-    if !validate_private_path_if_present(&database_path)? {
-        if !create {
-            return Ok(None);
+    let identity = fsqlite::FileIdentity::from_file(file)?
+        .context("native-session inventory file identity is unavailable")?;
+    retry_snapshot_conflict(|| {
+        // The pager checks the live descriptor identity before recovery.
+        // A previous attempt can have initialized the reservation already.
+        let metadata = validate_private_path_metadata_if_present(&database_path)?
+            .context("native-session inventory disappeared before open")?;
+        if metadata.len() == 0 && mode == InventoryOpen::Existing {
+            bail!("native-session inventory is an uninitialized reservation");
         }
-        create_new_runtime_evidence_private_file(&database_path, &[])?;
-        validate_private_path_if_present(&database_path)?;
-    }
-    let connection = retry_snapshot_conflict(|| {
         protect_sidecars(protected_root)?;
-        let connection =
-            Connection::open(database_name).context("open protected native-session inventory")?;
+        let connection = if metadata.len() == 0 {
+            Connection::open_reserved_with_expected_identity(database_name, identity)
+        } else {
+            Connection::open_existing_with_expected_identity(database_name, identity)
+        }
+        .context("open protected native-session inventory")?;
         crate::storage::durable_adapter::configure_tier1_connection(&connection)
             .context("configure native-session inventory durability")?;
-        if create {
+        if mode == InventoryOpen::EnsureSchema {
             ensure_inventory_schema(&connection)?;
         }
         protect_sidecars(protected_root)?;
         Ok(connection)
-    })?;
-    Ok(Some(connection))
+    })
 }
 
 fn retry_snapshot_conflict<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
@@ -3333,7 +3362,7 @@ fn write_inventory_usage_hint(
     Some(())
 }
 
-/// Confirms that a lock-protected `fsqlite::Connection::open()` only performed
+/// Confirms that a lock-protected database open only performed
 /// its in-place page-1 open touch without altering `(dev, ino, len)`, the
 /// 100-byte SQLite header, or the WAL identity/SHA-256.
 #[cfg(unix)]
@@ -3796,18 +3825,17 @@ fn retained_outcome_recoveries<'a>(
 /// concurrent or conflicting terminal observations cannot overwrite each other.
 fn recover_retained_outcomes(
     protected_root: &Path,
-    connection: &Connection,
     records: &[NativeSessionInventoryRecord],
 ) -> Result<()> {
     let recoveries = retained_outcome_recoveries(protected_root, records)?;
     if recoveries.is_empty() {
         return Ok(());
     }
-    let _write_lock = lock_inventory_file(protected_root, false)?;
+    let write_lock = lock_inventory_file(protected_root, false)?
+        .context("native-session inventory disappeared before outcome recovery")?;
     retry_snapshot_conflict(|| {
-        let fresh = open_inventory_unlocked(protected_root, false)?;
-        let active_conn = fresh.as_ref().unwrap_or(connection);
-        let mut tx = active_conn.transaction()?;
+        let connection = write_lock.open(InventoryOpen::Existing)?;
+        let mut tx = connection.transaction()?;
         for (admission, outcome) in &recoveries {
             write_observed_outcome(&mut tx, admission, outcome)?;
         }
@@ -4110,8 +4138,9 @@ impl NativeSessionInventoryGuard {
                 .context("native-session sources must be retained before admission")?;
         }
         let encoded = EncodedAdmission::new(&admission)?;
-        let write_lock = lock_inventory_file(protected_root, true)?;
-        let database_identity = lock_file_identity(write_lock.as_ref());
+        let write_lock = lock_inventory_file(protected_root, true)?
+            .context("native-session inventory was not created")?;
+        let database_identity = write_lock.database_identity;
         let (mut connection, pre_admit_usage_hint) =
             match ticket.take_reusable_connection(protected_root, database_identity) {
                 Some((connection, schema_verified, usage_hint_open_bridge)) => {
@@ -4148,9 +4177,8 @@ impl NativeSessionInventoryGuard {
                     (Some(connection), hint)
                 }
                 None => {
-                    // Verify the signed v2 usage hint under `write_lock` BEFORE
-                    // `open_inventory_unlocked` lets `fsqlite::Connection::open`
-                    // touch page 1, then require `database_state_bridge_valid`
+                    // Verify the signed v2 usage hint under `write_lock` before
+                    // the pager touches page 1. Require `database_state_bridge_valid`
                     // after open so any WAL recovery, truncation, or DDL during
                     // open fails closed to exact SQL.
                     #[cfg(unix)]
@@ -4164,9 +4192,7 @@ impl NativeSessionInventoryGuard {
                         usage_hint_payload_matches_fingerprint(&payload, &pre_fp)
                             .then_some((pre_fp, (payload.count, payload.bytes)))
                     });
-                    let connection =
-                        retry_snapshot_conflict(|| open_inventory_unlocked(protected_root, true))?
-                            .context("native-session inventory was not created")?;
+                    let connection = write_lock.open(InventoryOpen::EnsureSchema)?;
                     #[cfg(unix)]
                     let hint = pre_open_hint.and_then(|(pre_fp, usage)| {
                         let post_fp = database_state_fingerprint(protected_root)?;
@@ -4210,10 +4236,7 @@ impl NativeSessionInventoryGuard {
         let (admitted, recovered_sessions, committed_usage) = retry_snapshot_conflict(|| {
             if commit_attempt > 0 {
                 connection = None;
-                connection = Some(
-                    open_inventory_unlocked(protected_root, true)?
-                        .context("native-session inventory was not created")?,
-                );
+                connection = Some(write_lock.open(InventoryOpen::EnsureSchema)?);
             }
             commit_attempt = commit_attempt.saturating_add(1);
             let active_connection = connection
@@ -4603,9 +4626,10 @@ impl NativeSessionInventoryGuard {
     }
 
     fn persist_outcome_in_inventory(&self, outcome: &NativeSessionOutcome) -> Result<()> {
-        let write_lock = lock_inventory_file(&self.protected_root, false)?;
+        let write_lock = lock_inventory_file(&self.protected_root, false)?
+            .context("native-session inventory disappeared before outcome persistence")?;
         let reuse_connection = self.database_identity.is_some()
-            && lock_file_identity(write_lock.as_ref()) == self.database_identity;
+            && write_lock.database_identity == self.database_identity;
         #[cfg(unix)]
         let verified_usage = if reuse_connection {
             self.post_admit_usage
@@ -4622,7 +4646,7 @@ impl NativeSessionInventoryGuard {
             let fresh = if attempt == 0 && reuse_connection {
                 None
             } else {
-                open_inventory_unlocked(&self.protected_root, false)?
+                Some(write_lock.open(InventoryOpen::Existing)?)
             };
             let current_attempt = attempt;
             attempt = attempt.saturating_add(1);
@@ -5190,27 +5214,22 @@ fn open_existing_inventory_for_prewarm_at(
     protected_root: &Path,
 ) -> Option<PreopenedNativeSessionInventory> {
     let database_path = protected_root.join(INVENTORY_FILE);
-    if !validate_private_path_if_present(&database_path).ok()? {
-        return None;
-    }
     // Hold the inventory writer lock across the pre-open fingerprint capture,
-    // `Connection::open`, and post-open fingerprint capture so no concurrent
+    // database open, and post-open fingerprint capture so no concurrent
     // admission/compaction/drain can interleave while `fsqlite` performs its
     // in-place page-1 open touch.
-    let _write_lock = lock_inventory_file(protected_root, false).ok().flatten()?;
+    let write_lock = lock_inventory_file(protected_root, false).ok()??;
     let wal_path = protected_root.join(format!("{INVENTORY_FILE}-wal"));
     let db_fp_before = inventory_file_fingerprint(&database_path)?;
     let wal_fp_before = inventory_file_fingerprint(&wal_path);
-    let database_identity = path_file_identity(&database_path);
+    let database_identity = write_lock.database_identity;
     #[cfg(unix)]
     let pre_open_state_fp = database_state_fingerprint(protected_root);
-    let connection = open_inventory_unlocked(protected_root, false)
-        .ok()
-        .flatten()?;
-    // `fsqlite::Connection::open()` / `PRAGMA journal_mode=WAL` rewrites page 1
+    let connection = write_lock.open(InventoryOpen::Existing).ok()?;
+    // Opening the database or setting journal_mode=WAL can rewrite page 1
     // of `.db` in place (updating `.db` mtime without changing `(dev, ino, len)`,
     // the 100-byte SQLite header, or `-wal`). Confirm those invariants held under
-    // `_write_lock` and store post-open fingerprints for exact freshness checks.
+    // `write_lock` and store post-open fingerprints for exact freshness checks.
     let db_fp_after = inventory_file_fingerprint(&database_path)?;
     let wal_fp_after = inventory_file_fingerprint(&wal_path);
     if !db_fp_before.same_identity_and_len(&db_fp_after) || wal_fp_before != wal_fp_after {
@@ -5266,13 +5285,11 @@ fn admission_ticket_with_connection_at_preopened(
         let (connection, usage_hint_open_bridge) = match reused {
             Some(pre) => (pre.connection, pre.usage_hint_open_bridge),
             None => {
-                let Some(_write_lock) = lock_inventory_file(protected_root, false)? else {
+                let Some(write_lock) = lock_inventory_file(protected_root, false)? else {
                     return Ok(NativeSessionAdmissionTicket::bare(0));
                 };
                 let pre_open_fp = database_state_fingerprint(protected_root);
-                let Some(connection) = open_inventory_unlocked(protected_root, false)? else {
-                    return Ok(NativeSessionAdmissionTicket::bare(0));
-                };
+                let connection = write_lock.open(InventoryOpen::AdmissionTicket)?;
                 let bridge = pre_open_fp
                     .zip(database_state_fingerprint(protected_root))
                     .filter(|(pre, post)| database_state_bridge_valid(pre, post));
@@ -5283,10 +5300,10 @@ fn admission_ticket_with_connection_at_preopened(
         let connection = match reused {
             Some(pre) => pre.connection,
             None => {
-                let Some(connection) = open_inventory(protected_root, false)? else {
+                let Some(write_lock) = lock_inventory_file(protected_root, false)? else {
                     return Ok(NativeSessionAdmissionTicket::bare(0));
                 };
-                connection
+                write_lock.open(InventoryOpen::AdmissionTicket)?
             }
         };
         let (generation, held_fence, schema_verified) = {
@@ -5732,17 +5749,15 @@ fn begin_drain_at(
     // Recover outcomes from this read. The transaction below rereads signed
     // captures against its own admission rows before sealing the census.
     let inventory = retry_snapshot_conflict(|| read_inventory_at(protected_root, None))?;
-    let connection = retry_snapshot_conflict(|| open_inventory(protected_root, true))?
-        .context("native-session drain inventory was not created")?;
-    recover_retained_outcomes(protected_root, &connection, &inventory.records)?;
+    recover_retained_outcomes(protected_root, &inventory.records)?;
     let product_root = load_runtime_evidence_product_root(
         &protected_root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
     )?;
-    let _write_lock = lock_inventory_file(protected_root, true)?;
+    let write_lock = lock_inventory_file(protected_root, true)?
+        .context("native-session drain inventory was not created")?;
     let report = retry_snapshot_conflict(|| {
-        let fresh = open_inventory_unlocked(protected_root, true)?;
-        let active_conn = fresh.as_ref().unwrap_or(&connection);
-        let mut tx = active_conn.transaction()?;
+        let connection = write_lock.open(InventoryOpen::EnsureSchema)?;
+        let mut tx = connection.transaction()?;
         serialize_project_admission(&mut tx, project_root)?;
         let previous = latest_drain(&tx, project_root)?;
         let records = read_records_in_transaction(&tx)?;
@@ -5886,17 +5901,15 @@ fn finish_drain_at(
     // Validate retained signed identities before consuming either database
     // outcomes or their independently authenticated crash-recovery receipts.
     let inventory = retry_snapshot_conflict(|| read_inventory_at(protected_root, None))?;
-    let connection =
-        open_inventory(protected_root, false)?.context("native-session drain store is absent")?;
-    recover_retained_outcomes(protected_root, &connection, &inventory.records)?;
+    recover_retained_outcomes(protected_root, &inventory.records)?;
     let product_root = load_runtime_evidence_product_root(
         &protected_root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
     )?;
-    let _write_lock = lock_inventory_file(protected_root, false)?;
+    let write_lock = lock_inventory_file(protected_root, false)?
+        .context("native-session drain store is absent")?;
     let report = retry_snapshot_conflict(|| {
-        let fresh = open_inventory_unlocked(protected_root, false)?;
-        let active_conn = fresh.as_ref().unwrap_or(&connection);
-        let mut tx = active_conn.transaction()?;
+        let connection = write_lock.open(InventoryOpen::Existing)?;
+        let mut tx = connection.transaction()?;
         serialize_project_admission(&mut tx, project_root)?;
         let mut drain =
             latest_drain(&tx, project_root)?.context("no retained native-session drain")?;
@@ -5972,16 +5985,14 @@ fn attest_drain_at(
     use ed25519_dalek::Signer as _;
 
     retry_snapshot_conflict(|| read_inventory_at(protected_root, None))?;
-    let connection = open_inventory(protected_root, false)?
-        .context("native-session drain attestation requires its retained inventory")?;
     let root = load_runtime_evidence_product_root(
         &protected_root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
     )?;
-    let _write_lock = lock_inventory_file(protected_root, false)?;
+    let write_lock = lock_inventory_file(protected_root, false)?
+        .context("native-session drain attestation requires its retained inventory")?;
     retry_snapshot_conflict(|| {
-        let fresh = open_inventory_unlocked(protected_root, false)?;
-        let active_conn = fresh.as_ref().unwrap_or(&connection);
-        let mut tx = active_conn.transaction()?;
+        let connection = write_lock.open(InventoryOpen::Existing)?;
+        let mut tx = connection.transaction()?;
         // Serialize with both admission and fence transitions. Do not freshly
         // sign an earlier read that can omit a newly committed session.
         serialize_project_admission(&mut tx, project_root)?;
@@ -6097,7 +6108,7 @@ pub fn recover_local_native_session_capacity() -> Result<NativeSessionCapacityRe
 
 fn open_capacity_inventory_at(
     protected_root: &Path,
-    read_only: bool,
+    write_lock: Option<&InventoryWriteLock<'_>>,
 ) -> Result<Option<Connection>> {
     match std::fs::symlink_metadata(protected_root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -6111,10 +6122,13 @@ fn open_capacity_inventory_at(
     if !validate_forensic_inventory_paths(protected_root)? {
         return Ok(None);
     }
-    if read_only {
-        open_forensic_inventory(protected_root).map(Some)
+    if let Some(lock) = write_lock {
+        if lock.protected_root != protected_root {
+            bail!("native-session capacity lock belongs to a different root");
+        }
+        lock.open(InventoryOpen::Existing).map(Some)
     } else {
-        open_inventory_unlocked(protected_root, false)
+        open_forensic_inventory(protected_root).map(Some)
     }
 }
 
@@ -6170,7 +6184,7 @@ fn capacity_report_from_values(
 }
 
 fn read_native_session_capacity_at(protected_root: &Path) -> Result<NativeSessionCapacityReport> {
-    let Some(connection) = open_capacity_inventory_at(protected_root, true)? else {
+    let Some(connection) = open_capacity_inventory_at(protected_root, None)? else {
         return Ok(NativeSessionCapacityReport::absent(protected_root));
     };
     // The aggregate is one snapshot query through the existing read-only VFS.
@@ -6201,10 +6215,10 @@ fn recover_native_session_capacity_at(
         event_code = "NSI_RECOVER_START",
         "authenticating retained supervisor outcomes before inventory recovery"
     );
-    let _write_lock = lock_inventory_file(protected_root, false)?
+    let write_lock = lock_inventory_file(protected_root, false)?
         .context("native-session inventory disappeared before recovery")?;
     let report = retry_snapshot_conflict(|| {
-        let connection = open_capacity_inventory_at(protected_root, false)?
+        let connection = open_capacity_inventory_at(protected_root, Some(&write_lock))?
             .context("native-session inventory disappeared before recovery")?;
         let mut tx = connection.transaction()?;
         let before = capacity_report_in_transaction(protected_root, &tx)?;
@@ -8960,7 +8974,7 @@ pub fn inspect_native_session_inventory_status_at(
         });
     }
     retry_snapshot_conflict(|| {
-        let Some(connection) = open_capacity_inventory_at(protected_root, true)? else {
+        let Some(connection) = open_capacity_inventory_at(protected_root, None)? else {
             return Ok(NativeSessionInventoryStatusReport {
                 schema_version: NATIVE_SESSION_INVENTORY_STATUS_SCHEMA.to_string(),
                 inventory_root: protected_root.to_path_buf(),
@@ -9375,10 +9389,10 @@ fn compact_inventory_with_archive_limit(
         &protected_root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
     )?;
     let verifying_key = root_key.verifying_key();
-    let _write_lock = lock_inventory_file(protected_root, false)?;
+    let write_lock = lock_inventory_file(protected_root, false)?
+        .context("native-session inventory disappeared before compaction census")?;
     let protected_sessions = retry_snapshot_conflict(|| {
-        let connection = open_inventory_unlocked(protected_root, false)?
-            .context("native-session inventory disappeared before compaction census")?;
+        let connection = write_lock.open(InventoryOpen::Existing)?;
         let tx = connection.transaction()?;
         compaction_protected_sessions(&tx, &verifying_key)
     })?;
@@ -9393,16 +9407,18 @@ fn compact_inventory_with_archive_limit(
 
     // Phase 1: Opportunistically recover any already-signed outcome receipts.
     let pending_snapshot = retry_snapshot_conflict(|| {
-        let connection = open_inventory_unlocked(protected_root, false)?
-            .context("native-session inventory disappeared during compaction")?;
+        let connection = write_lock
+            .open(InventoryOpen::Existing)
+            .context("open native-session inventory during compaction")?;
         let tx = connection.transaction()?;
         read_records_in_transaction_matching(&tx, true)
     })?;
     let recoveries = retained_outcome_recoveries(protected_root, &pending_snapshot)?;
     if !recoveries.is_empty() {
         retry_snapshot_conflict(|| {
-            let connection = open_inventory_unlocked(protected_root, false)?
-                .context("native-session inventory disappeared during recovery")?;
+            let connection = write_lock
+                .open(InventoryOpen::Existing)
+                .context("open native-session inventory during recovery")?;
             let mut tx = connection.transaction()?;
             for (admission, outcome) in &recoveries {
                 write_observed_outcome(&mut tx, admission, outcome)?;
@@ -9418,8 +9434,9 @@ fn compact_inventory_with_archive_limit(
     if request.finalize_orphaned_pending {
         let now = Utc::now();
         let remaining_pending = retry_snapshot_conflict(|| {
-            let connection = open_inventory_unlocked(protected_root, false)?
-                .context("native-session inventory disappeared before pending finalization")?;
+            let connection = write_lock
+                .open(InventoryOpen::Existing)
+                .context("open native-session inventory before pending finalization")?;
             let tx = connection.transaction()?;
             read_records_in_transaction_matching(&tx, true)
         })?;
@@ -9490,8 +9507,9 @@ fn compact_inventory_with_archive_limit(
         }
         if !to_finalize.is_empty() {
             retry_snapshot_conflict(|| {
-                let connection = open_inventory_unlocked(protected_root, false)?
-                    .context("native-session inventory disappeared during pending finalization")?;
+                let connection = write_lock
+                    .open(InventoryOpen::Existing)
+                    .context("open native-session inventory during pending finalization")?;
                 let mut tx = connection.transaction()?;
                 for (admission, outcome, _lease, _recovered) in &to_finalize {
                     write_observed_outcome(&mut tx, admission, outcome)?;
@@ -9542,8 +9560,9 @@ fn compact_inventory_with_archive_limit(
         })?;
         validate_cold_archive_export_directory(protected_root, archive_dir)?;
         let mut all_records = retry_snapshot_conflict(|| {
-            let connection = open_inventory_unlocked(protected_root, false)?
-                .context("native-session inventory disappeared before cold-archive scan")?;
+            let connection = write_lock
+                .open(InventoryOpen::Existing)
+                .context("open native-session inventory before cold-archive scan")?;
             let tx = connection.transaction()?;
             read_records_in_transaction_matching(&tx, false)
         })?;
@@ -9789,8 +9808,9 @@ fn compact_inventory_with_archive_limit(
         if !already_archived.is_empty() || !bundle.entries.is_empty() {
             let retirement_directories = archive_retirement_directories(protected_root)?;
             let surviving_captures: BTreeSet<PathBuf> = retry_snapshot_conflict(|| {
-                let connection = open_inventory_unlocked(protected_root, false)?
-                    .context("native-session inventory disappeared before row deletion")?;
+                let connection = write_lock
+                    .open(InventoryOpen::Existing)
+                    .context("open native-session inventory before row deletion")?;
                 let mut tx = connection.transaction()?;
                 for entry in already_archived.iter().chain(&bundle.entries) {
                     let nonce = SqliteValue::Text(entry.session_nonce.clone().into());
@@ -9855,12 +9875,13 @@ fn compact_inventory_with_archive_limit(
     }
 
     let after = retry_snapshot_conflict(|| {
-        let connection = open_inventory_unlocked(protected_root, false)?
-            .context("native-session inventory disappeared after compaction")?;
+        let connection = write_lock
+            .open(InventoryOpen::Existing)
+            .context("open native-session inventory after compaction")?;
         let tx = connection.transaction()?;
         inspect_status_in_tx(protected_root, &tx)
     })?;
-    drop(_write_lock);
+    drop(write_lock);
     tracing::info!(
         event_code = "NSI_COMPACT_COMPLETE",
         recovered_signed_outcomes,
@@ -10001,7 +10022,7 @@ pub fn inspect_native_session_drain_history_at(
     protected_root: &Path,
 ) -> Result<NativeSessionDrainHistoryStatus> {
     retry_snapshot_conflict(|| {
-        let Some(connection) = open_capacity_inventory_at(protected_root, true)? else {
+        let Some(connection) = open_capacity_inventory_at(protected_root, None)? else {
             return Ok(NativeSessionDrainHistoryStatus::empty(false));
         };
         let tx = connection.transaction()?;
@@ -10424,9 +10445,10 @@ fn compact_drains_with_archive_limit(
         &protected_root.join(RUNTIME_EVIDENCE_ROOT_KEY_RELATIVE_PATH),
     )?;
     let key = root.verifying_key();
-    let _write_lock = lock_inventory_file(protected_root, false)?;
+    let write_lock = lock_inventory_file(protected_root, false)?
+        .context("native-session inventory disappeared before drain compaction")?;
     let (before, entries) = retry_snapshot_conflict(|| {
-        let connection = open_capacity_inventory_at(protected_root, false)?
+        let connection = open_capacity_inventory_at(protected_root, Some(&write_lock))?
             .context("native-session inventory disappeared before drain compaction")?;
         let tx = connection.transaction()?;
         Ok((
@@ -10540,7 +10562,7 @@ fn compact_drains_with_archive_limit(
     }
     if !resumed.is_empty() || !bundle.entries.is_empty() {
         report.after = retry_snapshot_conflict(|| {
-            let connection = open_capacity_inventory_at(protected_root, false)?
+            let connection = open_capacity_inventory_at(protected_root, Some(&write_lock))?
                 .context("native-session inventory disappeared before drain retirement")?;
             let mut tx = connection.transaction()?;
             // A fresh bounded scan proves the exact selected bytes and every
@@ -12812,7 +12834,7 @@ mod tests {
         );
 
         // A raw SQL mutation between admit and finish must invalidate the DB fingerprint.
-        let conn = open_inventory_unlocked(&root, false).unwrap().unwrap();
+        let conn = open_inventory(&root, false).unwrap().unwrap();
         let mut tx = conn.transaction().unwrap();
         tx.execute_with_params(
             "INSERT INTO native_sessions(session_nonce, admission_json, outcome_json) VALUES (?1, ?2, ?3);",
@@ -13114,7 +13136,7 @@ mod tests {
         assert_eq!(expected_usage_1.0, 1);
 
         // Pre-open captures `(pre_open_fp, post_open_fp)` under writer lock so
-        // `fsqlite::Connection::open`'s page-1 touch does not invalidate the v2 hint.
+        // the page-1 touch on open does not invalidate the v2 hint.
         let preopened =
             open_existing_inventory_for_prewarm_at(&root).expect("existing inventory must preopen");
         let (pre_open_fp, post_open_fp) = preopened
@@ -17289,7 +17311,7 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
-        assert!(recover_retained_outcomes(&root, &connection, &pending).is_err());
+        assert!(recover_retained_outcomes(&root, &pending).is_err());
         assert_eq!(
             read_records(&connection).unwrap()[0].outcome.as_ref(),
             Some(&observed)
@@ -18502,6 +18524,92 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         assert!(read_records(&guard.connection).is_err());
+    }
+
+    #[test]
+    fn empty_inventory_is_only_bootstrapped_under_the_admission_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("evidence");
+        ensure_runtime_evidence_directory(&root, true).unwrap();
+        assert!(open_inventory(&root, false).unwrap().is_none());
+        assert!(forensic_state_snapshot(&root).is_empty());
+
+        // A retained capsule or interrupted first admission can leave just
+        // the private, locked inode. Speculative reads must not claim it.
+        drop(lock_inventory_file(&root, true).unwrap().unwrap());
+        let before = forensic_state_snapshot(&root);
+        assert_eq!(before.len(), 1);
+        assert!(before[Path::new(INVENTORY_FILE)].is_empty());
+        assert!(open_existing_inventory_for_prewarm_at(&root).is_none());
+        let error = open_inventory(&root, false).err().expect("uninitialized");
+        assert!(error.to_string().contains("uninitialized reservation"));
+        assert_eq!(forensic_state_snapshot(&root), before);
+
+        let lock = lock_inventory_file(&root, false).unwrap().unwrap();
+        {
+            let ticket = lock.open(InventoryOpen::AdmissionTicket).unwrap();
+            let mut tx = ticket.transaction().unwrap();
+            assert_eq!(inventory_tables_present(&tx).unwrap(), (false, false));
+            tx.commit().unwrap();
+        }
+        let initialized = lock.open(InventoryOpen::EnsureSchema).unwrap();
+        for query in [
+            "SELECT session_nonce, admission_json, outcome_json FROM native_sessions;",
+            "SELECT drain_id, project_root, generation, state_json FROM native_session_drains;",
+            "SELECT project_root, transaction_nonce FROM native_session_admission_serialization;",
+        ] {
+            assert!(initialized.query(query).unwrap().is_empty(), "{query}");
+        }
+        drop(initialized);
+        let reopened = lock.open(InventoryOpen::Existing).unwrap();
+        assert!(read_records(&reopened).unwrap().is_empty());
+    }
+
+    #[test]
+    fn inventory_opens_reject_another_locked_file_before_bootstrap_or_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target");
+        let other = temp.path().join("other");
+        ensure_runtime_evidence_directory(&root, true).unwrap();
+        ensure_runtime_evidence_directory(&other, true).unwrap();
+        let wrong_lock = lock_inventory_file(&other, true).unwrap().unwrap();
+        let error = open_inventory_file(&root, &wrong_lock.file, InventoryOpen::EnsureSchema)
+            .err()
+            .expect("an absent path cannot be recreated with a stale lock");
+        assert!(error.to_string().contains("disappeared before open"));
+        assert!(forensic_state_snapshot(&root).is_empty());
+
+        let lock = lock_inventory_file(&root, true).unwrap().unwrap();
+        let reject_mismatch = |mode| {
+            let error = open_inventory_file(&root, &wrong_lock.file, mode)
+                .err()
+                .expect("the VFS must refuse a mismatched main file");
+            assert!(
+                matches!(
+                    error.downcast_ref::<fsqlite::FrankenError>(),
+                    Some(fsqlite::FrankenError::CannotOpen { .. })
+                ),
+                "{error:#}"
+            );
+        };
+        reject_mismatch(InventoryOpen::AdmissionTicket);
+        reject_mismatch(InventoryOpen::EnsureSchema);
+        assert!(std::fs::read(root.join(INVENTORY_FILE)).unwrap().is_empty());
+        for suffix in ["-wal", "-journal", "-shm"] {
+            assert!(!root.join(format!("{INVENTORY_FILE}{suffix}")).exists());
+        }
+
+        let connection = lock.open(InventoryOpen::EnsureSchema).unwrap();
+        assert!(read_records(&connection).unwrap().is_empty());
+        let before = forensic_state_snapshot(&root);
+        reject_mismatch(InventoryOpen::Existing);
+        reject_mismatch(InventoryOpen::EnsureSchema);
+        assert_eq!(forensic_state_snapshot(&root), before);
+        assert!(
+            std::fs::read(other.join(INVENTORY_FILE))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[cfg(unix)]
