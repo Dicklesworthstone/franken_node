@@ -1000,8 +1000,8 @@ fn incident_evidence_source_signing_bytes(
             max_bytes: MAX_INCIDENT_EVIDENCE_SOURCE_BYTES,
         });
     }
-    let canonical = canonicalize_value(
-        &serde_json::to_value(evidence)?,
+    let canonical = canonicalize_owned(
+        serde_json::to_value(evidence)?,
         "$.incident_evidence_source",
     )?;
     let mut payload =
@@ -1195,7 +1195,7 @@ pub fn validate_incident_evidence_package(
         });
     }
 
-    canonicalize_value(&package.initial_state_snapshot, "$.initial_state_snapshot")?;
+    validate_numbers(&package.initial_state_snapshot, "$.initial_state_snapshot")?;
 
     let evidence_refs = package
         .evidence_refs
@@ -1236,14 +1236,14 @@ pub fn validate_incident_evidence_package(
         // Reuse buffer for payload field path
         field_path.clear();
         write!(field_path, "$.events[{}].payload", idx).expect("write to String never fails");
-        canonicalize_value(&event.payload, &field_path)?;
+        validate_numbers(&event.payload, &field_path)?;
 
         if let Some(snapshot) = &event.state_snapshot {
             // Reuse buffer for state_snapshot field path
             field_path.clear();
             write!(field_path, "$.events[{}].state_snapshot", idx)
                 .expect("write to String never fails");
-            canonicalize_value(snapshot, &field_path)?;
+            validate_numbers(snapshot, &field_path)?;
         }
         if let Some(policy_version) = &event.policy_version {
             // Reuse buffer for policy_version field path
@@ -2132,8 +2132,7 @@ pub fn replay_bundle_batch_adversarial_fuzz_one(input: &[u8]) -> Result<(), Repl
 }
 
 pub fn to_canonical_json(bundle: &ReplayBundle) -> Result<String, ReplayBundleError> {
-    let value = serde_json::to_value(bundle)?;
-    let canonical = canonicalize_value(&value, "$")?;
+    let canonical = canonicalize_owned(serde_json::to_value(bundle)?, "$")?;
     Ok(serde_json::to_string(&canonical)?)
 }
 
@@ -2380,8 +2379,8 @@ fn deterministic_bundle_id(
     created_at: &str,
     timeline: &[TimelineEvent],
 ) -> Result<Uuid, ReplayBundleError> {
-    let canonical_seed = canonicalize_value(
-        &serde_json::json!({
+    let canonical_seed = canonicalize_owned(
+        serde_json::json!({
             "incident_id": incident_id,
             "created_at": created_at,
             "timeline": timeline
@@ -2462,8 +2461,8 @@ fn compute_decision_sequence_hash(
     initial_state_snapshot: &Value,
     policy_version: &str,
 ) -> Result<String, ReplayBundleError> {
-    let canonical = canonicalize_value(
-        &serde_json::json!({
+    let canonical = canonicalize_owned(
+        serde_json::json!({
             "timeline": timeline,
             "initial_state_snapshot": initial_state_snapshot,
             "policy_version": policy_version
@@ -2486,7 +2485,7 @@ fn compute_integrity_hash(bundle: &ReplayBundle) -> Result<String, ReplayBundleE
         evidence_refs: &bundle.evidence_refs,
         trust_artifact_refs: &bundle.trust_artifact_refs,
     };
-    let canonical = canonicalize_value(&serde_json::to_value(view)?, "$.integrity_view")?;
+    let canonical = canonicalize_owned(serde_json::to_value(view)?, "$.integrity_view")?;
     Ok(sha256_hex(&canonical_json_bytes(&canonical)?))
 }
 
@@ -2742,7 +2741,7 @@ fn chunk_timeline(
     let max_event_size = MAX_BUNDLE_BYTES.saturating_sub(2);
 
     for event in timeline {
-        let event_json = canonicalize_value(&serde_json::to_value(event)?, "$.timeline_event")?;
+        let event_json = canonicalize_owned(serde_json::to_value(event)?, "$.timeline_event")?;
         let event_size = canonical_json_len(&event_json)?;
         if event_size >= max_event_size {
             return Err(ReplayBundleError::OversizedEvent {
@@ -2791,7 +2790,7 @@ fn chunk_timeline(
     let mut chunks = Vec::with_capacity(buckets.len());
 
     for (idx, events) in buckets.into_iter().enumerate() {
-        let chunk_value = canonicalize_value(&serde_json::to_value(&events)?, "$.chunk_events")?;
+        let chunk_value = canonicalize_owned(serde_json::to_value(&events)?, "$.chunk_events")?;
         let chunk_bytes = canonical_json_bytes(&chunk_value)?;
         let first_sequence_number = events.first().map_or(0, |event| event.sequence_number);
         let last_sequence_number = events.last().map_or(0, |event| event.sequence_number);
@@ -2819,7 +2818,7 @@ fn prepare_cached_timeline(
     let mut canonical_timeline_size = 2_usize; // JSON array brackets
     let max_event_size = MAX_BUNDLE_BYTES.saturating_sub(2);
     for (idx, event) in timeline.iter().enumerate() {
-        let event_json = canonicalize_value(&serde_json::to_value(event)?, "$.timeline_event")?;
+        let event_json = canonicalize_owned(serde_json::to_value(event)?, "$.timeline_event")?;
         let canonical_bytes = canonical_json_bytes(&event_json)?;
         let canonical_size = canonical_bytes.len();
         if canonical_size >= max_event_size {
@@ -3204,37 +3203,41 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-pub(crate) fn canonicalize_value(value: &Value, path: &str) -> Result<Value, ReplayBundleError> {
+// Build a diagnostic only on the failing path. Objects may arrive in insertion
+// order, so choose the first invalid key in canonical order at each level.
+fn float_path(value: &Value) -> Option<String> {
     match value {
-        Value::Null | Value::Bool(_) | Value::String(_) => Ok(value.clone()),
-        Value::Number(number) => {
-            if number.is_f64() {
-                Err(ReplayBundleError::NonDeterministicFloat {
-                    path: path.to_string(),
-                })
-            } else {
-                Ok(value.clone())
-            }
-        }
-        Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for (idx, item) in items.iter().enumerate() {
-                out.push(canonicalize_value(item, &format!("{path}[{idx}]"))?);
-            }
-            Ok(Value::Array(out))
-        }
-        Value::Object(map) => {
-            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            let mut out = Map::new();
-            for key in keys {
-                let next_path = format!("{path}.{key}");
-                let next_value = canonicalize_value(&map[key], &next_path)?;
-                out.insert(key.to_string(), next_value);
-            }
-            Ok(Value::Object(out))
-        }
+        Value::Number(number) if number.is_f64() => Some(String::new()),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(idx, item)| float_path(item).map(|suffix| format!("[{idx}]{suffix}"))),
+        Value::Object(map) => map
+            .iter()
+            .filter_map(|(key, item)| float_path(item).map(|suffix| (key, suffix)))
+            .min_by(|(left, _), (right, _)| left.cmp(right))
+            .map(|(key, suffix)| format!(".{key}{suffix}")),
+        _ => None,
     }
+}
+
+fn validate_numbers(value: &Value, path: &str) -> Result<(), ReplayBundleError> {
+    if let Some(suffix) = float_path(value) {
+        return Err(ReplayBundleError::NonDeterministicFloat {
+            path: format!("{path}{suffix}"),
+        });
+    }
+    Ok(())
+}
+
+fn canonicalize_owned(mut value: Value, path: &str) -> Result<Value, ReplayBundleError> {
+    validate_numbers(&value, path)?;
+    value.sort_all_objects();
+    Ok(value)
+}
+
+pub(crate) fn canonicalize_value(value: &Value, path: &str) -> Result<Value, ReplayBundleError> {
+    canonicalize_owned(value.clone(), path)
 }
 
 /// Domain separator for canonical high-severity incident identity digests (bd-reality-20260923-26n9r.64).
@@ -4918,6 +4921,77 @@ mod tests {
     }
 
     #[test]
+    fn nested_event_matches_independent_canonical_wire_and_digest_vectors() {
+        // Generated independently with compact, sorted UTF-8 JSON, UTC
+        // milliseconds, and the bundle's domain-separated SHA-256 inputs.
+        let event = RawEvent::new(
+            "2026-02-20T10:00:00.123456Z",
+            EventType::StateChange,
+            serde_json::json!({"z":[{"y":null,"n":"a\"\n€"},true],"a":u64::MAX}),
+        )
+        .with_state_snapshot(serde_json::json!({"Ω":false,"a":[-2,-1]}))
+        .with_policy_version("v2");
+        let bundle = generate_replay_bundle("INC-NESTED-JSON", &[event]).unwrap();
+        assert_eq!(
+            bundle.bundle_id.to_string(),
+            "019c7a7d-f17b-7c10-84c4-f7bd5e4b7f38"
+        );
+        assert_eq!(
+            bundle.manifest.decision_sequence_hash,
+            "901c376cfc4775128de4cc3f7dda2f5ef85c799936c6a8410f4185e7bbf9af25"
+        );
+        assert_eq!(
+            bundle.chunks[0].chunk_hash,
+            "8ba4b328c0807e3d61271eb5eac8db6ff079e93e237ececef74ce392a0c2a877"
+        );
+        // Gzip changes both recorded length fields and therefore the outer hashes.
+        #[cfg(not(feature = "compression"))]
+        {
+            assert_eq!(bundle.manifest.compressed_size_bytes, 188);
+            assert_eq!(
+                bundle.integrity_hash,
+                "3024e9bc501072675ed7f4b6ad783a0a4d47398f0db3ea8e0dd23267986c3cd7"
+            );
+            let wire = to_canonical_json(&bundle).unwrap();
+            assert_eq!(wire.len(), 1234);
+            assert_eq!(
+                hex::encode(Sha256::digest(wire.as_bytes())),
+                "5cd9cf58677c162b11b8ef706d3a777803c1af283569e59d4fd96b8c792c3978"
+            );
+        }
+        assert!(validate_bundle_integrity(&bundle).unwrap());
+    }
+
+    #[test]
+    fn float_errors_follow_sorted_keys_and_numeric_array_indices() {
+        let competing = serde_json::json!({
+            "z": 0.0, "a": [null, {"β":1.1, "a.b":-0.0}], "ab": 2.5
+        });
+        let rejects = |package: &IncidentEvidencePackage, expected: &str| {
+            assert!(matches!(
+                validate_incident_evidence_package(package, None),
+                Err(ReplayBundleError::NonDeterministicFloat { path }) if path == expected
+            ));
+        };
+        let mut package = fixture_evidence_package("INC-FLOAT-PATH");
+        package.events[0].payload = competing.clone();
+        rejects(&package, "$.events[0].payload.a[1].a.b");
+        package.events[0].payload = Value::Null;
+        package.events[0].state_snapshot = Some(competing.clone());
+        rejects(&package, "$.events[0].state_snapshot.a[1].a.b");
+        package.initial_state_snapshot = competing.clone();
+        rejects(&package, "$.initial_state_snapshot.a[1].a.b");
+
+        let mut array = vec![Value::Null; 11];
+        array[2] = competing.clone();
+        array[10] = competing;
+        assert!(matches!(
+            canonicalize_owned(Value::Array(array), "$"),
+            Err(ReplayBundleError::NonDeterministicFloat { path }) if path == "$[2].a[1].a.b"
+        ));
+    }
+
+    #[test]
     fn float_payload_is_rejected() {
         let events = vec![RawEvent::new(
             "2026-02-20T10:00:00Z",
@@ -6373,6 +6447,32 @@ mod tests {
             )),
             ..proptest::prelude::ProptestConfig::default()
         })]
+
+        #[test]
+        fn prop_canonical_wire_matches_ordered_map_encoding(value in json_value_strategy()) {
+            fn reference(value: &Value) -> String {
+                match value {
+                    Value::Array(values) => {
+                        let parts: Vec<_> = values.iter().map(reference).collect();
+                        format!("[{}]", parts.join(","))
+                    }
+                    Value::Object(object) => {
+                        let sorted: BTreeMap<_, _> = object.iter().collect();
+                        let fields: Vec<_> = sorted
+                            .into_iter()
+                            .map(|(key, item)| {
+                                format!("{}:{}", serde_json::to_string(key).unwrap(), reference(item))
+                            })
+                            .collect();
+                        format!("{{{}}}", fields.join(","))
+                    }
+                    scalar => serde_json::to_string(scalar).unwrap(),
+                }
+            }
+            let expected = reference(&value);
+            let canonical = canonicalize_owned(value, "$").unwrap();
+            proptest::prop_assert_eq!(serde_json::to_string(&canonical).unwrap(), expected);
+        }
 
         #[test]
         fn prop_byte_counter_matches_to_vec_len(value in json_value_strategy()) {
