@@ -352,7 +352,8 @@ struct NativeSessionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admitted_source_graph_hash: Option<String>,
     /// Optional bounded snapshot of the supervisor-captured frozen source graph
-    /// and its `FNSGCAP1` capsule. The worker verifies every recorded input
+    /// and its `FNSGCAP1` commitment. Larger capsules omit source bytes
+    /// from IPC. The worker verifies every recorded input
     /// probe against live disk (`O_NOFOLLOW | O_DIRECTORY`) and recomputes
     /// `input_hash`, falling back to full live `source_graph::capture` on any
     /// mismatch.

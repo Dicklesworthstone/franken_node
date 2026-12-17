@@ -7,7 +7,7 @@
 
 use super::super::{MAX_CAPTURE, MAX_FILE, MAX_PROBES, validate_link_target};
 #[cfg(any(feature = "engine", test))]
-use super::super::{Mapping, Probe};
+use super::super::{Mapping, Probe, ProbeKind};
 use super::{
     CapturedModuleGraph, Entry, GraphOptions, Resolver, Result, build, error, parent,
     validate_entrypoint, validate_path,
@@ -108,19 +108,30 @@ fn valid_digest(value: &str) -> bool {
 /// compare against an independently retained digest before treating a capsule
 /// as approved source. Computing this value grants no publisher authority.
 pub fn digest(bytes: &[u8]) -> String {
+    digest_parts(bytes.len(), bytes, &[])
+}
+
+fn digest_parts(length: usize, prefix: &[u8], files: &[&[u8]]) -> String {
     let mut hash = Sha256::new();
     hash.update(HASH_DOMAIN);
-    hash.update((bytes.len() as u64).to_le_bytes());
-    hash.update(bytes);
+    hash.update((length as u64).to_le_bytes());
+    hash.update(prefix);
+    for file in files {
+        hash.update(file);
+    }
     format!("sha256:{}", hex::encode(hash.finalize()))
 }
 
-fn frame(header: &Header, files: &[&[u8]]) -> Result<Vec<u8>> {
-    let payload_len = files.iter().try_fold(0_usize, |len, file| {
+fn payload_length(files: &[&[u8]]) -> Result<usize> {
+    files.iter().try_fold(0_usize, |len, file| {
         len.checked_add(file.len())
             .filter(|total| *total <= MAX_CAPTURE)
             .ok_or_else(limit)
-    })?;
+    })
+}
+
+fn frame(header: &Header, files: &[&[u8]]) -> Result<Vec<u8>> {
+    let payload_len = payload_length(files)?;
     let metadata =
         serde_json::to_vec(header).map_err(|_| invalid("cannot encode capsule header"))?;
     if metadata.len() > MAX_HEADER_BYTES {
@@ -141,6 +152,15 @@ fn frame(header: &Header, files: &[&[u8]]) -> Result<Vec<u8>> {
 /// analysis. No source pathname is reopened, including manifests and links.
 /// The payload uses raw bytes, not JSON numbers/base64 or a filesystem archive.
 pub fn encode(graph: &CapturedModuleGraph) -> Result<EncodedCapsule> {
+    let (header, files) = capsule_parts(graph)?;
+    let bytes = frame(&header, &files)?;
+    Ok(EncodedCapsule {
+        digest: digest(&bytes),
+        bytes,
+    })
+}
+
+fn capsule_parts(graph: &CapturedModuleGraph) -> Result<(Header, Vec<&[u8]>)> {
     if graph.inputs.len() > MAX_PROBES {
         return Err(limit());
     }
@@ -177,11 +197,7 @@ pub fn encode(graph: &CapturedModuleGraph) -> Result<EncodedCapsule> {
         options: graph.report.options.clone(),
         inputs,
     };
-    let bytes = frame(&header, &files)?;
-    Ok(EncodedCapsule {
-        digest: digest(&bytes),
-        bytes,
-    })
+    Ok((header, files))
 }
 
 fn parse_frame(bytes: &[u8]) -> Result<(Header, &[u8])> {
@@ -412,8 +428,10 @@ struct WireSourceEdge {
     mappings: Vec<Mapping>,
 }
 
-/// Bounded parent-to-worker snapshot of an already-captured frozen source graph
-/// and its `FNSGCAP1` capsule bytes.
+/// Bounded parent-to-worker snapshot of an already-captured frozen source graph.
+/// Small capsules travel inline. For a larger capsule only its size and digest
+/// accompany the report. The live reads already required of the worker supply
+/// the bytes for reconstituting that commitment.
 ///
 /// The worker never trusts this snapshot blindly: [`Self::verify_live_and_reconstruct`]
 /// validates the capsule digest, canonical header, every file's SHA-256 against
@@ -426,7 +444,10 @@ struct WireSourceEdge {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AdmittedSourceGraphWire {
     capsule_digest: String,
-    capsule_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capsule_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reprobe_capsule_bytes: Option<usize>,
     schema_version: String,
     scope: String,
     entrypoint: String,
@@ -453,14 +474,12 @@ impl AdmittedSourceGraphWire {
     ) -> Option<Self> {
         use base64::Engine as _;
 
-        if encoded.bytes().len() > MAX_ADMITTED_WIRE_CAPSULE_BYTES {
-            return None;
-        }
         let report = graph.report;
         if !report.diagnostics.is_empty()
-            || report.probes.len() > 1024
+            || report.probes.len() > MAX_PROBES
             || report.edges.len() > 1024
             || report.modules.len() > 256
+            || encoded.bytes().len() > MAX_CAPSULE_BYTES
         {
             return None;
         }
@@ -496,9 +515,12 @@ impl AdmittedSourceGraphWire {
                 mappings: edge.mappings,
             });
         }
+        let inline = encoded.bytes().len() <= MAX_ADMITTED_WIRE_CAPSULE_BYTES;
         Some(Self {
             capsule_digest: encoded.digest().to_owned(),
-            capsule_base64: base64::engine::general_purpose::STANDARD.encode(encoded.bytes()),
+            capsule_base64: inline
+                .then(|| base64::engine::general_purpose::STANDARD.encode(encoded.bytes())),
+            reprobe_capsule_bytes: (!inline).then_some(encoded.bytes().len()),
             schema_version: report.schema_version,
             scope: report.scope,
             entrypoint: report.entrypoint,
@@ -525,6 +547,76 @@ impl AdmittedSourceGraphWire {
         &self.entrypoint
     }
 
+    fn inline_inputs(
+        capsule_base64: &str,
+        capsule_digest: &str,
+        report: &SourceGraphReport,
+    ) -> Option<Resolver> {
+        use base64::Engine as _;
+
+        let max_b64_len = MAX_ADMITTED_WIRE_CAPSULE_BYTES
+            .div_ceil(3)
+            .saturating_mul(4);
+        if capsule_base64.len() > max_b64_len {
+            return None;
+        }
+        let capsule_bytes = base64::engine::general_purpose::STANDARD
+            .decode(capsule_base64)
+            .ok()?;
+        if capsule_bytes.len() > MAX_ADMITTED_WIRE_CAPSULE_BYTES
+            || digest(&capsule_bytes) != capsule_digest
+        {
+            return None;
+        }
+        let (header, payload) = parse_frame(&capsule_bytes).ok()?;
+        if header.entrypoint != report.entrypoint
+            || header.options != report.options
+            || header.graph_hash != report.input_hash
+            || header.inputs.len() != report.probes.len()
+        {
+            return None;
+        }
+        recorded_resolver(&header, payload).ok()
+    }
+
+    // Called only after authenticating the report against the supervisor's
+    // independent pin. The resolver enforces path, file, link and total byte
+    // bounds while opening every component relative to its pinned parent.
+    fn reprobe_inputs(project: &Path, report: &SourceGraphReport) -> Option<Resolver> {
+        let mut live = Resolver::new(
+            project,
+            report.options.conditions.as_deref().unwrap_or_default(),
+            report.options.symlink_policy,
+        )
+        .ok()?;
+        for probe in &report.probes {
+            if probe.path == "." {
+                continue;
+            }
+            if !live
+                .entries
+                .get(parent(&probe.path))
+                .is_some_and(|entry| entry.is_dir())
+            {
+                return None;
+            }
+            // Metadata-only targets must never turn into executable source.
+            live.probe_physical(&probe.path, probe.kind == ProbeKind::File, None)
+                .ok()?;
+        }
+        // Seal before selecting an entry. No late path may be opened, even
+        // if a manifest changes its package selection during handoff.
+        for entry in live.entries.values_mut() {
+            if entry.is_dir() {
+                *entry = Rc::new(Entry::Directory(None));
+            } else if matches!(entry.as_ref(), Entry::FileMetadata { .. }) {
+                *entry = Rc::new(Entry::FileMetadata { version: None });
+            }
+        }
+        live.sealed = true;
+        Some(live)
+    }
+
     pub(crate) fn verify_live_and_reconstruct(
         self,
         project: &Path,
@@ -532,8 +624,6 @@ impl AdmittedSourceGraphWire {
         expected_options: &GraphOptions,
         expected_graph_hash: Option<&str>,
     ) -> Option<CapturedModuleGraph> {
-        use base64::Engine as _;
-
         if !valid_hash(&self.capsule_digest) || !valid_hash(&self.input_hash) {
             return None;
         }
@@ -543,6 +633,10 @@ impl AdmittedSourceGraphWire {
             || self.type_resolution_performed
             || self.execution_performed
             || self.release_certification
+            || self.probes.is_empty()
+            || self.probes.len() > MAX_PROBES
+            || self.edges.len() > 1024
+            || self.modules.len() > 256
         {
             return None;
         }
@@ -555,44 +649,6 @@ impl AdmittedSourceGraphWire {
         if self.entrypoint != entrypoint || self.options != canonical_options {
             return None;
         }
-        // Reject oversized base64 before allocating decoded bytes.
-        let max_b64_len = MAX_ADMITTED_WIRE_CAPSULE_BYTES
-            .div_ceil(3)
-            .saturating_mul(4);
-        if self.capsule_base64.len() > max_b64_len {
-            return None;
-        }
-        let capsule_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&self.capsule_base64)
-            .ok()?;
-        drop(self.capsule_base64);
-        if capsule_bytes.len() > MAX_ADMITTED_WIRE_CAPSULE_BYTES
-            || digest(&capsule_bytes) != self.capsule_digest
-        {
-            return None;
-        }
-        let (header, payload) = parse_frame(&capsule_bytes).ok()?;
-        if header.entrypoint != entrypoint
-            || header.options != canonical_options
-            || header.graph_hash != self.input_hash
-            || header.inputs.len() != self.probes.len()
-        {
-            return None;
-        }
-        let mut recorded = recorded_resolver(&header, payload).ok()?;
-        drop(capsule_bytes);
-        let (selected, _, directory_operand) =
-            super::select_entrypoint(&mut recorded, entrypoint).ok()?;
-        if selected != self.resolved_entrypoint.path
-            || !self.resolved_entrypoint.url_suffix.is_empty()
-        {
-            return None;
-        }
-        recorded.sealed = false;
-        if recorded.probes() != self.probes {
-            return None;
-        }
-
         let mut edges = Vec::with_capacity(self.edges.len());
         for edge in self.edges {
             let error = match edge.error {
@@ -641,10 +697,33 @@ impl AdmittedSourceGraphWire {
             release_certification: self.release_certification,
         };
         let recomputed_hash = compute_input_hash(&report).ok()?;
-        if recomputed_hash != self.input_hash || recomputed_hash != header.graph_hash {
+        if recomputed_hash != self.input_hash {
             return None;
         }
         report.input_hash = recomputed_hash;
+
+        let mut recorded = match (self.capsule_base64, self.reprobe_capsule_bytes) {
+            (Some(payload), None) => Self::inline_inputs(&payload, &self.capsule_digest, &report)?,
+            (None, Some(size))
+                if size > MAX_ADMITTED_WIRE_CAPSULE_BYTES
+                    && size <= MAX_CAPSULE_BYTES
+                    && expected_graph_hash == Some(report.input_hash.as_str()) =>
+            {
+                Self::reprobe_inputs(project, &report)?
+            }
+            _ => return None,
+        };
+        let (selected, _, directory_operand) =
+            super::select_entrypoint(&mut recorded, entrypoint).ok()?;
+        if selected != report.resolved_entrypoint.path
+            || !report.resolved_entrypoint.url_suffix.is_empty()
+        {
+            return None;
+        }
+        recorded.sealed = false;
+        if recorded.probes() != report.probes {
+            return None;
+        }
 
         // Bind every module and resolution target in `report` directly to its
         // SHA-256-verified capsule payload entry.
@@ -677,14 +756,34 @@ impl AdmittedSourceGraphWire {
             }
         }
 
-        // Re-verify every single recorded filesystem probe against the live
+        let graph = CapturedModuleGraph {
+            report,
+            directory_operand,
+            sources,
+            inputs: recorded.entries,
+        };
+        if let Some(size) = self.reprobe_capsule_bytes {
+            // These are the worker's own live observations, already checked
+            // against every probe. Stream the exact retained FNSGCAP1 frame
+            // into its digest without a second copy of the source payload.
+            let (header, files) = capsule_parts(&graph).ok()?;
+            let prefix = frame(&header, &[]).ok()?;
+            if prefix.len().checked_add(payload_length(&files).ok()?)? != size
+                || digest_parts(size, &prefix, &files) != self.capsule_digest
+            {
+                return None;
+            }
+            return Some(graph);
+        }
+
+        // Re-verify every single inline capsule probe against the live
         // project directory under `O_NOFOLLOW | O_DIRECTORY` and the exact
         // `symlink_policy`. Because `build()` is a pure deterministic function
         // of these inputs, exact live-disk agreement proves live `capture()`
         // would produce the identical graph.
         let mut live = Resolver::new(project, &[], canonical_options.symlink_policy).ok()?;
         let mut scratch = Vec::new();
-        for (path, expected) in &recorded.entries {
+        for (path, expected) in &graph.inputs {
             if path.is_empty() {
                 if !expected.is_dir() {
                     return None;
@@ -717,16 +816,10 @@ impl AdmittedSourceGraphWire {
                 return None;
             }
         }
-        if live.probes() != report.probes {
+        if live.probes() != graph.report.probes {
             return None;
         }
-
-        Some(CapturedModuleGraph {
-            report,
-            directory_operand,
-            sources,
-            inputs: recorded.entries,
-        })
+        Some(graph)
     }
 }
 
@@ -787,7 +880,46 @@ mod tests {
         assert_eq!(encoded.digest(), digest(&legacy));
         let restored = replay(encoded.bytes(), encoded.digest()).unwrap();
         assert_eq!(restored.report(), graph.report());
-        assert!(AdmittedSourceGraphWire::from_graph_and_capsule(graph, &encoded).is_none());
+        let wire = AdmittedSourceGraphWire::from_graph_and_capsule(graph, &encoded).unwrap();
+        assert!(wire.capsule_base64.is_none());
+        assert_eq!(wire.reprobe_capsule_bytes, Some(legacy.len()));
+        let serialized = serde_json::to_vec(&wire).unwrap();
+        assert!(serialized.len() < MAX_ADMITTED_WIRE_CAPSULE_BYTES);
+        let decoded: AdmittedSourceGraphWire = serde_json::from_slice(&serialized).unwrap();
+        let options = GraphOptions::default();
+        let pin = Some(restored.report().input_hash.as_str());
+        let verify = |wire: AdmittedSourceGraphWire| {
+            wire.verify_live_and_reconstruct(root.path(), "app.mjs", &options, pin)
+        };
+        let verified = verify(decoded).expect("live inputs reproduce the complete large capsule");
+        assert_eq!(verified.report(), restored.report());
+        assert_eq!(encode(&verified).unwrap().bytes(), legacy);
+        assert!(
+            wire.clone()
+                .verify_live_and_reconstruct(root.path(), "app.mjs", &options, None)
+                .is_none()
+        );
+        let mut modified = wire.clone();
+        modified.capsule_digest = digest(&legacy[..legacy.len() - 1]);
+        assert!(verify(modified).is_none());
+        for size in [
+            None,
+            Some(MAX_ADMITTED_WIRE_CAPSULE_BYTES),
+            Some(legacy.len() - 1),
+            Some(usize::MAX),
+        ] {
+            let mut modified = wire.clone();
+            modified.reprobe_capsule_bytes = size;
+            assert!(verify(modified).is_none());
+        }
+        // Never admit the oversized bytes inline, even with a correct digest,
+        // or interpret a mixed message as a request for fresh reads.
+        use base64::Engine as _;
+        let mut mixed = wire;
+        mixed.capsule_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&legacy));
+        assert!(verify(mixed.clone()).is_none());
+        mixed.reprobe_capsule_bytes = None;
+        assert!(verify(mixed).is_none());
 
         let chunk = vec![0_u8; 64 * 1024];
         let mut files = vec![chunk.as_slice(); MAX_CAPTURE / chunk.len()];
@@ -796,6 +928,76 @@ mod tests {
             frame(&header, &files).unwrap_err().code,
             "ERR_MODULE_CAPSULE_LIMIT"
         );
+    }
+
+    #[test]
+    fn admitted_wire_reprobes_large_packages_links_and_metadata_without_expanding_access() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path();
+        put(project, "tool/package.json", r#"{"main":"./run.mjs"}"#);
+        put(
+            project,
+            "tool/run.mjs",
+            "import 'linked'; import.meta.resolve('./data.json');",
+        );
+        put(project, "tool/data.json", "old contents are not consumed");
+        put(project, "lib/package.json", r#"{"exports":"./entry.mjs"}"#);
+        let source = format!(
+            "/*{}*/ export const n = 1;",
+            "x".repeat(MAX_ADMITTED_WIRE_CAPSULE_BYTES)
+        );
+        put(project, "lib/entry.mjs", &source);
+        std::fs::create_dir(project.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink("../lib", project.join("node_modules/linked")).unwrap();
+        let options = GraphOptions {
+            symlink_policy: super::super::SymlinkPolicy::Contained,
+            ..GraphOptions::default()
+        };
+        let original = capture(project, "tool", options.clone()).unwrap();
+        let encoded = encode(&original).unwrap();
+        let report = original.report().clone();
+        let wire = AdmittedSourceGraphWire::from_graph_and_capsule(original, &encoded).unwrap();
+        assert!(wire.capsule_base64.is_none());
+        let verify = || {
+            wire.clone().verify_live_and_reconstruct(
+                project,
+                "tool",
+                &options,
+                Some(&report.input_hash),
+            )
+        };
+        put(
+            project,
+            "tool/data.json",
+            "a metadata-only target can change contents",
+        );
+        let restored = verify().unwrap();
+        assert_eq!(restored.admitted_entrypoint(), "tool/run.mjs");
+        assert_eq!(restored.report(), &report);
+        assert_eq!(encode(&restored).unwrap().bytes(), encoded.bytes());
+        assert!(matches!(
+            restored.inputs["tool/data.json"].as_ref(),
+            Entry::FileMetadata { version: None }
+        ));
+        assert!(
+            restored
+                .inputs
+                .values()
+                .all(|e| !matches!(e.as_ref(), Entry::Directory(Some(_))))
+        );
+        put(project, "lib/entry.mjs", source.replace("= 1", "= 2"));
+        assert!(
+            verify().is_none(),
+            "equal-length transitive source replacement"
+        );
+        put(project, "lib/entry.mjs", &source);
+        assert!(verify().is_some());
+        put(project, "lib/package.json", r#"{"exports":"./other.mjs"}"#);
+        assert!(verify().is_none(), "package selection changed");
+        put(project, "lib/package.json", r#"{"exports":"./entry.mjs"}"#);
+        assert!(verify().is_some());
+        put(project, "tool.js", "throw 'newly selected sibling';");
+        assert!(verify().is_none(), "a negative probe became a file");
     }
 
     #[test]
