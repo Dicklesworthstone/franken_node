@@ -26,6 +26,9 @@ use frankenengine_node::security::decision_receipt::{
 use proptest::prelude::*;
 use serde_json::json;
 
+#[path = "../../../tests/integration/decision_receipt_export.rs"]
+mod decision_receipt_export;
+
 fn signing_key_from_seed(seed: u64) -> Ed25519PrivateKey {
     let mut bytes = [0_u8; 32];
     let s = seed.to_le_bytes();

@@ -34,7 +34,6 @@ use uuid::Uuid;
 
 use crate::capacity_defaults::aliases::MAX_RECEIPT_CHAIN;
 use crate::lock_utils;
-use crate::push_bounded;
 
 /// Process-local receipt persistence lock.
 ///
@@ -165,9 +164,9 @@ pub struct ReceiptQuery {
 
 #[cfg(feature = "cbor-serialization")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct ReceiptCborExportEnvelope {
+struct ReceiptCborExportEnvelope<R = SignedReceipt> {
     schema_version: String,
-    receipts: Vec<SignedReceipt>,
+    receipts: Vec<R>,
 }
 
 /// Replay protection tracker for used receipt nonces.
@@ -290,6 +289,10 @@ pub enum ReceiptError {
     MissingHighImpactReceipt { action_name: String },
     #[error("hash-chain mismatch: expected {expected}, got {actual}")]
     HashChainMismatch { expected: String, actual: String },
+    #[error(
+        "decision receipt chain is full (limit {limit}), archive it before starting a new chain"
+    )]
+    ChainFull { limit: usize },
     #[error("timestamp not monotonic: current '{current}' is not after previous '{previous}'")]
     TimestampNotMonotonic { current: String, previous: String },
     #[error("receipt replay attack detected: nonce '{nonce}' already used")]
@@ -677,39 +680,53 @@ pub fn signing_key_id(public_key: &Ed25519PublicKey) -> String {
 }
 
 /// Append and sign a receipt while preserving chain linkage.
+///
+/// A full chain stays intact and returns [`ReceiptError::ChainFull`]. Removing
+/// its first record would leave the next signed record without its predecessor.
 pub fn append_signed_receipt(
     chain: &mut Vec<SignedReceipt>,
     receipt: Receipt,
     signing_key: &Ed25519PrivateKey,
 ) -> Result<SignedReceipt, ReceiptError> {
+    append_signed_receipt_bounded(chain, receipt, signing_key, MAX_RECEIPT_CHAIN)
+}
+
+fn append_signed_receipt_bounded(
+    chain: &mut Vec<SignedReceipt>,
+    receipt: Receipt,
+    signing_key: &Ed25519PrivateKey,
+    limit: usize,
+) -> Result<SignedReceipt, ReceiptError> {
+    if chain.len() >= limit {
+        return Err(ReceiptError::ChainFull { limit });
+    }
     let previous = chain.last().map(|r| r.chain_hash.clone());
     let signed = sign_receipt(&receipt.with_previous_hash(previous), signing_key)?;
-    push_bounded(chain, signed.clone(), MAX_RECEIPT_CHAIN);
+    chain.push(signed.clone());
     Ok(signed)
 }
 
 /// Verify append-only hash-chain linkage and deterministic hash material.
 pub fn verify_hash_chain(receipts: &[SignedReceipt]) -> Result<(), ReceiptError> {
-    for (idx, signed) in receipts.iter().enumerate() {
+    let mut expected_previous: Option<&str> = None;
+    for signed in receipts {
         validate_receipt_payload_fields(&signed.receipt)?;
         validate_signature_version(&signed.receipt.signature_version)?;
         validate_crypto_suite_binding(
             &signed.receipt.signature_version,
             &signed.receipt.crypto_suite,
         )?;
-        let expected_previous = if idx == 0 {
-            None
-        } else {
-            Some(receipts[idx - 1].chain_hash.clone())
-        };
-        let prev_match = match (&signed.receipt.previous_receipt_hash, &expected_previous) {
+        let prev_match = match (
+            signed.receipt.previous_receipt_hash.as_deref(),
+            expected_previous,
+        ) {
             (Some(a), Some(b)) => crate::security::constant_time::ct_eq(a, b),
             (None, None) => true,
             _ => false,
         };
         if !prev_match {
             return Err(ReceiptError::HashChainMismatch {
-                expected: expected_previous.unwrap_or_else(|| "<none>".to_string()),
+                expected: expected_previous.unwrap_or("<none>").to_owned(),
                 actual: signed
                     .receipt
                     .previous_receipt_hash
@@ -727,6 +744,7 @@ pub fn verify_hash_chain(receipts: &[SignedReceipt]) -> Result<(), ReceiptError>
                 actual: signed.chain_hash.clone(),
             });
         }
+        expected_previous = Some(&signed.chain_hash);
     }
     Ok(())
 }
@@ -734,6 +752,16 @@ pub fn verify_hash_chain(receipts: &[SignedReceipt]) -> Result<(), ReceiptError>
 /// Filter receipts by action and time window.
 #[must_use]
 pub fn export_receipts(receipts: &[SignedReceipt], filter: &ReceiptQuery) -> Vec<SignedReceipt> {
+    select_receipts(receipts, filter, SignedReceipt::clone)
+}
+
+// Serializers can borrow the matches. Only the public owned export needs
+// copies of the signed payloads, and only up to the requested count.
+fn select_receipts<'a, T>(
+    receipts: &'a [SignedReceipt],
+    filter: &ReceiptQuery,
+    project: impl FnMut(&'a SignedReceipt) -> T,
+) -> Vec<T> {
     let from = match filter
         .from_timestamp
         .as_deref()
@@ -761,7 +789,7 @@ pub fn export_receipts(receipts: &[SignedReceipt], filter: &ReceiptQuery) -> Vec
         return Vec::new();
     }
 
-    let mut selected: Vec<SignedReceipt> = receipts
+    receipts
         .iter()
         .filter(|receipt| {
             if let Some(action_name) = filter.action_name.as_deref()
@@ -787,13 +815,9 @@ pub fn export_receipts(receipts: &[SignedReceipt], filter: &ReceiptQuery) -> Vec
             }
             true
         })
-        .cloned()
-        .collect();
-
-    if let Some(limit) = filter.limit {
-        selected.truncate(limit);
-    }
-    selected
+        .take(filter.limit.unwrap_or(usize::MAX))
+        .map(project)
+        .collect()
 }
 
 /// Export filtered receipts as JSON.
@@ -801,7 +825,7 @@ pub fn export_receipts_json(
     receipts: &[SignedReceipt],
     filter: &ReceiptQuery,
 ) -> Result<String, ReceiptError> {
-    serde_json::to_string_pretty(&export_receipts(receipts, filter))
+    serde_json::to_string_pretty(&select_receipts(receipts, filter, |r| r))
         .map_err(ReceiptError::JsonEncode)
 }
 
@@ -829,7 +853,7 @@ pub fn export_receipts_cbor(
 ) -> Result<Vec<u8>, ReceiptError> {
     let envelope = ReceiptCborExportEnvelope {
         schema_version: DECISION_RECEIPT_CBOR_EXPORT_SCHEMA_VERSION.to_string(),
-        receipts: export_receipts(receipts, filter),
+        receipts: select_receipts(receipts, filter, |r| r),
     };
     encode_cbor_to_vec(&envelope)
 }
@@ -1842,6 +1866,33 @@ mod tests {
     }
 
     #[test]
+    fn full_chain_refuses_append_without_orphaning_signed_records() {
+        let key = demo_signing_key();
+        let mut chain = Vec::new();
+        let receipt = || make_receipt("quarantine", Decision::Approved);
+        for _ in 0..2 {
+            append_signed_receipt_bounded(&mut chain, receipt(), &key, 2).expect("space left");
+        }
+        let bytes = serde_json::to_vec(&chain).expect("encode full chain");
+        for limit in [2, 1, 0] {
+            let err = append_signed_receipt_bounded(&mut chain, receipt(), &key, limit)
+                .expect_err("no more space");
+            let ReceiptError::ChainFull { limit: actual } = err else {
+                panic!("unexpected capacity error {err:?}");
+            };
+            assert_eq!(actual, limit);
+            assert_eq!(
+                serde_json::to_vec(&chain).expect("encode after refusal"),
+                bytes
+            );
+            verify_hash_chain(&chain).expect("complete chain still verifies");
+            assert!(chain.iter().all(|signed| {
+                verify_receipt(signed, &key.verifying_key()).expect("unchanged signature")
+            }));
+        }
+    }
+
+    #[test]
     fn hash_chain_verification_detects_breaks() {
         let key = demo_signing_key();
         let mut chain = Vec::new();
@@ -2000,7 +2051,7 @@ mod tests {
     #[test]
     #[cfg(feature = "cbor-serialization")]
     fn import_receipts_cbor_rejects_wrong_envelope_schema_version() {
-        let envelope = ReceiptCborExportEnvelope {
+        let envelope: ReceiptCborExportEnvelope = ReceiptCborExportEnvelope {
             schema_version: "decision-receipt-cbor-v1".to_string(),
             receipts: Vec::new(),
         };
@@ -2144,6 +2195,34 @@ mod tests {
     }
 
     #[test]
+    fn limited_exports_only_copy_the_first_valid_matches() {
+        let key = demo_signing_key();
+        let receipt = make_receipt("quarantine", Decision::Approved);
+        let signed = sign_receipt(&receipt, &key).expect("sign");
+        let mut rows = vec![signed; 6];
+        rows[0].receipt.timestamp = "invalid".to_owned();
+        rows[2].receipt.action_name = "policy_change".to_owned();
+        for limit in [0, 1, 2, 4, usize::MAX] {
+            let filter = ReceiptQuery {
+                action_name: Some("quarantine".to_owned()),
+                limit: Some(limit),
+                ..ReceiptQuery::default()
+            };
+            let mut projected = 0;
+            let selected = select_receipts(&rows, &filter, |r| {
+                projected += 1;
+                r
+            });
+            let expected = [1, 3, 4, 5];
+            assert_eq!(projected, limit.min(expected.len()));
+            assert_eq!(selected.len(), projected);
+            for (record, index) in selected.iter().zip(expected) {
+                assert!(std::ptr::eq(*record, &rows[index]));
+            }
+        }
+    }
+
+    #[test]
     fn export_filter_zero_limit_returns_empty() {
         let key = demo_signing_key();
         let signed =
@@ -2213,7 +2292,7 @@ mod tests {
     fn push_bounded_zero_capacity_drops_item_without_panic() {
         let mut values = vec![1, 2, 3];
 
-        push_bounded(&mut values, 4, 0);
+        crate::push_bounded(&mut values, 4, 0);
 
         assert!(values.is_empty());
     }
