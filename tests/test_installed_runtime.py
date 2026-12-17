@@ -154,6 +154,57 @@ def native_project(project_cli):
     return project_cli
 
 
+@pytest.mark.skipif(os.name != "posix", reason="the native watchdog requires POSIX process groups")
+def test_watchdog_preserves_guest_arguments_and_signed_policy(native_project, tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    project, owner, _ = native_project
+    binary = release_binary("release-perf")
+    entry = project / "daily report.cjs"
+    entry.write_text("console.log(JSON.stringify(process.argv.slice(2)));\n")
+    guest = [
+        "--output-dir", "north floor", "--execution-budget-ms=317",
+        "--execution-budget-ticks", "0", "--", "--trace-id=guest", "a;b", "",
+    ]
+    arguments = [
+        entry.name, "--config", "franken_node.toml", "--policy", "balanced",
+        "--runtime", "franken-engine", "--console-only", "--trace-id", "watched", "--", *guest,
+    ]
+    state = project / ".franken-node/state"
+    key = (project / ".franken-node/keys/receipt-signing.pub").read_text().strip()
+    artifacts = tmp_path / "watchdog"
+    process = subprocess.run(
+        [sys.executable, ROOT / "scripts/runtime_invoke_watchdog.py",
+         "--franken-node-bin", binary, "--artifacts-dir", artifacts, "--cwd", project,
+         "--", *arguments],
+        cwd=tmp_path, env=cli_environment(owner, tmp_path) | {
+            "FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true",
+        }, capture_output=True, timeout=60,
+    )
+    assert process.returncode == 0, process.stderr
+    observed = json.loads(process.stdout)
+    assert observed == json.loads((artifacts / "watchdog.json").read_bytes())
+    assert observed["outcome"] == "completed"
+    assert observed["command"] == [str(binary), "run", *arguments]
+    assert json.loads((artifacts / "stdout.log").read_bytes()) == guest
+
+    receipt_path, = (state / "execution-receipts").glob("*/*.json")
+    record_path, = (state / "run-ledgers").glob("*/*.json")
+    receipt = json.loads(receipt_path.read_bytes())
+    record = json.loads(record_path.read_bytes())
+    signature = bytes.fromhex(record.pop("record_signature"))
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(key)).verify(
+        signature, b"franken-node/run-host-effect-ledger-record-signature/v1\0" + canonical_json(record),
+    )
+    assert record["trace_id"] == "watched"
+    assert record["receipt_snapshot"] == receipt
+    assert record["receipt_hash"] == receipt["receipt_hash"]
+    assert receipt["runtime_used"] == "franken_engine"
+    assert receipt["policy_mode"] == "balanced"
+    assert receipt["process_shape_read_allowed"] is True
+    assert receipt["exit_code"] == 0
+
+
 def verify_remote_capability(token, material):
     """Reconstruct the v1 signature independently from the issued wire object."""
     from cryptography.hazmat.primitives import hashes

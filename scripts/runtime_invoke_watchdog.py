@@ -574,6 +574,10 @@ def native_run_command(binary: str, runtime_args: Sequence[str]) -> list[str]:
         raise ValueError("run arguments must be NUL-free strings")
     obsolete = {"--output-dir", "--execution-budget-ms", "--execution-budget-ticks"}
     for arg in runtime_args:
+        # Clap's second separator starts RunArgs.app_args. A program may
+        # legitimately use the same option names as the retired wrapper.
+        if arg == "--":
+            break
         if arg.partition("=")[0] in obsolete:
             raise ValueError(
                 f"{arg.partition('=')[0]} is not a franken-node run option; "

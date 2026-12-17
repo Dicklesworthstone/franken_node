@@ -1,12 +1,9 @@
-//! Compile the actual product CLI grammar without linking the sibling engine.
-//! This is a parser probe, not an execution engine or a substitute runtime.
+//! Exercise the workspace's actual CLI grammar and path validation in isolation.
+//! Successful parsing provides no evidence of guest execution.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-#[path = "../crates/franken-node/src/cli.rs"]
-mod cli;
-
 use clap::Parser;
+use frankenengine_node::cli;
 
 fn main() -> anyhow::Result<()> {
     match cli::Cli::parse().command {
@@ -18,6 +15,7 @@ fn main() -> anyhow::Result<()> {
                     "probe_kind": "product_cli_parser_only",
                     "command": "run",
                     "app_path": args.app_path,
+                    "app_args": args.app_args,
                     "policy": args.policy,
                     "config": args.config,
                     "console_only": args.console_only,

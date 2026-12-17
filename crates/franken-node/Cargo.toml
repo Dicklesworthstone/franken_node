@@ -11,6 +11,10 @@ name = "franken-node"
 path = "src/main.rs"
 test = true
 
+[[example]]
+name = "watchdog-cli-probe"
+path = "../../tests/runtime_watchdog_cli_probe.rs"
+
 [[bin]]
 name = "test-engine"
 path = "src/bin/test_engine.rs"
