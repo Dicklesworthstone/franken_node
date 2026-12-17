@@ -11528,21 +11528,6 @@ fn native_execution_failure_message(
     }
 }
 
-/// Whether a host I/O error is a TLS certificate refusal: the trust anchors
-/// rejected the peer. The engine's pinned-network path reports it as an
-/// ordinary, guest-catchable `HostIoError::Io` carrying rustls's message, but
-/// in the signed ledger it is a fail-closed trust decision, not a host failure
-/// (bd-3894s, bd-bwn5a).
-#[cfg(feature = "engine")]
-fn is_tls_trust_refusal(error: &HostIoError) -> bool {
-    matches!(
-        error,
-        HostIoError::Io { detail }
-            if detail.contains("invalid peer certificate")
-                || detail.contains("peer sent no certificates")
-    )
-}
-
 /// Decode the output a failed native session reported, under the same size
 /// bound a completed session's output is held to.
 #[cfg(feature = "engine")]
@@ -18280,14 +18265,12 @@ impl EngineDispatcher {
                 // sign a policy decision no gate made, and would feed incident
                 // capture and the sentinel a refusal that never happened. Like an
                 // allowed effect, an attempt that carried the secret keeps its
-                // commitment: an attempt at a sink is not a block. A TLS
-                // certificate refusal is the exception: the trust anchors
-                // refused the peer, so it stays a fail-closed denial below.
+                // commitment. Diagnostic text cannot establish a policy decision.
                 Err(
                     err @ (HostIoError::Fs { .. }
                     | HostIoError::Io { .. }
                     | HostIoError::NotImplemented { .. }),
-                ) if !is_tls_trust_refusal(err) => {
+                ) => {
                     failed_count = failed_count.saturating_add(1);
                     let lineage = EffectLineageFields {
                         input_lineage_hash: EFFECT_RECEIPT_EMPTY_LINEAGE_HASH.to_string(),
@@ -18310,7 +18293,14 @@ impl EngineDispatcher {
                         lineage,
                     )
                 }
-                Err(err) => {
+                // A local TLS verifier refusal is guest-catchable, but the
+                // configured trust anchors still denied this particular peer.
+                Err(
+                    err @ (HostIoError::Denied { .. }
+                    | HostIoError::CapabilityMissing { .. }
+                    | HostIoError::SandboxViolation { .. }
+                    | HostIoError::TlsTrust { .. }),
+                ) => {
                     denied_count = denied_count.saturating_add(1);
                     // A DENIED effect that carries the secret is a flow BLOCK: it
                     // did not execute and it was refused while holding forbidden
@@ -32908,6 +32898,103 @@ exec "$2" pinned-worker-image"#,
             &ledger.entries,
         )
         .expect("process response-lineage receipt integrity");
+    }
+
+    #[test]
+    #[cfg(feature = "engine")]
+    fn signed_tls_denials_require_a_verifier_refusal() {
+        use crate::runtime::effect_receipt::PolicyOutcome;
+        use frankenengine_extension_host::host_io::{
+            HostIoError, HostIoOutcome, HostIoRequest, TlsTrustFailure,
+        };
+
+        let request = || HostIoRequest::NetworkRequest {
+            endpoint: "billing.test:443".into(),
+            payload: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+            max_len: 1024,
+            use_tls: true,
+        };
+        let refusals = [
+            (TlsTrustFailure::UnknownIssuer, "TLS_UNKNOWN_ISSUER"),
+            (TlsTrustFailure::Expired, "TLS_CERTIFICATE_EXPIRED"),
+            (
+                TlsTrustFailure::NotValidYet,
+                "TLS_CERTIFICATE_NOT_YET_VALID",
+            ),
+            (TlsTrustFailure::NameMismatch, "TLS_NAME_MISMATCH"),
+            (TlsTrustFailure::Revoked, "TLS_CERTIFICATE_REVOKED"),
+            (
+                TlsTrustFailure::RevocationUnavailable,
+                "TLS_REVOCATION_UNAVAILABLE",
+            ),
+            (TlsTrustFailure::InvalidSignature, "TLS_INVALID_SIGNATURE"),
+            (
+                TlsTrustFailure::InvalidCertificate,
+                "TLS_INVALID_CERTIFICATE",
+            ),
+            (
+                TlsTrustFailure::MissingCertificate,
+                "TLS_MISSING_CERTIFICATE",
+            ),
+        ];
+        let transport = [
+            "connection reset",
+            "invalid peer certificate",
+            "peer sent no certificates",
+        ];
+        let mut transcript: Vec<(HostIoRequest, HostIoOutcome)> = Vec::new();
+        for (reason, _) in refusals {
+            transcript.push((
+                request(),
+                Err(HostIoError::TlsTrust {
+                    reason,
+                    detail: "certificat refusé".into(),
+                }),
+            ));
+        }
+        for detail in transport {
+            transcript.push((
+                request(),
+                Err(HostIoError::Io {
+                    detail: detail.into(),
+                }),
+            ));
+        }
+        let authority = host_effect_ledger_authority_for_test();
+        let ledger = EngineDispatcher::build_host_effect_ledger(
+            "trace-tls-receipts",
+            &transcript,
+            &authority,
+            SecurityEpoch::from_raw(STANDARD_SECURITY_EPOCH),
+        )
+        .expect("sign TLS outcomes");
+        assert_eq!(ledger.effect_count, 12);
+        assert_eq!(ledger.entries.len(), 12);
+        assert_eq!(ledger.allowed_count, 0);
+        assert_eq!(ledger.denied_count, 9);
+        assert_eq!(ledger.failed_count, 3);
+        for entry in &ledger.entries {
+            assert!(entry.receipt.result_hash.is_none());
+        }
+        let (denied, failed) = ledger.entries.split_at(refusals.len());
+        for (entry, (_, code)) in denied.iter().zip(refusals) {
+            assert!(matches!(
+                &entry.receipt.policy_outcome,
+                PolicyOutcome::Denied { reason }
+                    if reason == &format!("host TLS trust failure {code}: certificat refusé")
+            ));
+        }
+        for (entry, detail) in failed.iter().zip(transport) {
+            assert!(matches!(
+                &entry.receipt.policy_outcome,
+                PolicyOutcome::Failed { capability_ref, reason }
+                    if capability_ref == "host-io:network_send"
+                        && reason == &format!("host I/O error: {detail}")
+            ));
+        }
+        validate_host_effect_ledger(&ledger, &authority.verification_identity())
+            .expect("verify signed TLS refusals and transport failures");
+        assert_ledger_sdk_verifiable(&ledger);
     }
 
     /// bd-b0hm6: widened filesystem operations keep the existing read/write

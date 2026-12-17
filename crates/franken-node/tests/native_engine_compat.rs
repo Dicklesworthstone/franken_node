@@ -1020,6 +1020,39 @@ fn crypto_entropy_corpus_disclosure_fails_before_random_read_bd_y4t2i_2() {
     }
 }
 
+/// A regression that prevents guest egress must also let the server thread
+/// finish. Socket read and write timeouts only take effect after accept.
+#[cfg(feature = "engine")]
+fn accept_guest_egress(listener: &std::net::TcpListener) -> std::io::Result<std::net::TcpStream> {
+    use std::io::{Error, ErrorKind};
+    use std::time::Instant;
+
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(Error::new(
+                        ErrorKind::TimedOut,
+                        "no guest connection in 15s",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    stream.set_nonblocking(false)?;
+    let timeout = Some(Duration::from_secs(5));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    Ok(stream)
+}
+
 /// bd-656a2 / bd-3894s (http leg, mock-free e2e close-out): a real, idiomatic JS
 /// program that performs an `http.get` egress, run through the PUBLIC
 /// `dispatch_run` path, surfaces a signed, SDK-verifiable `http_request` effect
@@ -1048,10 +1081,7 @@ fn run_surfaces_signed_http_request_effect_ledger_bd_656a2() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback sink");
     let addr = listener.local_addr().expect("listener addr");
     let server = std::thread::spawn(move || {
-        let (mut stream, _peer) = listener.accept().expect("accept guest egress");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+        let mut stream = accept_guest_egress(&listener).expect("accept guest egress");
         let mut received = Vec::new();
         let _ = stream.read_to_end(&mut received);
         let _ = stream.write_all(
@@ -1186,9 +1216,7 @@ fn run_surfaces_signed_https_request_effect_ledger_bd_3894s() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback TLS sink");
     let addr = listener.local_addr().expect("listener addr");
     let server = std::thread::spawn(move || {
-        let (tcp, _peer) = listener.accept().expect("accept guest egress");
-        tcp.set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+        let tcp = accept_guest_egress(&listener).expect("accept guest TLS egress");
         let conn = rustls::ServerConnection::new(server_config).expect("server connection");
         let mut tls = rustls::StreamOwned::new(conn, tcp);
         // Read the decrypted request up to the header terminator (bodyless GET).
@@ -1323,9 +1351,7 @@ fn run_https_untrusted_anchor_fails_closed_bd_3894s() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback TLS sink");
     let addr = listener.local_addr().expect("listener addr");
     let server = std::thread::spawn(move || {
-        let (tcp, _peer) = listener.accept().expect("accept guest egress");
-        tcp.set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+        let tcp = accept_guest_egress(&listener).expect("accept guest TLS egress");
         let conn = rustls::ServerConnection::new(server_config).expect("server connection");
         let mut tls = rustls::StreamOwned::new(conn, tcp);
         // The client must abort the handshake (untrusted anchor); any read
@@ -1400,9 +1426,20 @@ fn run_https_untrusted_anchor_fails_closed_bd_3894s() {
         "the failed TLS egress must surface as a fail-closed receipt: {:?}",
         ledger.entries
     );
-    assert_eq!(
-        ledger.entries[0].receipt.effect_kind.label(),
-        "http_request"
+    assert_eq!(ledger.failed_count, 0);
+    assert_eq!(ledger.effect_count, 1);
+    assert_eq!(ledger.entries.len(), 1);
+    let receipt = &ledger.entries[0].receipt;
+    assert_eq!(receipt.effect_kind.label(), "http_request");
+    assert!(receipt.result_hash.is_none());
+    assert!(
+        matches!(
+            &receipt.policy_outcome,
+            frankenengine_node::runtime::effect_receipt::PolicyOutcome::Denied { reason }
+                if reason.starts_with("host TLS trust failure TLS_UNKNOWN_ISSUER: ")
+        ),
+        "expected a local certificate refusal, got {:?}",
+        receipt.policy_outcome
     );
 }
 
@@ -1431,10 +1468,7 @@ fn run_surfaces_signed_http_request_write_end_body_ledger_bd_3894s() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback sink");
     let addr = listener.local_addr().expect("listener addr");
     let server = std::thread::spawn(move || {
-        let (mut stream, _peer) = listener.accept().expect("accept guest egress");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+        let mut stream = accept_guest_egress(&listener).expect("accept guest egress");
         let mut received = Vec::new();
         let _ = stream.read_to_end(&mut received);
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
@@ -1786,10 +1820,7 @@ fn run_surfaces_signed_http_get_response_callback_ledger_bd_3894s() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback sink");
     let addr = listener.local_addr().expect("listener addr");
     let server = std::thread::spawn(move || {
-        let (mut stream, _peer) = listener.accept().expect("accept guest egress");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+        let mut stream = accept_guest_egress(&listener).expect("accept guest egress");
         let mut received = Vec::new();
         let _ = stream.read_to_end(&mut received);
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nserved-ok");
@@ -1927,10 +1958,7 @@ fn run_surfaces_signed_http_get_response_event_stream_ledger_bd_3894s() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback sink");
     let addr = listener.local_addr().expect("listener addr");
     let server = std::thread::spawn(move || {
-        let (mut stream, _peer) = listener.accept().expect("accept guest egress");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+        let mut stream = accept_guest_egress(&listener).expect("accept guest egress");
         let mut received = Vec::new();
         let _ = stream.read_to_end(&mut received);
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nserved-ok");
