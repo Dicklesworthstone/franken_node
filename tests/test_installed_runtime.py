@@ -575,6 +575,80 @@ def test_conditional_package_capture_execution_and_replay(
 
 
 @pytest.mark.parametrize("ext", ["cjs", "mjs"])
+def test_async_storage_keeps_invoice_scopes_across_shared_settlement(native_project, tmp_path, ext):
+    operator, _, invoke = native_project
+    project = operator / "orders"
+    project.mkdir()
+    (project / "package.json").write_text('{"name":"orders"}\n')
+    entry = project / f"invoice.{ext}"
+    if ext == "cjs":
+        load = (
+            "const {AsyncLocalStorage: A} = require('async_hooks'); "
+            "const {channel: channelFor} = require('node:diagnostics_channel');"
+        )
+    else:
+        load = (
+            "import {AsyncLocalStorage as A} from 'node:async_hooks'; "
+            "import {channel as channelFor} from 'diagnostics_channel';"
+        )
+    entry.write_text(load + """
+        const scope = new A({defaultValue:'root'});
+        const events = [];
+        const channel = channelFor('orders');
+        channel.bindStore(scope, message => message.invoice);
+        let release;
+        const open = new Promise(resolve => { release = resolve; });
+        function note(step) { events.push(step + ':' + scope.getStore()); }
+        open.then(note);
+        channel.runStores({invoice: 'north'}, () => {
+            open.then(note);
+            queueMicrotask(() => note('queued'));
+        });
+        scope.run('south', async () => {
+            await open;
+            note('await');
+            try { scope.exit(() => { throw 'cancel'; }); }
+            catch (reason) { note(reason); }
+        });
+        scope.run('other', () => release('settled'));
+        open.then(() => {
+            note('done');
+            console.log(events.join('|'));
+        });
+    """)
+    # Builtins remain runtime-required edges. Explicit capsule export asks
+    # the native resolver to verify both terminal providers before freezing.
+    graph = invoke(
+        "verify", "source-graph", project.name, entry.name,
+        "--write-source-capsule", tmp_path / "orders.capsule",
+    )
+    assert graph["capsule_closure_verified"] is True
+    assert graph["fully_resolved"] is False
+    assert sorted((edge["specifier"].removeprefix("node:"), edge["state"]) for edge in graph["edges"]) == [
+        ("async_hooks", "runtime_required"), ("diagnostics_channel", "runtime_required"),
+    ]
+    frozen = ("--frozen-modules", "--frozen-module-graph-hash", graph["input_hash"])
+    for mode in [(), frozen]:
+        run = invoke(
+            "run", entry.relative_to(operator), "--config", "franken_node.toml",
+            "--runtime", "franken-engine", "--policy", "balanced", *mode,
+            config={"FRANKEN_NODE_RUNTIME_FROZEN_MODULES": str(bool(mode)).lower()},
+        )
+        dispatch = run["dispatch"]
+        assert dispatch["used_fallback_runtime"] is False
+        assert dispatch["captured_output"]["stdout"] == (
+            "queued:north|settled:root|settled:north|await:south|cancel:south|done:root\n"
+        )
+        receipt = json.loads(Path(run["receipt_path"]).read_bytes())
+        assert receipt == run["receipt"]
+        assert receipt["exit_code"] == 0
+        if mode:
+            assert receipt["native_module_graph"]["graph_input_hash"] == graph["input_hash"]
+        else:
+            assert receipt.get("native_module_graph") is None
+
+
+@pytest.mark.parametrize("ext", ["cjs", "mjs"])
 @pytest.mark.parametrize("frozen", [False, True], ids=["disk", "frozen"])
 def test_process_module_scheduling_and_shape_permissions(native_project, ext, frozen):
     operator, _, invoke = native_project
