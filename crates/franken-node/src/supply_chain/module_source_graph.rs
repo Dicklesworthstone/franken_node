@@ -3661,6 +3661,10 @@ fn recover_javascript_tokens(
     enum Role {
         Name,
         Comment,
+        UninitializedBinding {
+            declaration: usize,
+            pattern: std::ops::Range<usize>,
+        },
         ClassField {
             star: usize,
         },
@@ -3715,6 +3719,7 @@ fn recover_javascript_tokens(
     let mut input = source.as_bytes().to_vec();
     let mut cursor = root.walk();
     let mut recovered_generators = BTreeSet::new();
+    let mut implicit_semicolons = Vec::new();
     // Five preceding non-comment leaves cover "for ( await using name".
     // An error node can split the head across several unrelated parents.
     let mut previous = [root; 5];
@@ -3791,7 +3796,63 @@ fn recover_javascript_tokens(
                 |first: Node<'_>, second: Node<'_>| first.kind() == "for" && second.kind() == "(";
             let awaited = for_open(lead, start) && text(before) == Some("await");
             let using = (for_open(start, before) || awaited) && text(word) == Some("using");
-            if token.kind() == "*"
+            if token.kind() == "["
+                && matches!(word.kind(), "let" | "var")
+                && following.kind() == "identifier"
+                && let Some(error) = following.parent().filter(Node::is_error)
+                && error.byte_range() == following.byte_range()
+                && let Some(decl) = error.parent()
+                && word.parent() == Some(decl)
+                && matches!(decl.kind(), "lexical_declaration" | "variable_declaration")
+                && decl.parent().is_some_and(|parent| {
+                    matches!(
+                        parent.kind(),
+                        "program" | "statement_block" | "switch_case" | "switch_default"
+                    )
+                })
+                && let Some(pattern) = token.parent().filter(|n| n.kind() == "array_pattern")
+                && pattern.parent().is_some_and(|binding| {
+                    binding.kind() == "variable_declarator"
+                        && binding.parent() == Some(decl)
+                        && binding.child_by_field_name("name") == Some(pattern)
+                        && binding.child_by_field_name("value").is_some()
+                })
+                && let Some(gap) = source.get(following.end_byte()..range.start)
+                && gap.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+                && gap
+                    .chars()
+                    .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{2028}' | '\u{2029}'))
+            {
+                // In `let x\n[a, x] = f()` the bracket cannot continue an
+                // uninitialized declaration. The grammar instead discards x
+                // as ERROR and treats [a, x] as new bindings. Never split an
+                // initializer, a for header or a same-line expression.
+                budget.site()?;
+                let view = &mut input[following.end_byte()..range.start];
+                for (offset, ch) in gap.char_indices() {
+                    match ch {
+                        '\r' if view.get(offset + 1) != Some(&b'\n') => view[offset] = b'\n',
+                        '\u{2028}' | '\u{2029}' => {
+                            view[offset..offset + 3].copy_from_slice(b"  \n");
+                        }
+                        _ => {}
+                    }
+                }
+                // Use the indentation when possible. A bare LF needs a
+                // virtual token to preserve both line and byte coordinates.
+                if gap.ends_with([' ', '\t']) {
+                    input[range.start - 1] = b';';
+                } else {
+                    implicit_semicolons.push(range.start);
+                }
+                expected.push((
+                    following.byte_range(),
+                    Role::UninitializedBinding {
+                        declaration: word.start_byte(),
+                        pattern: pattern.byte_range(),
+                    },
+                ));
+            } else if token.kind() == "*"
                 && matches!(following.kind(), "get" | "set")
                 && text(following) == Some(following.kind())
                 && let Some(method) = following.parent().filter(|method| {
@@ -3870,12 +3931,48 @@ fn recover_javascript_tokens(
     if expected.is_empty() {
         return Ok(None);
     }
-    let reparsed = parser.parse(&input, None).ok_or_else(|| {
+    if !implicit_semicolons.is_empty() {
+        let mut separated = Vec::with_capacity(input.len() + implicit_semicolons.len());
+        let mut copied = 0;
+        for &offset in &implicit_semicolons {
+            separated.extend_from_slice(&input[copied..offset]);
+            separated.push(b';');
+            copied = offset;
+        }
+        separated.extend_from_slice(&input[copied..]);
+        input = separated;
+    }
+    let mut reparsed = parser.parse(&input, None).ok_or_else(|| {
         error(
             "ERR_MODULE_GRAPH_PARSER",
             "token parser did not return a tree",
         )
     })?;
+    // Restore the original coordinates before inspecting any roles. In
+    // source order the next inserted token is always at its original offset.
+    // Charge even a whole-tree visit for each edit to bound adversarial input.
+    for offset in implicit_semicolons {
+        let root = reparsed.root_node();
+        budget.ast_nodes = budget
+            .ast_nodes
+            .checked_add(root.descendant_count())
+            .filter(|&n| n <= MAX_AST_NODES)
+            .ok_or_else(limit)?;
+        let Some(separator) = root.descendant_for_byte_range(offset, offset + 1) else {
+            return Ok(None);
+        };
+        if separator.kind() != ";" || separator.byte_range() != (offset..offset + 1) {
+            return Ok(None);
+        }
+        reparsed.edit(&tree_sitter::InputEdit {
+            start_byte: offset,
+            old_end_byte: offset + 1,
+            new_end_byte: offset,
+            start_position: separator.start_position(),
+            old_end_position: separator.end_position(),
+            new_end_position: separator.start_position(),
+        });
+    }
     let root = reparsed.root_node();
     if root.has_error() {
         return Ok(None);
@@ -3892,6 +3989,33 @@ fn recover_javascript_tokens(
         }
         match role {
             Role::Comment if token.kind() == "comment" => {}
+            Role::UninitializedBinding {
+                declaration,
+                pattern,
+            } if token.kind() == "identifier" => {
+                let Some(binding) = token.parent().filter(|node| {
+                    node.kind() == "variable_declarator"
+                        && node.child_by_field_name("name") == Some(token)
+                        && node.child_by_field_name("value").is_none()
+                }) else {
+                    return Ok(None);
+                };
+                let Some(decl) = binding.parent().filter(|node| {
+                    node.start_byte() == declaration
+                        && matches!(node.kind(), "lexical_declaration" | "variable_declaration")
+                }) else {
+                    return Ok(None);
+                };
+                let left = decl
+                    .next_named_sibling()
+                    .filter(|s| s.kind() == "expression_statement")
+                    .and_then(|s| s.named_child(0))
+                    .filter(|expr| expr.kind() == "assignment_expression")
+                    .and_then(|expr| expr.child_by_field_name("left"));
+                if !left.is_some_and(|n| n.kind() == "array_pattern" && n.byte_range() == pattern) {
+                    return Ok(None);
+                }
+            }
             Role::TaggedEscape { start, end }
                 if token.kind() == "escape_sequence"
                     && token.parent().is_some_and(|parent| {
@@ -4198,6 +4322,7 @@ fn scan(
         && language == SourceLanguage::JavaScript
         && (input.contains("yield")
             || input.contains("/*")
+            || (input.contains('[') && (input.contains("let") || input.contains("var")))
             || (input.contains("class")
                 && input.contains('*')
                 && (input.contains("get") || input.contains("set")))
@@ -11722,6 +11847,71 @@ console.log(require(request));
     }
 
     #[test]
+    fn declaration_asi_preserves_assignment_edges_coordinates_and_capsule() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "dep.cjs", "module.exports = ['head', 'tail'];");
+        for separator in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+            for indent in ["", "    "] {
+                let call = "require('./dep.cjs')";
+                let source = format!(
+                    "class Options {{ parse(args) {{ let argv{separator}{indent}[args, argv] = {call};\n\
+                     var extra{separator}{indent}[args, extra] = {call}; return argv; }} }}"
+                );
+                put(root.path(), "app.cjs", &source);
+                let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+                let report = graph.report();
+                assert!(report.fully_resolved, "{source}: {:?}", report.diagnostics);
+                assert_eq!(report.edges.len(), 2);
+                for (index, edge) in report.edges.iter().enumerate() {
+                    let start = source.match_indices(call).nth(index).unwrap().0;
+                    let lhs = if index == 0 {
+                        "[args, argv] = "
+                    } else {
+                        "[args, extra] = "
+                    };
+                    assert_eq!(edge.site.start_byte, start);
+                    assert_eq!(&source[start..edge.site.end_byte], call);
+                    assert_eq!(edge.site.line, 2 + 2 * index);
+                    assert_eq!(edge.site.column, indent.len() + lhs.len() + 1);
+                    assert_eq!(edge.state, EdgeState::Resolved);
+                }
+                let app = report
+                    .modules
+                    .iter()
+                    .find(|m| m.id.path == "app.cjs")
+                    .unwrap();
+                assert_eq!(
+                    app.content_sha256,
+                    hex::encode(Sha256::digest(source.as_bytes()))
+                );
+                let capsule = capsule::encode(&graph).unwrap();
+                let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+                assert_eq!(replay.report(), report);
+            }
+        }
+    }
+
+    #[test]
+    fn declaration_asi_never_repairs_invalid_headers_or_hides_dynamic_loads() {
+        let root = tempfile::tempdir().unwrap();
+        for source in [
+            "let a [a] = pair;",
+            "var a\t[a] = pair;",
+            "const a\n[a] = pair;",
+            "for (let a\n [a] = pair; ; ) break;",
+            "let a\n  [a] = ;",
+            "let a\n  [a] = pair; const broken = ;",
+            "let a\n[a] = require(name);",
+            "let a\n  [a = import(path)] = pair;",
+            "let a\n  [a] = pair; eval(code);",
+        ] {
+            put(root.path(), "app.cjs", source);
+            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            assert!(!graph.report().fully_resolved, "{source}");
+        }
+    }
+
+    #[test]
     fn token_recovery_cannot_hide_active_syntax_or_exceed_the_scan_budget() {
         let root = tempfile::tempdir().unwrap();
         for source in [
@@ -11774,6 +11964,7 @@ console.log(require(request));
             "for (using x = null;;) break;",
             "for (using = 1;;) break;",
             "for (async of => {};;) break;",
+            "let arg\n[arg] = f();",
         ] {
             let tree = parser.parse(source, None).unwrap();
             assert!(tree.root_node().has_error());
