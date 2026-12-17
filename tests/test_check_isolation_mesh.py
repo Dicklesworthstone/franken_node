@@ -72,23 +72,25 @@ class TestChecks(unittest.TestCase):
 class TestMeshContract(unittest.TestCase):
     def test_hot_elevation_must_be_a_unique_enabled_default_target(self):
         actual = mod.MANIFEST.read_text(encoding="utf-8")
-        self.assertTrue(mod.default_mesh_target(actual))
+        args = ("isolation_hot_elevation", mod.INTEGRATION_PATH)
+        self.assertTrue(mod.enabled_test_target(actual, *args))
         target = (
             '[[test]]\nname = "isolation_hot_elevation"\n'
             'path = "../../tests/integration/isolation_hot_elevation.rs"\n'
         )
-        self.assertTrue(mod.default_mesh_target(target))
+        self.assertTrue(mod.enabled_test_target(target, *args))
         for change in (
             "",
             target + target,
             target + "test = false\n",
             target + "harness = false\n",
             target + 'required-features = ["admin-tools"]\n',
+            target + 'required_features = ["admin-tools"]\n',
             target.replace("integration/", "conformance/"),
             "[[test]\n",
         ):
             with self.subTest(change=change):
-                self.assertFalse(mod.default_mesh_target(change))
+                self.assertFalse(mod.enabled_test_target(change, *args))
 
     def test_mesh_contract_fields(self):
         result = mod.run_all()

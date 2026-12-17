@@ -13,7 +13,12 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::security::adversary_graph::AdversaryPosterior;
+use crate::capacity_defaults::aliases::MAX_AUDIT_LOG_ENTRIES;
+use crate::security::adversary_graph::{
+    ADV_005_ACTION_TRIGGERED, ADV_008_SIGNED_EVIDENCE, AdversaryGraph, AdversaryGraphError,
+    AdversaryObservation, AdversaryPosterior, EntityChange, EntityGraph, EntityType, EvidenceError,
+    EvidenceEvent, PolicyThreshold, QuarantineAction, SignedEvidenceEntry as EntityEntry,
+};
 use crate::security::constant_time;
 
 pub const EVD_QUAR_CTRL_001: &str = "EVD-QUAR-CTRL-001";
@@ -61,6 +66,13 @@ fn push_highest_priority_bounded(decisions: &mut Vec<ControlDecision>, decision:
 
 fn len_to_u64(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+fn hmac_sha256(key: &[u8], domain: &[u8]) -> Hmac<Sha256> {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts arbitrary signing key lengths");
+    mac.update(domain);
+    mac
 }
 
 fn update_len_prefixed_mac(mac: &mut Hmac<Sha256>, field: &[u8]) {
@@ -365,6 +377,19 @@ impl QuarantineController {
         })
     }
 
+    /// Evaluate an ordered principal feed. Do not sign anything until all
+    /// observations have been validated and incorporated into their chains.
+    pub fn evaluate_observations(
+        &self,
+        observations: &[AdversaryObservation],
+    ) -> Result<Vec<ControlDecision>, AdversaryGraphError> {
+        let mut graph = AdversaryGraph::new();
+        for observation in observations {
+            graph.ingest(observation)?;
+        }
+        Ok(self.evaluate_posteriors(&graph.posteriors()))
+    }
+
     #[must_use]
     pub fn evaluate_posteriors(&self, posteriors: &[AdversaryPosterior]) -> Vec<ControlDecision> {
         let mut decisions: Vec<ControlDecision> = Vec::new();
@@ -486,9 +511,10 @@ impl QuarantineController {
     }
 
     fn sign_evidence(&self, entry: &SignedEvidenceEntry) -> String {
-        let mut mac = Hmac::<Sha256>::new_from_slice(self.signing_key.as_bytes())
-            .expect("HMAC accepts arbitrary signing key lengths");
-        mac.update(QUARANTINE_CONTROL_DECISION_MAC_DOMAIN);
+        let mut mac = hmac_sha256(
+            self.signing_key.as_bytes(),
+            QUARANTINE_CONTROL_DECISION_MAC_DOMAIN,
+        );
         update_len_prefixed_mac(&mut mac, EVD_QUAR_CTRL_001.as_bytes());
         update_len_prefixed_mac(&mut mac, entry.decision_id.as_bytes());
         mac.update(&entry.issued_at_ms.to_le_bytes());
@@ -510,6 +536,239 @@ impl QuarantineController {
 fn update_len_prefixed_hash(hasher: &mut Sha256, field: &[u8]) {
     hasher.update(len_to_u64(field.len()).to_le_bytes());
     hasher.update(field);
+}
+
+/// A decision for one observation. The sequence identifies its signed input.
+/// These assessments confer no authority to execute an operator command.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ActionRecord {
+    pub sequence: u64,
+    pub previous: QuarantineAction,
+    pub action: QuarantineAction,
+    pub risk_posterior: f64,
+}
+
+impl ActionRecord {
+    fn new(graph: &EntityGraph, sequence: u64, (before, after): (f64, f64)) -> Self {
+        Self {
+            sequence,
+            previous: graph.action_for_risk(before),
+            action: graph.action_for_risk(after),
+            risk_posterior: after,
+        }
+    }
+}
+
+/// Persist this value independently of the untrusted log. An authenticated
+/// prefix alone cannot establish that the tail has not been truncated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceCheckpoint {
+    pub sequence: u64,
+    pub signature: [u8; 32],
+}
+
+/// Bounded, append-only entity evidence. The first link commits the log ID
+/// and policy. Each following MAC binds the preceding link and the full event.
+/// A full log rejects writes instead of evicting evidence needed for replay.
+pub struct EvidenceController {
+    key: Zeroizing<[u8; 32]>,
+    graph: EntityGraph,
+    checkpoint: EvidenceCheckpoint,
+    entries: Vec<EntityEntry>,
+    decisions: Vec<ActionRecord>,
+}
+
+impl EvidenceController {
+    pub fn new(
+        log_id: &str,
+        policy: PolicyThreshold,
+        signing_key: &[u8],
+    ) -> Result<Self, EvidenceError> {
+        if log_id.len() > 1024 || log_id.trim().is_empty() {
+            return Err(EvidenceError::InvalidField);
+        }
+        let graph = EntityGraph::new(policy)?;
+        let key: Zeroizing<[u8; 32]> = Zeroizing::new(
+            signing_key
+                .try_into()
+                .map_err(|_| EvidenceError::InvalidKey)?,
+        );
+        if constant_time::ct_eq_bytes(key.as_ref(), &[0; 32]) {
+            return Err(EvidenceError::InvalidKey);
+        }
+        let mut mac = hmac_sha256(key.as_ref(), b"franken_node:entity_log:v1\0");
+        update_len_prefixed_mac(&mut mac, log_id.as_bytes());
+        for threshold in [
+            policy.throttle,
+            policy.isolate,
+            policy.revoke,
+            policy.quarantine,
+        ] {
+            update_f64_mac(&mut mac, threshold);
+        }
+        Ok(Self {
+            key,
+            graph,
+            checkpoint: EvidenceCheckpoint {
+                sequence: 0,
+                signature: mac.finalize().into_bytes().into(),
+            },
+            entries: Vec::new(),
+            decisions: Vec::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn graph(&self) -> &EntityGraph {
+        &self.graph
+    }
+
+    #[must_use]
+    pub fn checkpoint(&self) -> EvidenceCheckpoint {
+        self.checkpoint
+    }
+
+    #[must_use]
+    pub fn evidence_log(&self) -> &[EntityEntry] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub fn decisions(&self) -> &[ActionRecord] {
+        &self.decisions
+    }
+
+    /// INV-QC-SEQUENCE-MONOTONIC. Only the next sequence is admissible.
+    fn next_sequence(&self) -> Result<u64, EvidenceError> {
+        self.checkpoint
+            .sequence
+            .checked_add(1)
+            .ok_or(EvidenceError::SequenceViolation)
+    }
+
+    fn sign_event(&self, sequence: u64, event: &EvidenceEvent) -> [u8; 32] {
+        let mut mac = hmac_sha256(self.key.as_ref(), b"franken_node:entity_event:v1\0");
+        mac.update(&self.checkpoint.signature);
+        mac.update(&sequence.to_le_bytes());
+        update_len_prefixed_mac(&mut mac, event.trace_id.as_bytes());
+        update_len_prefixed_mac(&mut mac, event.entity_id.as_bytes());
+        mac.update(&event.timestamp.to_le_bytes());
+        match &event.change {
+            EntityChange::Register { kind } => {
+                let tag = match kind {
+                    EntityType::Publisher => 1,
+                    EntityType::Extension => 2,
+                    EntityType::Maintainer => 3,
+                    EntityType::Dependency => 4,
+                };
+                mac.update(&[1, tag]);
+            }
+            EntityChange::Trust { to, relationship } => {
+                mac.update(&[2]);
+                update_len_prefixed_mac(&mut mac, to.as_bytes());
+                update_len_prefixed_mac(&mut mac, relationship.as_bytes());
+            }
+            EntityChange::Observe {
+                source,
+                adverse_weight,
+            } => {
+                mac.update(&[3]);
+                update_len_prefixed_mac(&mut mac, source.as_bytes());
+                update_f64_mac(&mut mac, *adverse_weight);
+            }
+            EntityChange::Retire => mac.update(&[6]),
+        }
+        mac.finalize().into_bytes().into()
+    }
+
+    /// INV-QC-SIGNED-LOG. Sign even topology changes and below-threshold
+    /// observations before touching the graph. Failures consume no sequence.
+    pub fn submit_evidence(
+        &mut self,
+        event: EvidenceEvent,
+    ) -> Result<Option<ActionRecord>, EvidenceError> {
+        if self.entries.len() >= MAX_AUDIT_LOG_ENTRIES {
+            return Err(EvidenceError::LogFull);
+        }
+        event.validate()?;
+        let sequence = self.next_sequence()?;
+        let signature = self.sign_event(sequence, &event);
+        let update = self.graph.ingest_evidence(&event)?;
+        let decision = update.map(|values| ActionRecord::new(&self.graph, sequence, values));
+        let entry = EntityEntry {
+            sequence,
+            event,
+            signature,
+        };
+        let event_code = entry.log_entry().event_code;
+        self.entries.push(entry);
+        self.checkpoint = EvidenceCheckpoint {
+            sequence,
+            signature,
+        };
+        if let Some(record) = decision {
+            self.decisions.push(record);
+        }
+        tracing::info!(event_code, sequence);
+        tracing::info!(event_code = ADV_008_SIGNED_EVIDENCE, sequence);
+        if let Some(record) = decision {
+            if record.previous != record.action {
+                tracing::info!(event_code = "ADV-004", sequence, action = ?record.action);
+            }
+            if record.action != QuarantineAction::None {
+                tracing::info!(event_code = ADV_005_ACTION_TRIGGERED, sequence, action = ?record.action);
+            }
+        }
+        Ok(decision)
+    }
+
+    /// Authenticate the entire chain and compare with a trusted checkpoint
+    /// before applying any changes. Rebuilding emits no live control actions.
+    pub fn replay_batch(
+        log_id: &str,
+        policy: PolicyThreshold,
+        signing_key: &[u8],
+        entries: Vec<EntityEntry>,
+        expected: EvidenceCheckpoint,
+    ) -> Result<Self, EvidenceError> {
+        if entries.len() > MAX_AUDIT_LOG_ENTRIES {
+            return Err(EvidenceError::LogFull);
+        }
+        if len_to_u64(entries.len()) != expected.sequence {
+            return Err(EvidenceError::SequenceViolation);
+        }
+        let mut replay = Self::new(log_id, policy, signing_key)?;
+        for entry in &entries {
+            let sequence = replay.next_sequence()?;
+            entry.event.validate()?;
+            let signature = replay.sign_event(sequence, &entry.event);
+            let in_order =
+                constant_time::ct_eq_bytes(&sequence.to_le_bytes(), &entry.sequence.to_le_bytes());
+            let authenticated = constant_time::ct_eq_bytes(&signature, &entry.signature);
+            if !in_order {
+                return Err(EvidenceError::SequenceViolation);
+            }
+            if !authenticated {
+                return Err(EvidenceError::InvalidSignature);
+            }
+            replay.checkpoint = EvidenceCheckpoint {
+                sequence,
+                signature,
+            };
+        }
+        if !constant_time::ct_eq_bytes(&replay.checkpoint.signature, &expected.signature) {
+            return Err(EvidenceError::InvalidSignature);
+        }
+        replay
+            .graph
+            .replay_evidence(&entries, |graph, seq, values| {
+                replay.decisions.push(ActionRecord::new(graph, seq, values));
+            })?;
+        replay.entries = entries;
+        tracing::info!(event_code = "ADV-007", sequence = expected.sequence);
+        Ok(replay)
+    }
 }
 
 #[cfg(test)]
@@ -536,6 +795,26 @@ fn signed_test_decision(
 mod tests {
     use super::*;
     use sha2::Digest;
+
+    #[test]
+    fn entity_sequence_exhaustion_cannot_publish_or_mutate_a_node() {
+        let mut controller =
+            EvidenceController::new("log", PolicyThreshold::default(), &[17; 32]).unwrap();
+        controller.checkpoint.sequence = u64::MAX;
+        let before = controller.checkpoint();
+        let result = controller.submit_evidence(EvidenceEvent {
+            trace_id: "trace".into(),
+            entity_id: "pkg".into(),
+            timestamp: 5,
+            change: EntityChange::Register {
+                kind: EntityType::Extension,
+            },
+        });
+        assert_eq!(result, Err(EvidenceError::SequenceViolation));
+        assert_eq!(controller.checkpoint(), before);
+        assert!(controller.evidence_log().is_empty());
+        assert!(controller.graph().node("pkg").is_none());
+    }
 
     fn posterior(principal_id: &str, posterior: f64, trace_id: &str) -> AdversaryPosterior {
         AdversaryPosterior {

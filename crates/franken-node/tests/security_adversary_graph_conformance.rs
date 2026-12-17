@@ -540,3 +540,311 @@ fn test_event_codes_defined() {
     assert_eq!(EVD_ADV_GRAPH_001, "EVD-ADV-GRAPH-001");
     assert_eq!(EVD_ADV_GRAPH_002, "EVD-ADV-GRAPH-002");
 }
+
+mod entity_evidence {
+    use frankenengine_node::capacity_defaults::aliases::MAX_AUDIT_LOG_ENTRIES;
+    use frankenengine_node::security::adversary_graph::{
+        EntityChange, EntityType, EvidenceError, EvidenceEvent, PolicyThreshold, QuarantineAction,
+        SignedEvidenceEntry,
+    };
+    use frankenengine_node::security::quarantine_controller::EvidenceController;
+
+    fn key() -> [u8; 32] {
+        std::array::from_fn(|i| i as u8)
+    }
+
+    fn registry() -> EvidenceController {
+        EvidenceController::new("registry", PolicyThreshold::default(), &key()).unwrap()
+    }
+
+    fn event(id: &str, change: EntityChange) -> EvidenceEvent {
+        EvidenceEvent {
+            entity_id: id.into(),
+            trace_id: "trace-Δ".into(),
+            timestamp: 42,
+            change,
+        }
+    }
+
+    fn observe(weight: f64) -> EvidenceEvent {
+        event(
+            "pkg",
+            EntityChange::Observe {
+                source: "audit".into(),
+                adverse_weight: weight,
+            },
+        )
+    }
+
+    fn feed() -> [EvidenceEvent; 5] {
+        [
+            event(
+                "pub",
+                EntityChange::Register {
+                    kind: EntityType::Publisher,
+                },
+            ),
+            event(
+                "pkg",
+                EntityChange::Register {
+                    kind: EntityType::Extension,
+                },
+            ),
+            event(
+                "pub",
+                EntityChange::Trust {
+                    to: "pkg".into(),
+                    relationship: "publishes".into(),
+                },
+            ),
+            observe(0.25),
+            event("pub", EntityChange::Retire),
+        ]
+    }
+
+    #[test]
+    fn signed_topology_and_fractional_risk_match_independent_hmac_vectors() {
+        // Python hmac.digest with struct.pack("<Q") field lengths and
+        // struct.pack("<d") weights. These include the policy-bound genesis.
+        let expected = [
+            "82cd3678e504bc2bb2069b8435ed8ee77bbb6ff3fb89254fd9953d6f7ad28c77",
+            "5c22c2654be8ad645f9478f40f01f19386855c3d7e375fea8cbbe82630b0b20f",
+            "783feba0fa190aeecc39d41cad5c57f7bf87fd271f810079a346c0b83d193504",
+            "2d1cddfbf141d577d66d351fe3e54a166d862c9ca0c820016697006443e43a74",
+            "ad3293cf2422bdb95b940c1d69657bd0daa14d666e238ae63f6397a18a2638a5",
+            "803a58a5b9e18f478c64f4f1b875b18e6087e7f6874698266177b3cf320ef276",
+        ];
+        let mut live = registry();
+        assert_eq!(hex::encode(live.checkpoint().signature), expected[0]);
+        for (i, event) in feed().into_iter().enumerate() {
+            let result = live.submit_evidence(event).unwrap();
+            let tip = live.checkpoint();
+            assert_eq!(tip.sequence, i as u64 + 1);
+            assert_eq!(hex::encode(tip.signature), expected[i + 1]);
+            let projection = live.evidence_log()[i].log_entry();
+            assert_eq!(
+                projection.event_code,
+                ["ADV-001", "ADV-001", "ADV-002", "ADV-003", "ADV-006"][i]
+            );
+            if i == 3 {
+                let record = result.unwrap();
+                assert_eq!(record.action, QuarantineAction::None);
+                assert_eq!(record.risk_posterior.to_bits(), (1.25_f64 / 11.0).to_bits());
+                assert_eq!(live.graph().edges().len(), 1);
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        assert!(live.graph().edges().is_empty());
+        assert!(live.graph().node("pub").is_none());
+        let snapshot = live.graph().state_snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot["pkg"], (1.25 / 11.0, QuarantineAction::None));
+        let before = live.checkpoint();
+        assert_eq!(
+            live.submit_evidence(feed()[0].clone()),
+            Err(EvidenceError::DuplicateNode)
+        );
+        assert_eq!(live.checkpoint(), before);
+    }
+
+    #[test]
+    fn decisions_survive_json_replay_and_continue_at_the_next_sequence() {
+        use QuarantineAction::{Isolate, None, Quarantine, Revoke, Throttle};
+        let mut live = registry();
+        live.submit_evidence(feed()[1].clone()).unwrap();
+        let mut changes = Vec::new();
+        for trial in 1..=80 {
+            let record = live.submit_evidence(observe(1.0)).unwrap().unwrap();
+            assert_eq!(
+                record.risk_posterior.to_bits(),
+                ((1.0 + f64::from(trial)) / (10.0 + f64::from(trial))).to_bits()
+            );
+            if record.previous != record.action {
+                changes.push((trial, record.previous, record.action));
+            }
+        }
+        assert_eq!(
+            changes,
+            [
+                (3, None, Throttle),
+                (8, Throttle, Isolate),
+                (20, Isolate, Revoke),
+                (80, Revoke, Quarantine)
+            ]
+        );
+        let bytes = serde_json::to_vec(live.evidence_log()).unwrap();
+        let mut replay = EvidenceController::replay_batch(
+            "registry",
+            PolicyThreshold::default(),
+            &key(),
+            serde_json::from_slice(&bytes).unwrap(),
+            live.checkpoint(),
+        )
+        .unwrap();
+        assert_eq!(replay.graph(), live.graph());
+        assert_eq!(replay.graph().state_snapshot()["pkg"], (0.9, Quarantine));
+        assert_eq!(replay.decisions(), live.decisions());
+        let resumed = replay.submit_evidence(observe(0.0)).unwrap().unwrap();
+        assert_eq!(resumed.sequence, 82);
+        assert_eq!((resumed.previous, resumed.action), (Quarantine, Revoke));
+        assert_eq!(
+            live.submit_evidence(observe(0.0)).unwrap().unwrap(),
+            resumed
+        );
+        assert_eq!(replay.checkpoint(), live.checkpoint());
+    }
+
+    #[test]
+    fn replay_rejects_spliced_reordered_truncated_or_rebound_evidence() {
+        let mut live = registry();
+        for e in feed() {
+            live.submit_evidence(e).unwrap();
+        }
+        let entries = live.evidence_log();
+        let tip = live.checkpoint();
+        let policy = PolicyThreshold::default();
+        let rejection = |log: Vec<SignedEvidenceEntry>| {
+            EvidenceController::replay_batch("registry", policy, &key(), log, tip).err()
+        };
+        let mut log = entries.to_vec();
+        log.swap(0, 1);
+        assert_eq!(rejection(log), Some(EvidenceError::SequenceViolation));
+        assert_eq!(
+            rejection(entries[..4].to_vec()),
+            Some(EvidenceError::SequenceViolation)
+        );
+        for i in 0..entries.len() {
+            let mut log = entries.to_vec();
+            log[i].event.timestamp += 1;
+            assert_eq!(rejection(log), Some(EvidenceError::InvalidSignature));
+        }
+        let mut log = entries.to_vec();
+        log[3].event = observe(0.25_f64.next_up());
+        assert_eq!(rejection(log), Some(EvidenceError::InvalidSignature));
+        let mut log = entries.to_vec();
+        log[3].event.trace_id.push('p');
+        log[3].event.entity_id = "kg".into();
+        assert_eq!(rejection(log), Some(EvidenceError::InvalidSignature));
+        let mut fork = registry();
+        for (i, e) in feed().into_iter().enumerate() {
+            fork.submit_evidence(if i == 3 { observe(0.75) } else { e })
+                .unwrap();
+        }
+        let mut log = entries.to_vec();
+        log[3] = fork.evidence_log()[3].clone();
+        assert_eq!(rejection(log), Some(EvidenceError::InvalidSignature));
+        assert_eq!(
+            rejection(fork.evidence_log().to_vec()),
+            Some(EvidenceError::InvalidSignature)
+        );
+        for (id, thresholds, secret) in [
+            ("registry", policy, [17; 32]),
+            ("elsewhere", policy, key()),
+            (
+                "registry",
+                PolicyThreshold {
+                    throttle: 0.4,
+                    ..policy
+                },
+                key(),
+            ),
+        ] {
+            assert_eq!(
+                EvidenceController::replay_batch(id, thresholds, &secret, entries.to_vec(), tip)
+                    .err(),
+                Some(EvidenceError::InvalidSignature)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_inputs_never_consume_a_sequence_or_mutate_risk() {
+        let policy = PolicyThreshold::default();
+        for secret in [&[][..], &[1; 31], &[0; 32]] {
+            assert!(matches!(
+                EvidenceController::new("log", policy, secret),
+                Err(EvidenceError::InvalidKey)
+            ));
+        }
+        for isolate in [0.2, 0.3, 0.7, f64::NAN] {
+            let invalid = PolicyThreshold { isolate, ..policy };
+            assert!(matches!(
+                EvidenceController::new("log", invalid, &key()),
+                Err(EvidenceError::InvalidPolicy)
+            ));
+        }
+        let mut live = registry();
+        let [publisher, package, edge, ..] = feed();
+        assert_eq!(
+            live.submit_evidence(observe(0.0)),
+            Err(EvidenceError::MissingNode)
+        );
+        live.submit_evidence(publisher.clone()).unwrap();
+        assert_eq!(
+            live.submit_evidence(edge.clone()),
+            Err(EvidenceError::DanglingEdge)
+        );
+        live.submit_evidence(package).unwrap();
+        live.submit_evidence(edge.clone()).unwrap();
+        let before = live.checkpoint();
+        assert_eq!(before.sequence, 3);
+        assert_eq!(
+            live.submit_evidence(publisher),
+            Err(EvidenceError::DuplicateNode)
+        );
+        assert_eq!(
+            live.submit_evidence(edge),
+            Err(EvidenceError::DuplicateEdge)
+        );
+        for weight in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+            assert_eq!(
+                live.submit_evidence(observe(weight)),
+                Err(EvidenceError::InvalidWeight)
+            );
+        }
+        for trace_id in [String::new(), "x".repeat(1025)] {
+            let invalid = EvidenceEvent {
+                trace_id,
+                ..observe(1.0)
+            };
+            assert_eq!(
+                live.submit_evidence(invalid),
+                Err(EvidenceError::InvalidField)
+            );
+        }
+        assert_eq!(live.checkpoint(), before);
+        assert!(live.decisions().is_empty());
+        let node = live.graph().node("pkg").unwrap();
+        assert_eq!(node.evidence_count, 0);
+        assert_eq!(node.posterior().to_bits(), 0.1_f64.to_bits());
+        assert_eq!(
+            live.submit_evidence(observe(0.0))
+                .unwrap()
+                .unwrap()
+                .sequence,
+            4
+        );
+    }
+
+    #[test]
+    fn full_log_retains_genesis_and_refuses_partial_writes() {
+        let mut live = registry();
+        live.submit_evidence(feed()[1].clone()).unwrap();
+        for _ in 1..MAX_AUDIT_LOG_ENTRIES {
+            live.submit_evidence(observe(0.125)).unwrap();
+        }
+        let before = live.checkpoint();
+        assert_eq!(
+            live.submit_evidence(observe(1.0)),
+            Err(EvidenceError::LogFull)
+        );
+        assert_eq!(live.checkpoint(), before);
+        assert_eq!(live.evidence_log()[0].sequence, 1);
+        assert_eq!(live.decisions().len(), MAX_AUDIT_LOG_ENTRIES - 1);
+        assert_eq!(
+            live.graph().node("pkg").unwrap().evidence_count,
+            before.sequence - 1
+        );
+    }
+}

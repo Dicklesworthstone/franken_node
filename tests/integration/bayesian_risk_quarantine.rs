@@ -22,7 +22,7 @@ use frankenengine_node::policy::runtime_sentinel::{
     SentinelCounterfactualReceipt, SentinelDecisionInput, SentinelExpectedLossPolicy,
     SentinelObservationLog, SentinelSignal, SentinelSignalKind,
 };
-use frankenengine_node::security::adversary_graph::AdversaryPosterior;
+use frankenengine_node::security::adversary_graph::{AdversaryObservation, AdversaryPosterior};
 use frankenengine_node::security::quarantine_controller::{
     ControlAction, DEFAULT_QUARANTINE_SCOPE, QuarantineController, QuarantineControllerError,
     QuarantineThresholdPolicy,
@@ -42,17 +42,9 @@ const FIXTURE_REL: &str = "artifacts/10.17/adversary_graph_state.json";
 struct FixtureState {
     schema_version: String,
     generated_at: String,
-    thresholds: Thresholds,
+    thresholds: QuarantineThresholdPolicy,
     posteriors: Vec<PosteriorEntry>,
     actions: Vec<ActionEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Thresholds {
-    throttle: f64,
-    isolate: f64,
-    quarantine: f64,
-    revoke: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,33 +97,9 @@ fn posterior_from_beta(alpha: u64, beta: u64) -> f64 {
     (alpha as f64) / (total as f64)
 }
 
-fn deterministic_bayes_update(
-    prior_alpha: u64,
-    prior_beta: u64,
-    observed_successes: u64,
-    observed_failures: u64,
-) -> f64 {
-    posterior_from_beta(
-        prior_alpha.saturating_add(observed_successes),
-        prior_beta.saturating_add(observed_failures),
-    )
-}
-
-fn action_for_posterior(posterior: f64, thresholds: &Thresholds) -> Option<&'static str> {
-    if posterior >= thresholds.revoke {
-        Some("revoke")
-    } else if posterior >= thresholds.quarantine {
-        Some("quarantine")
-    } else if posterior >= thresholds.isolate {
-        Some("isolate")
-    } else if posterior >= thresholds.throttle {
-        Some("throttle")
-    } else {
-        None
-    }
-}
-
-fn signed_evidence(principal_id: &str, decision: &str, posterior: f64, trace_id: &str) -> String {
+// The historical fixture's evidence_signature field is an unkeyed checksum.
+// The controller's signed decision is independently checked on a real feed.
+fn fixture_checksum(principal_id: &str, decision: &str, posterior: f64, trace_id: &str) -> String {
     let payload = format!("{principal_id}|{decision}|{posterior:.12}|{trace_id}");
     let digest = Sha256::digest(payload.as_bytes());
     format!("sha256:{}", hex::encode(digest))
@@ -634,22 +602,42 @@ fn sentinel_benign_streams_respect_anytime_false_alarm_bound() {
 
 #[test]
 fn deterministic_posterior_updates_match_identical_inputs() {
-    let a = deterministic_bayes_update(3, 4, 7, 2);
-    let b = deterministic_bayes_update(3, 4, 7, 2);
-    assert!(
-        (a - b).abs() < 1e-12,
-        "deterministic Bayesian update must be stable for identical evidence"
+    let controller = controller();
+    let mut observations = [
+        AdversaryObservation::new("pkg", 1.0, 19, "evidence-1", "trace-1").unwrap(),
+        AdversaryObservation::new("pkg", 0.0, 3, "evidence-2", "trace-2").unwrap(),
+    ];
+    let a = controller.evaluate_observations(&observations).unwrap();
+    let b = controller.evaluate_observations(&observations).unwrap();
+    for batch in [&a, &b] {
+        assert_eq!(batch.len(), 1);
+        let decision = &batch[0];
+        // Beta(1 + 19, 9 + 3) gives the same closed-form 10/16 posterior.
+        assert_eq!(decision.posterior.to_bits(), (10.0_f64 / 16.0).to_bits());
+        assert_eq!(decision.action, ControlAction::Isolate);
+        assert_eq!(decision.evidence_count, 2);
+        assert_eq!(decision.signed_evidence.trace_id, "trace-2");
+        assert_eq!(
+            decision.evidence_hash,
+            "sha256:bc5a550809bef95c9a58a78a919d3054ba18113ff24f16cff094f9280bd4d926"
+        );
+        assert!(controller.verify_decision(decision));
+    }
+    assert_ne!(
+        a[0].signed_evidence.decision_id,
+        b[0].signed_evidence.decision_id
     );
-    assert!(
-        (a - (10.0 / 16.0)).abs() < 1e-12,
-        "posterior should match the expected closed-form value"
-    );
+    let mut forged = a[0].clone();
+    forged.signed_evidence.trace_id = "trace-1".into();
+    assert!(!controller.verify_decision(&forged));
+    observations[1].evidence_weight = 0;
+    assert!(controller.evaluate_observations(&observations).is_err());
 }
 
 #[test]
 fn threshold_policy_maps_to_all_control_actions() {
     let fixture = load_fixture();
-    let thresholds = fixture.thresholds;
+    let controller = QuarantineController::new(fixture.thresholds, "fixture-policy").unwrap();
 
     let cases = [
         (0.46_f64, "throttle"),
@@ -659,8 +647,10 @@ fn threshold_policy_maps_to_all_control_actions() {
     ];
 
     for (posterior, expected) in cases {
-        let actual =
-            action_for_posterior(posterior, &thresholds).expect("expected threshold action");
+        let actual = controller
+            .action_for_posterior(posterior)
+            .expect("expected threshold action")
+            .as_str();
         assert_eq!(
             actual, expected,
             "threshold policy should deterministically map posterior to action"
@@ -696,18 +686,20 @@ fn fixture_posteriors_align_with_beta_parameters() {
 #[test]
 fn fixture_actions_have_deterministic_signatures() {
     let fixture = load_fixture();
-    let thresholds = fixture.thresholds;
+    let controller = QuarantineController::new(fixture.thresholds, "fixture-policy").unwrap();
 
     for action in fixture.actions {
-        let expected_decision = action_for_posterior(action.posterior, &thresholds)
-            .expect("missing threshold decision");
+        let expected_decision = controller
+            .action_for_posterior(action.posterior)
+            .expect("missing threshold decision")
+            .as_str();
         assert_eq!(
             action.decision, expected_decision,
             "decision mismatch for {}",
             action.principal_id
         );
 
-        let expected_signature = signed_evidence(
+        let expected_signature = fixture_checksum(
             &action.principal_id,
             &action.decision,
             action.posterior,
@@ -715,7 +707,7 @@ fn fixture_actions_have_deterministic_signatures() {
         );
         assert_eq!(
             action.evidence_signature, expected_signature,
-            "signed evidence mismatch for {}",
+            "fixture checksum mismatch for {}",
             action.principal_id
         );
     }

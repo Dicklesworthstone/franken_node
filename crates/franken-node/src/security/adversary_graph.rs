@@ -2,9 +2,11 @@
 //!
 //! This module tracks adversary risk posterior values from evidence observations.
 //! The update order and reduction are deterministic so identical evidence yields
-//! identical posterior states.
+//! identical posterior states. Principal observations use integral weights.
+//! Entity evidence uses fractional Bernoulli updates and the section 10.17
+//! escalation order. Only the authenticated controller can mutate that graph.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -324,11 +326,344 @@ fn project_posterior(principal_id: &str, node: &AdversaryNode) -> AdversaryPoste
     }
 }
 
+pub type EntityId = String;
+pub const ADV_005_ACTION_TRIGGERED: &str = "ADV-005";
+pub const ADV_006_NODE_REMOVED: &str = "ADV-006";
+pub const ADV_008_SIGNED_EVIDENCE: &str = "ADV-008";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityType {
+    Publisher,
+    Extension,
+    Maintainer,
+    Dependency,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct TrustEdge {
+    pub from: EntityId,
+    pub to: EntityId,
+    pub relationship: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum EntityChange {
+    Register { kind: EntityType },
+    Trust { to: EntityId, relationship: String },
+    Observe { source: String, adverse_weight: f64 },
+    Retire,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceEvent {
+    pub trace_id: String,
+    pub entity_id: EntityId,
+    pub timestamp: u64,
+    pub change: EntityChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedEvidenceEntry {
+    pub sequence: u64,
+    pub event: EvidenceEvent,
+    pub signature: [u8; 32],
+}
+
+/// Read-only audit projection. Never include the raw source in trace output.
+#[derive(Debug, Serialize)]
+pub struct AdversaryLogEntry<'a> {
+    pub event_code: &'static str,
+    pub sequence: u64,
+    pub trace_id: &'a str,
+    pub entity_id: &'a str,
+    pub timestamp: u64,
+}
+
+impl SignedEvidenceEntry {
+    #[must_use]
+    pub fn log_entry(&self) -> AdversaryLogEntry<'_> {
+        let event_code = match self.event.change {
+            EntityChange::Register { .. } => "ADV-001",
+            EntityChange::Trust { .. } => "ADV-002",
+            EntityChange::Observe { .. } => "ADV-003",
+            EntityChange::Retire => ADV_006_NODE_REMOVED,
+        };
+        AdversaryLogEntry {
+            event_code,
+            sequence: self.sequence,
+            trace_id: &self.event.trace_id,
+            entity_id: &self.event.entity_id,
+            timestamp: self.event.timestamp,
+        }
+    }
+}
+
+/// Entity quarantine is the last escalation. The operator decision policy
+/// separately orders revocation last and cannot be substituted here.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct PolicyThreshold {
+    pub throttle: f64,
+    pub isolate: f64,
+    pub revoke: f64,
+    pub quarantine: f64,
+}
+
+impl Default for PolicyThreshold {
+    fn default() -> Self {
+        Self {
+            throttle: 0.3,
+            isolate: 0.5,
+            revoke: 0.7,
+            quarantine: 0.9,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantineAction {
+    None,
+    Throttle,
+    Isolate,
+    Revoke,
+    Quarantine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EvidenceError {
+    #[error("ERR_ADV_NODE_NOT_FOUND")]
+    MissingNode,
+    #[error("ERR_ADV_DUPLICATE_NODE")]
+    DuplicateNode,
+    #[error("ERR_ADV_DANGLING_EDGE")]
+    DanglingEdge,
+    #[error("ERR_ADV_DUPLICATE_EDGE")]
+    DuplicateEdge,
+    #[error("ERR_ADV_INVALID_EVIDENCE_WEIGHT")]
+    InvalidWeight,
+    #[error("ERR_ADV_INVALID_FIELD")]
+    InvalidField,
+    #[error("ERR_QC_INVALID_POLICY")]
+    InvalidPolicy,
+    #[error("ERR_QC_INVALID_KEY")]
+    InvalidKey,
+    #[error("ERR_QC_SEQUENCE_VIOLATION")]
+    SequenceViolation,
+    #[error("ERR_QC_INVALID_SIGNATURE")]
+    InvalidSignature,
+    #[error("ERR_QC_LOG_FULL")]
+    LogFull,
+}
+
+impl EvidenceEvent {
+    pub(super) fn validate(&self) -> Result<(), EvidenceError> {
+        fn valid(value: &str) -> bool {
+            value.len() <= 1024 && !value.trim().is_empty()
+        }
+        let fields_valid = match &self.change {
+            EntityChange::Register { .. } | EntityChange::Retire => true,
+            EntityChange::Trust { to, relationship } => valid(to) && valid(relationship),
+            EntityChange::Observe {
+                source,
+                adverse_weight,
+            } => {
+                validate_observation(*adverse_weight, 1)
+                    .map_err(|_| EvidenceError::InvalidWeight)?;
+                valid(source)
+            }
+        };
+        if !fields_valid || !valid(&self.trace_id) || !valid(&self.entity_id) {
+            return Err(EvidenceError::InvalidField);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EntityRisk {
+    pub kind: EntityType,
+    pub evidence_count: u64,
+    pub last_updated: u64,
+    alpha: f64,
+    beta: f64,
+}
+
+impl EntityRisk {
+    #[must_use]
+    pub fn posterior(&self) -> f64 {
+        self.alpha / (self.alpha + self.beta)
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct EntityGraph {
+    policy: PolicyThreshold,
+    nodes: BTreeMap<EntityId, EntityRisk>,
+    edges: BTreeSet<TrustEdge>,
+    retired: BTreeSet<EntityId>,
+}
+
+impl EntityGraph {
+    pub(super) fn new(policy: PolicyThreshold) -> Result<Self, EvidenceError> {
+        if !(0.0 < policy.throttle
+            && policy.throttle < policy.isolate
+            && policy.isolate < policy.revoke
+            && policy.revoke < policy.quarantine
+            && policy.quarantine <= 1.0)
+        {
+            return Err(EvidenceError::InvalidPolicy);
+        }
+        Ok(Self {
+            policy,
+            nodes: BTreeMap::new(),
+            edges: BTreeSet::new(),
+            retired: BTreeSet::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn node(&self, id: &str) -> Option<&EntityRisk> {
+        self.nodes.get(id)
+    }
+
+    #[must_use]
+    pub fn edges(&self) -> &BTreeSet<TrustEdge> {
+        &self.edges
+    }
+
+    /// Ordered risk and disposition of every active entity, including those
+    /// with no observations. Retired IDs and source strings stay private.
+    #[must_use]
+    pub fn state_snapshot(&self) -> BTreeMap<&str, (f64, QuarantineAction)> {
+        self.nodes
+            .iter()
+            .map(|(id, node)| {
+                let risk = node.posterior();
+                (id.as_str(), (risk, self.action_for_risk(risk)))
+            })
+            .collect()
+    }
+
+    /// INV-QC-THRESHOLD-REPRODUCIBLE. All decisions use this validated policy.
+    #[must_use]
+    pub fn action_for_risk(&self, risk: f64) -> QuarantineAction {
+        if !(0.0..=1.0).contains(&risk) || risk >= self.policy.quarantine {
+            QuarantineAction::Quarantine
+        } else if risk >= self.policy.revoke {
+            QuarantineAction::Revoke
+        } else if risk >= self.policy.isolate {
+            QuarantineAction::Isolate
+        } else if risk >= self.policy.throttle {
+            QuarantineAction::Throttle
+        } else {
+            QuarantineAction::None
+        }
+    }
+
+    /// Only the controller owns a mutable graph. Perform every fallible
+    /// check for a change before mutating any graph state.
+    pub fn ingest_evidence(
+        &mut self,
+        event: &EvidenceEvent,
+    ) -> Result<Option<(f64, f64)>, EvidenceError> {
+        event.validate()?;
+        let id = &event.entity_id;
+        match &event.change {
+            EntityChange::Register { kind } => {
+                if self.nodes.contains_key(id) || self.retired.contains(id) {
+                    return Err(EvidenceError::DuplicateNode);
+                }
+                // INV-ADV-PRIOR-BOUNDED. Use the same Beta(1, 9) prior as principals.
+                self.nodes.insert(
+                    id.clone(),
+                    EntityRisk {
+                        kind: *kind,
+                        evidence_count: 0,
+                        last_updated: event.timestamp,
+                        alpha: DEFAULT_PRIOR_ALPHA as f64,
+                        beta: DEFAULT_PRIOR_BETA as f64,
+                    },
+                );
+            }
+            EntityChange::Trust { to, relationship } => {
+                if !self.nodes.contains_key(id) || !self.nodes.contains_key(to) {
+                    return Err(EvidenceError::DanglingEdge);
+                }
+                if !self.edges.insert(TrustEdge {
+                    from: id.clone(),
+                    to: to.clone(),
+                    relationship: relationship.clone(),
+                }) {
+                    return Err(EvidenceError::DuplicateEdge);
+                }
+            }
+            EntityChange::Observe { adverse_weight, .. } => {
+                let node = self.nodes.get_mut(id).ok_or(EvidenceError::MissingNode)?;
+                let previous = node.posterior();
+                // INV-ADV-MONOTONE-EVIDENCE. Each signed observation contributes
+                // one trial. Rounding via split_weight would discard fractions.
+                node.evidence_count = node
+                    .evidence_count
+                    .checked_add(1)
+                    .ok_or(EvidenceError::SequenceViolation)?;
+                node.alpha += adverse_weight;
+                node.beta += 1.0 - adverse_weight;
+                node.last_updated = event.timestamp;
+                return Ok(Some((previous, node.posterior())));
+            }
+            EntityChange::Retire => {
+                self.nodes.remove(id).ok_or(EvidenceError::MissingNode)?;
+                self.edges.retain(|edge| edge.from != *id && edge.to != *id);
+                // A re-registration must never reset a high-risk identity.
+                self.retired.insert(id.clone());
+            }
+        }
+        Ok(None)
+    }
+
+    /// INV-ADV-DETERMINISTIC. Rebuild only from a fully authenticated prefix,
+    /// using the same ordered updates and decisions as live submissions.
+    pub(super) fn replay_evidence(
+        &mut self,
+        entries: &[SignedEvidenceEntry],
+        mut record: impl FnMut(&Self, u64, (f64, f64)),
+    ) -> Result<(), EvidenceError> {
+        for entry in entries {
+            if let Some(update) = self.ingest_evidence(&entry.event)? {
+                record(self, entry.sequence, update);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::security::constant_time;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn entity_thresholds_are_inclusive_and_invalid_risk_is_contained() {
+        let graph = EntityGraph::new(PolicyThreshold::default()).unwrap();
+        use QuarantineAction::{Isolate, None, Quarantine, Revoke, Throttle};
+        for (limit, lower, at) in [
+            (0.3_f64, None, Throttle),
+            (0.5, Throttle, Isolate),
+            (0.7, Isolate, Revoke),
+            (0.9, Revoke, Quarantine),
+        ] {
+            assert_eq!(graph.action_for_risk(limit.next_down()), lower);
+            assert_eq!(graph.action_for_risk(limit), at);
+        }
+        for risk in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 1.1] {
+            assert_eq!(graph.action_for_risk(risk), Quarantine);
+        }
+    }
 
     fn obs(
         principal_id: &str,

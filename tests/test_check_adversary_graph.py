@@ -4,8 +4,10 @@ import importlib.util
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts/check_adversary_graph.py"
@@ -87,6 +89,45 @@ class TestPolicyThresholds(unittest.TestCase):
 
 
 class TestInvariants(unittest.TestCase):
+    def test_feature_tiers_and_runtime_gate_scope(self):
+        result = mod.run_all()
+        self.assertEqual(result["proof_scope"], "static_source_and_cargo_wiring")
+        for name, features in (
+            ("security_adversary_graph_conformance", ()),
+            ("bayesian_risk_quarantine", ("policy-engine",)),
+        ):
+            path = f"tests/{name}.rs"
+            args = (name, path, features)
+            self.assertTrue(mod.enabled_test_target(mod.MANIFEST.read_text(), *args))
+            target = f'[[test]]\nname = "{name}"\npath = "{path}"\n'
+            wrong_tier = () if features else ("advanced-features",)
+            for change in (
+                target + f"required-features = {json.dumps(wrong_tier)}\n",
+                target + f"required-features = {json.dumps(features)}\ntest = false\n",
+                target + f"required-features = {json.dumps(features)}\nharness = false\n",
+            ):
+                with self.subTest(change=change):
+                    self.assertFalse(mod.enabled_test_target(change, *args))
+
+    def test_report_does_not_replace_the_runtime_fixture_even_through_a_link(self):
+        self.assertNotEqual(mod.REPORT_FILE.resolve(), mod.STATE_ARTIFACT.resolve())
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Path(root) / "state.json"
+            report = Path(root) / "report.json"
+            linked = Path(root) / "linked.json"
+            original = mod.STATE_ARTIFACT.read_bytes()
+            fixture.write_bytes(original)
+            linked.hardlink_to(fixture)
+            result = mod.run_all()
+            with patch.object(mod, "STATE_ARTIFACT", fixture):
+                with patch.object(mod, "REPORT_FILE", report):
+                    mod.write_report(result)
+                    self.assertEqual(json.loads(report.read_bytes()), result)
+                for collision in (fixture, linked):
+                    with patch.object(mod, "REPORT_FILE", collision), self.assertRaises(ValueError):
+                        mod.write_report(result)
+            self.assertEqual(fixture.read_bytes(), original)
+
     def test_invariant_count(self):
         result = mod.run_all()
         self.assertGreaterEqual(len(result["invariants"]), 6)

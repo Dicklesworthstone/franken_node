@@ -7,11 +7,11 @@ import argparse
 import json
 import re
 import sys
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from scripts.check_deregistered_test_targets import enabled_test_target
 from scripts.lib.test_logger import configure_test_logging
 
 
@@ -64,26 +64,6 @@ def _check(name: str, ok: bool, detail: str = "") -> dict:
     return {"check": name, "passed": ok, "detail": detail or ("ok" if ok else "FAIL")}
 
 
-def default_mesh_target(manifest_text: str) -> bool:
-    """Verify that default Cargo discovery reaches the actual integration suite."""
-    try:
-        targets = tomllib.loads(manifest_text).get("test")
-    except tomllib.TOMLDecodeError:
-        return False
-    if not isinstance(targets, list) or not all(isinstance(t, dict) for t in targets):
-        return False
-    selected = [t for t in targets if t.get("name") == "isolation_hot_elevation"]
-    if len(selected) != 1:
-        return False
-    target = selected[0]
-    return (
-        target.get("path") == INTEGRATION_PATH
-        and target.get("test", True) is True
-        and target.get("harness", True) is True
-        and target.get("required-features", []) == []
-    )
-
-
 def _checks() -> list[dict]:
     checks: list[dict] = []
     impl_src = _read(IMPL_FILE)
@@ -106,7 +86,8 @@ def _checks() -> list[dict]:
     ))
     checks.append(_check(
         "Default Cargo hot-elevation target",
-        default_mesh_target(_read(MANIFEST)) and (MANIFEST.parent / INTEGRATION_PATH).is_file(),
+        enabled_test_target(_read(MANIFEST), "isolation_hot_elevation", INTEGRATION_PATH)
+        and (MANIFEST.parent / INTEGRATION_PATH).is_file(),
         INTEGRATION_PATH,
     ))
 

@@ -35,6 +35,8 @@ import json
 import os
 import re
 import sys
+import tomllib
+from functools import lru_cache
 from typing import Dict, List, Optional, Set, Tuple
 
 # --- pure parsing -----------------------------------------------------------
@@ -46,6 +48,34 @@ _PATH_RE = re.compile(r'^\s*path\s*=\s*"([^"]+)"\s*$')
 _HASH_PATH_RE = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
 _INCLUDE_RE = re.compile(r'include!\s*\(\s*"([^"]+)"\s*\)')
 _MOD_RE = re.compile(r'^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;')
+
+
+@lru_cache(maxsize=4)
+def _test_targets(manifest_text: str) -> list[dict]:
+    try:
+        targets = tomllib.loads(manifest_text).get("test")
+    except tomllib.TOMLDecodeError:
+        return []
+    if not isinstance(targets, list) or not all(isinstance(t, dict) for t in targets):
+        return []
+    return targets
+
+
+def enabled_test_target(
+    manifest_text: str, name: str, path: str, required_features: tuple[str, ...] = ()
+) -> bool:
+    """Require one enabled libtest target at the specified path and feature tier."""
+    selected = [t for t in _test_targets(manifest_text) if t.get("name") == name]
+    if len(selected) != 1:
+        return False
+    target = selected[0]
+    return (
+        target.get("path") == path
+        and target.get("test", True) is True
+        and target.get("harness", True) is True
+        and target.get("required-features", []) == list(required_features)
+        and "required_features" not in target
+    )
 
 
 def parse_registered_targets(cargo_toml_text: str) -> List[Tuple[str, str]]:
