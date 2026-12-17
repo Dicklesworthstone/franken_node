@@ -5,20 +5,14 @@
 //! - Scope validation (operations + endpoint prefix matching)
 //! - Signature verification (Ed25519 + HMAC with adversarial inputs)
 //! - Expiry checking (time-based validation edge cases)
-//! - Replay protection (cuckoo filter + BTree hybrid modes)
+//! - Single-use and reusable tokens, including persisted replay markers
 //! - Audit logging (proper event recording + denial tracking)
-//! - Durable storage (fsync guarantees for replay markers)
+//! - Durable storage (marker contents and gate restart)
 //!
 //! Security focus: Ensure fail-closed semantics, prevent bypass attacks,
 //! validate proper denial reasons, and verify audit trail completeness.
-//!
-//! Test methodology: /testing-conformance-harnesses with golden artifacts
-//! for canonical validation behavior and comprehensive boundary testing.
 
-use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 use frankenengine_node::security::remote_cap::{
@@ -46,7 +40,6 @@ struct ValidationVector {
     duration_secs: u64,
     single_use: bool,
     expected_result: ExpectedResult,
-    expected_audit_codes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,7 +50,6 @@ enum ExpectedResult {
     DenyNotYetValid,
     DenyReplay,
     DenySignature,
-    DenyMalformed,
 }
 
 impl ValidationVector {
@@ -82,7 +74,6 @@ impl ValidationVector {
             duration_secs: VALID_DURATION_SECS,
             single_use: true,
             expected_result,
-            expected_audit_codes: vec!["RCAP-AUTHORIZE-NETWORK".to_string()],
         }
     }
 
@@ -97,10 +88,97 @@ impl ValidationVector {
         self.single_use = single_use;
         self
     }
+}
 
-    fn with_audit_codes(mut self, codes: Vec<&str>) -> Self {
-        self.expected_audit_codes = codes.into_iter().map(String::from).collect();
-        self
+/// One attempted operation must produce exactly one matching decision,
+/// including for failures before the token can be consumed.
+fn check_decision(
+    gate: &mut CapabilityGate,
+    cap: &RemoteCap,
+    operation: RemoteOperation,
+    endpoint: &str,
+    now: u64,
+    trace: &str,
+    expected: &ExpectedResult,
+) {
+    let before = gate.audit_log().len();
+    let result = gate.authorize_network(Some(cap), operation, endpoint, now, trace);
+    let denial = match expected {
+        ExpectedResult::Allow => {
+            assert_eq!(result, Ok(()), "{trace}");
+            None
+        }
+        ExpectedResult::DenyScope { endpoint } => {
+            assert_eq!(
+                result,
+                Err(RemoteCapError::ScopeDenied {
+                    operation,
+                    endpoint: endpoint.clone(),
+                }),
+                "{trace}"
+            );
+            Some("REMOTECAP_SCOPE_DENIED")
+        }
+        ExpectedResult::DenyExpired => {
+            assert_eq!(
+                result,
+                Err(RemoteCapError::Expired {
+                    now_epoch_secs: now,
+                    expires_at_epoch_secs: cap.expires_at_epoch_secs(),
+                }),
+                "{trace}"
+            );
+            Some("REMOTECAP_EXPIRED")
+        }
+        ExpectedResult::DenyNotYetValid => {
+            assert_eq!(
+                result,
+                Err(RemoteCapError::NotYetValid {
+                    now_epoch_secs: now,
+                    issued_at_epoch_secs: cap.issued_at_epoch_secs(),
+                }),
+                "{trace}"
+            );
+            Some("REMOTECAP_NOT_YET_VALID")
+        }
+        ExpectedResult::DenyReplay => {
+            assert_eq!(
+                result,
+                Err(RemoteCapError::ReplayDetected {
+                    token_id: cap.token_id().to_owned(),
+                }),
+                "{trace}"
+            );
+            Some("REMOTECAP_REPLAY")
+        }
+        ExpectedResult::DenySignature => {
+            assert_eq!(result, Err(RemoteCapError::InvalidSignature), "{trace}");
+            Some("REMOTECAP_INVALID")
+        }
+    };
+    assert_eq!(gate.audit_log().len(), before + 1, "{trace}");
+    let event = &gate.audit_log()[before];
+    let (code, legacy) = if denial.is_some() {
+        ("REMOTECAP_DENIED", "RC_CHECK_DENIED")
+    } else {
+        ("REMOTECAP_CONSUMED", "RC_CHECK_PASSED")
+    };
+    assert_eq!(event.event_code, code, "{trace}");
+    assert_eq!(event.legacy_event_code, legacy, "{trace}");
+    assert_eq!(event.allowed, denial.is_none(), "{trace}");
+    assert_eq!(event.denial_code.as_deref(), denial, "{trace}");
+    assert_eq!(event.trace_id, trace);
+    assert_eq!(event.timestamp_epoch_secs, now, "{trace}");
+    assert_eq!(event.operation, Some(operation), "{trace}");
+    assert_eq!(event.endpoint.as_deref(), Some(endpoint), "{trace}");
+    assert_eq!(event.token_id.as_deref(), Some(cap.token_id()), "{trace}");
+    assert_eq!(
+        event.issuer_identity.as_deref(),
+        Some(cap.issuer_identity()),
+        "{trace}"
+    );
+    if let Err(error) = result {
+        assert_eq!(Some(error.code()), denial, "{trace}");
     }
 }
 
@@ -311,260 +389,152 @@ fn generate_validation_vectors() -> Vec<ValidationVector> {
     ]
 }
 
-/// Test scope validation with comprehensive boundary cases
-#[test]
-fn test_scope_validation_comprehensive() {
+fn check_vectors(group: &str, expected_count: usize) {
     let vectors = generate_validation_vectors();
-    let scope_vectors: Vec<_> = vectors
-        .into_iter()
-        .filter(|v| v.name.starts_with("scope_"))
-        .collect();
-
-    for vector in scope_vectors {
-        println!(
-            "Testing scope vector: {} - {}",
-            vector.name, vector.description
-        );
-
-        let provider = CapabilityProvider::new(TEST_SECRET_MATERIAL)
-            .expect("Provider creation should succeed");
-
+    assert_eq!(vectors.len(), 15, "assign each vector to a group");
+    let provider = CapabilityProvider::new(TEST_SECRET_MATERIAL).expect("provider");
+    let mut count = 0;
+    for vector in vectors.into_iter().filter(|v| v.name.starts_with(group)) {
+        count += 1;
+        println!("{} - {}", vector.name, vector.description);
         let scope = RemoteScope::new(vector.scope_operations, vector.scope_endpoints);
-
-        let (cap, _event) = provider
+        let trace = format!("trace-{}", vector.name);
+        let (cap, issue) = provider
             .issue(
                 TEST_ISSUER,
                 scope,
                 vector.issue_time,
                 vector.duration_secs,
-                true, // operator_authorized (prod gates issuance on operator approval)
-                vector.single_use, // single_use: honor the vector's flag
-                &format!("trace-{}", vector.name),
+                true,
+                vector.single_use,
+                &trace,
             )
             .expect("Token issuance should succeed");
-
+        assert_eq!(issue.event_code, "REMOTECAP_ISSUED");
+        assert_eq!(issue.trace_id, trace);
+        assert_eq!(issue.token_id.as_deref(), Some(cap.token_id()));
+        assert_eq!(cap.is_single_use(), vector.single_use);
+        assert_eq!(cap.issued_at_epoch_secs(), vector.issue_time);
+        assert_eq!(
+            cap.expires_at_epoch_secs(),
+            vector.issue_time + vector.duration_secs
+        );
         let temp_dir = TempDir::new().expect("Temp directory creation should succeed");
         let mut gate =
             CapabilityGate::with_durable_replay_store(TEST_SECRET_MATERIAL, temp_dir.path())
                 .expect("Gate creation should succeed");
 
-        let result = gate.authorize_network(
-            Some(&cap),
-            vector.requested_operation,
-            &vector.requested_endpoint,
-            vector.validation_time,
-            &format!("trace-validate-{}", vector.name),
-        );
-
-        match (&vector.expected_result, &result) {
-            (ExpectedResult::Allow, Ok(())) => {
-                // Success
-            }
-            (
-                ExpectedResult::DenyScope {
-                    endpoint: expected_endpoint,
-                },
-                Err(RemoteCapError::ScopeDenied {
-                    endpoint: actual_endpoint,
-                    ..
-                }),
-            ) => {
-                assert_eq!(
-                    expected_endpoint, actual_endpoint,
-                    "Scope denial endpoint mismatch for vector {}",
-                    vector.name
-                );
-            }
-            (expected, actual) => {
-                panic!(
-                    "Vector {} failed:\nExpected: {:?}\nActual: {:?}",
-                    vector.name, expected, actual
-                );
+        let mut endpoint = vector.requested_endpoint.as_str();
+        let mut now = vector.validation_time;
+        if group == "replay_" {
+            check_decision(
+                &mut gate,
+                &cap,
+                vector.requested_operation,
+                endpoint,
+                now,
+                &format!("{trace}-first"),
+                &ExpectedResult::Allow,
+            );
+            now += 30;
+            if !vector.single_use {
+                endpoint = "https://api.example.com/other";
             }
         }
+        check_decision(
+            &mut gate,
+            &cap,
+            vector.requested_operation,
+            endpoint,
+            now,
+            &format!("{trace}-validate"),
+            &vector.expected_result,
+        );
+        let consumed = vector.single_use
+            && matches!(
+                vector.expected_result,
+                ExpectedResult::Allow | ExpectedResult::DenyReplay
+            );
+        assert_eq!(
+            fs::read_dir(temp_dir.path().join("consumed"))
+                .expect("marker directory")
+                .count(),
+            usize::from(consumed),
+            "{trace}"
+        );
     }
+    assert_eq!(count, expected_count, "{group}");
+}
+
+#[test]
+fn test_scope_validation_comprehensive() {
+    check_vectors("scope_", 9);
 }
 
 /// Test expiry validation with precise timing boundaries
 #[test]
 fn test_expiry_validation_boundaries() {
-    let vectors = generate_validation_vectors();
-    let expiry_vectors: Vec<_> = vectors
-        .into_iter()
-        .filter(|v| v.name.starts_with("expiry_"))
-        .collect();
-
-    for vector in expiry_vectors {
-        println!(
-            "Testing expiry vector: {} - {}",
-            vector.name, vector.description
-        );
-
-        let provider = CapabilityProvider::new(TEST_SECRET_MATERIAL)
-            .expect("Provider creation should succeed");
-
-        let scope = RemoteScope::new(vector.scope_operations, vector.scope_endpoints);
-
-        let (cap, _event) = provider
-            .issue(
-                TEST_ISSUER,
-                scope,
-                vector.issue_time,
-                vector.duration_secs,
-                true, // operator_authorized (prod gates issuance on operator approval)
-                vector.single_use, // single_use: honor the vector's flag
-                &format!("trace-{}", vector.name),
-            )
-            .expect("Token issuance should succeed");
-
-        let temp_dir = TempDir::new().expect("Temp directory creation should succeed");
-        let mut gate =
-            CapabilityGate::with_durable_replay_store(TEST_SECRET_MATERIAL, temp_dir.path())
-                .expect("Gate creation should succeed");
-
-        let result = gate.authorize_network(
-            Some(&cap),
-            vector.requested_operation,
-            &vector.requested_endpoint,
-            vector.validation_time,
-            &format!("trace-validate-{}", vector.name),
-        );
-
-        match (&vector.expected_result, &result) {
-            (ExpectedResult::Allow, Ok(())) => {
-                // Success
-            }
-            (ExpectedResult::DenyExpired, Err(RemoteCapError::Expired { .. })) => {
-                // Success
-            }
-            (ExpectedResult::DenyNotYetValid, Err(RemoteCapError::NotYetValid { .. })) => {
-                // Success
-            }
-            (expected, actual) => {
-                panic!(
-                    "Vector {} failed:\nExpected: {:?}\nActual: {:?}",
-                    vector.name, expected, actual
-                );
-            }
-        }
-    }
+    check_vectors("expiry_", 4);
 }
 
 /// Test replay protection with single-use and multi-use tokens
 #[test]
 fn test_replay_protection_comprehensive() {
-    let temp_dir = TempDir::new().expect("Temp directory creation should succeed");
+    check_vectors("replay_", 2);
+}
 
-    // Test single-use token replay protection
-    {
-        let provider = CapabilityProvider::new(TEST_SECRET_MATERIAL)
-            .expect("Provider creation should succeed");
-
-        let scope = RemoteScope::new(
-            vec![RemoteOperation::NetworkEgress],
-            vec!["https://api.example.com/".to_string()],
-        );
-
-        let (cap, _event) = provider
-            .issue(
-                TEST_ISSUER,
-                scope,
-                BASE_EPOCH,
-                VALID_DURATION_SECS,
-                true, // operator_authorized (prod gates issuance on operator approval)
-                true, // single_use
-                "trace-replay-single-use",
-            )
-            .expect("Token issuance should succeed");
-
-        let mut gate =
-            CapabilityGate::with_durable_replay_store(TEST_SECRET_MATERIAL, temp_dir.path())
-                .expect("Gate creation should succeed");
-
-        // First use should succeed
-        let result1 = gate.authorize_network(
-            Some(&cap),
-            RemoteOperation::NetworkEgress,
-            "https://api.example.com/data",
-            BASE_EPOCH + 30,
-            "trace-first-use",
-        );
-        assert!(
-            result1.is_ok(),
-            "First use of single-use token should succeed"
-        );
-
-        // Second use should fail with replay error
-        let result2 = gate.authorize_network(
-            Some(&cap),
-            RemoteOperation::NetworkEgress,
-            "https://api.example.com/data",
-            BASE_EPOCH + 60,
-            "trace-replay-attempt",
-        );
-        match result2 {
-            Err(RemoteCapError::ReplayDetected { .. }) => {
-                // Expected
-            }
-            other => panic!(
-                "Second use should fail with ReplayDetected, got: {:?}",
-                other
-            ),
-        }
-    }
-
-    // Test multi-use token (should allow reuse)
-    {
-        let provider = CapabilityProvider::new(TEST_SECRET_MATERIAL)
-            .expect("Provider creation should succeed");
-
-        let scope = RemoteScope::new(
-            vec![RemoteOperation::NetworkEgress],
-            vec!["https://api.example.com/".to_string()],
-        );
-
-        let (cap, _event) = provider
-            .issue(
-                TEST_ISSUER,
-                scope,
-                BASE_EPOCH,
-                VALID_DURATION_SECS,
-                true,  // operator_authorized (prod gates issuance on operator approval)
-                false, // multi-use (single_use = false)
-                "trace-multi-use",
-            )
-            .expect("Token issuance should succeed");
-
-        let mut gate =
-            CapabilityGate::with_durable_replay_store(TEST_SECRET_MATERIAL, temp_dir.path())
-                .expect("Gate creation should succeed");
-
-        // First use should succeed
-        let result1 = gate.authorize_network(
-            Some(&cap),
-            RemoteOperation::NetworkEgress,
-            "https://api.example.com/data",
-            BASE_EPOCH + 30,
-            "trace-multi-first-use",
-        );
-        assert!(
-            result1.is_ok(),
-            "First use of multi-use token should succeed"
-        );
-
-        // Second use should also succeed
-        let result2 = gate.authorize_network(
-            Some(&cap),
-            RemoteOperation::NetworkEgress,
-            "https://api.example.com/other",
-            BASE_EPOCH + 60,
-            "trace-multi-second-use",
-        );
-        assert!(
-            result2.is_ok(),
-            "Second use of multi-use token should succeed"
+#[test]
+fn rejected_wire_signatures_leave_the_real_capability_unconsumed() {
+    let temp = TempDir::new().expect("replay store");
+    let mut gate =
+        CapabilityGate::with_durable_replay_store(TEST_SECRET_MATERIAL, temp.path()).expect("gate");
+    let op = RemoteOperation::NetworkEgress;
+    let endpoint = "https://api.example.com/data";
+    let (cap, _) = CapabilityProvider::new(TEST_SECRET_MATERIAL)
+        .expect("provider")
+        .issue(
+            TEST_ISSUER,
+            RemoteScope::new(vec![op], vec!["https://api.example.com/".into()]),
+            BASE_EPOCH,
+            VALID_DURATION_SECS,
+            true,
+            true,
+            "signature",
+        )
+        .expect("issue");
+    for (trace, signature) in [
+        ("bad-mac", "0".repeat(64)),
+        ("malformed", "bad".to_string()),
+        ("noncanonical", cap.signature().to_ascii_uppercase()),
+    ] {
+        let mut wire = serde_json::to_value(&cap).expect("wire token");
+        wire["signature"] = signature.into();
+        let rejected = serde_json::from_value(wire).expect("typed wire token");
+        check_decision(
+            &mut gate,
+            &rejected,
+            op,
+            endpoint,
+            BASE_EPOCH,
+            trace,
+            &ExpectedResult::DenySignature,
         );
     }
+    assert_eq!(
+        fs::read_dir(temp.path().join("consumed"))
+            .expect("markers")
+            .count(),
+        0
+    );
+    check_decision(
+        &mut gate,
+        &cap,
+        op,
+        endpoint,
+        BASE_EPOCH,
+        "authentic",
+        &ExpectedResult::Allow,
+    );
 }
 
 /// Test audit logging completeness and accuracy
@@ -685,7 +655,7 @@ fn test_audit_logging_comprehensive() {
     }
 }
 
-/// Test durable replay store fsync guarantees
+/// Verify the exact marker after authorization and read it from a new gate.
 #[test]
 fn test_durable_replay_store_fsync() {
     let temp_dir = TempDir::new().expect("Temp directory creation should succeed");
@@ -713,72 +683,49 @@ fn test_durable_replay_store_fsync() {
         .expect("Gate creation should succeed");
 
     // First use - should create durable marker
-    let result = gate.authorize_network(
-        Some(&cap),
+    check_decision(
+        &mut gate,
+        &cap,
         RemoteOperation::NetworkEgress,
         "https://api.example.com/data",
         BASE_EPOCH + 30,
         "trace-durable-use",
+        &ExpectedResult::Allow,
     );
-    assert!(result.is_ok(), "First use should succeed");
-
-    // Check that marker file exists
+    // Python struct.pack("<Q", n), hashlib.sha256 and hmac.digest over the
+    // v1 transcripts give these values independently of the Rust producer.
     let consumed_dir = temp_dir.path().join("consumed");
-    assert!(consumed_dir.exists(), "Consumed directory should exist");
-
-    let marker_files: Vec<_> = fs::read_dir(&consumed_dir)
-        .expect("Should read consumed directory")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("Directory reading should succeed");
-
-    assert!(
-        !marker_files.is_empty(),
-        "Should have at least one marker file"
+    let marker =
+        consumed_dir.join("e6211bd87b9caeafc48fe1c74cf04a307f15ba5ad5dc7c4cfd194cac8bb2766c.seen");
+    let expected = concat!(
+        "remote_cap_replay_marker_v1\n",
+        "replay_key=e6211bd87b9caeafc48fe1c74cf04a307f15ba5ad5dc7c4cfd194cac8bb2766c\n",
+        "token_id_len=64:a68b8ef6207c847fa2e820a0c098682ea4c31549b39d249c91dceec366003482\n",
+        "issuer_len=23:test-conformance-issuer\n",
+        "issued_at=1700000000\nexpires_at=1700003600\nsingle_use=true\n",
     );
-
-    // Check marker file contains expected content
-    let marker_file = marker_files.first().unwrap();
-    let marker_content = fs::read_to_string(marker_file.path()).expect("Should read marker file");
-
-    assert!(
-        marker_content.contains("token_id"),
-        "Marker should contain token_id"
-    );
-    assert!(
-        marker_content.contains("issuer_len"),
-        "Marker should contain issuer_len"
-    );
-    assert!(
-        marker_content.contains(TEST_ISSUER),
-        "Marker should contain issuer name"
-    );
-
-    // Create new gate to simulate restart and verify replay protection persists
+    assert_eq!(fs::read_to_string(&marker).expect("on return"), expected);
+    drop(gate);
     let mut gate2 =
         CapabilityGate::with_durable_replay_store(TEST_SECRET_MATERIAL, temp_dir.path())
             .expect("Second gate creation should succeed");
 
-    let replay_result = gate2.authorize_network(
-        Some(&cap),
+    check_decision(
+        &mut gate2,
+        &cap,
         RemoteOperation::NetworkEgress,
         "https://api.example.com/data",
         BASE_EPOCH + 60,
         "trace-durable-replay-check",
+        &ExpectedResult::DenyReplay,
     );
-
-    match replay_result {
-        Err(RemoteCapError::ReplayDetected { .. }) => {
-            // Expected - replay protection survived restart
-        }
-        other => panic!("Replay should be detected after restart, got: {:?}", other),
-    }
+    assert_eq!(fs::read_to_string(&marker).expect("after replay"), expected);
+    assert_eq!(fs::read_dir(consumed_dir).expect("markers").count(), 1);
 }
 
 /// Test golden reference behavior for canonical validation
 #[test]
 fn test_golden_reference_validation() {
-    use serde_json::json;
-
     let temp_dir = TempDir::new().expect("Temp directory creation should succeed");
     let provider =
         CapabilityProvider::new(TEST_SECRET_MATERIAL).expect("Provider creation should succeed");
@@ -808,8 +755,23 @@ fn test_golden_reference_validation() {
         )
         .expect("Golden token issuance should succeed");
 
-    // Test all successful operations within scope
-    let success_cases = vec![
+    // Frozen v1 HMAC and token identifier computed independently with
+    // Python hashlib / hmac over this multi-operation scope.
+    assert_eq!(
+        cap.token_id(),
+        "d41a22b93d5a663c90fbd994b61a23c136f34a8592e8e12be59a138fdb3d78d2"
+    );
+    assert_eq!(
+        cap.signature(),
+        "e43dffdc1a44093a96c9c1f59c12ad23fd4f8f4eaea7823cd6329c88048c7470"
+    );
+    assert_eq!(issue_event.event_code, "REMOTECAP_ISSUED");
+    assert_eq!(issue_event.legacy_event_code, "RC_CAP_GRANTED");
+    assert_eq!(issue_event.token_id.as_deref(), Some(cap.token_id()));
+    assert_eq!(issue_event.trace_id, "golden-trace-id-12345");
+    assert_eq!(provider.audit_log(), [issue_event]);
+
+    let in_scope = [
         (
             RemoteOperation::NetworkEgress,
             "https://api.example.com/data",
@@ -835,52 +797,25 @@ fn test_golden_reference_validation() {
     let mut gate = CapabilityGate::with_durable_replay_store(TEST_SECRET_MATERIAL, temp_dir.path())
         .expect("Gate creation should succeed");
 
-    let mut golden_results = HashMap::new();
-
-    // Test successful cases
-    for (i, (operation, endpoint)) in success_cases.iter().enumerate() {
-        let trace_id = format!("golden-success-{}", i);
-        let result = gate.authorize_network(
-            Some(&cap),
-            *operation,
-            endpoint,
-            1_700_000_030, // 30 seconds after issue
-            &trace_id,
-        );
-
-        golden_results.insert(
-            format!("success_{}_{}", operation.as_str(), i),
-            json!({
-                "operation": operation.as_str(),
-                "endpoint": endpoint,
-                "result": "allowed",
-                "trace_id": trace_id
-            }),
-        );
-
-        // Only first should succeed due to single-use
-        if i == 0 {
-            assert!(result.is_ok(), "First golden operation should succeed");
+    for (i, (operation, endpoint)) in in_scope.into_iter().enumerate() {
+        let expected = if i == 0 {
+            ExpectedResult::Allow
         } else {
-            match result {
-                Err(RemoteCapError::ReplayDetected { .. }) => {
-                    golden_results.insert(
-                        format!("replay_{}_{}", operation.as_str(), i),
-                        json!({
-                            "operation": operation.as_str(),
-                            "endpoint": endpoint,
-                            "result": "replay_detected",
-                            "trace_id": trace_id
-                        }),
-                    );
-                }
-                other => panic!("Expected replay detection for case {}, got: {:?}", i, other),
-            }
-        }
+            ExpectedResult::DenyReplay
+        };
+        check_decision(
+            &mut gate,
+            &cap,
+            operation,
+            endpoint,
+            BASE_EPOCH + 30,
+            &format!("golden-in-scope-{i}"),
+            &expected,
+        );
     }
 
     // Test denial cases for golden reference
-    let denial_cases = vec![
+    let denial_cases = [
         (
             RemoteOperation::TelemetryExport,
             "https://api.example.com/data",
@@ -893,8 +828,8 @@ fn test_golden_reference_validation() {
         ),
     ];
 
-    for (i, (operation, endpoint, expected_reason)) in denial_cases.iter().enumerate() {
-        // Need new token for each denial test since first was consumed
+    for (i, (operation, endpoint, expected_reason)) in denial_cases.into_iter().enumerate() {
+        // A fresh token isolates the scope denial from replay detection.
         let (denial_cap, _) = provider
             .issue(
                 "golden-test-issuer",
@@ -913,54 +848,33 @@ fn test_golden_reference_validation() {
             )
             .expect("Denial test token issuance should succeed");
 
-        let trace_id = format!("golden-denial-{}", i);
-        let result = gate.authorize_network(
-            Some(&denial_cap),
-            *operation,
+        check_decision(
+            &mut gate,
+            &denial_cap,
+            operation,
             endpoint,
-            1_700_000_030,
-            &trace_id,
-        );
-
-        assert!(result.is_err(), "Golden denial case {} should be denied", i);
-
-        golden_results.insert(
-            format!("denial_{}_{}", expected_reason, i),
-            json!({
-                "operation": operation.as_str(),
-                "endpoint": endpoint,
-                "result": "denied",
-                "reason": expected_reason,
-                "trace_id": trace_id
-            }),
+            BASE_EPOCH + 30,
+            expected_reason,
+            &ExpectedResult::DenyScope {
+                endpoint: endpoint.to_owned(),
+            },
         );
     }
-
-    // Store golden results for comparison in future test runs
-    let golden_output = json!({
-        "test_name": "remote_cap_validation_conformance",
-        "version": "v1.0.0",
-        "timestamp": "2026-05-24T21:30:00Z",
-        "results": golden_results
-    });
-
-    println!(
-        "Golden reference results: {}",
-        serde_json::to_string_pretty(&golden_output).unwrap()
-    );
-
-    // Basic validation that our golden reference is complete
-    assert!(!golden_results.is_empty(), "Should have golden results");
-    assert!(
-        golden_results.keys().any(|k| k.contains("success")),
-        "Should have success cases"
-    );
-    assert!(
-        golden_results.keys().any(|k| k.contains("denial")),
-        "Should have denial cases"
-    );
-    assert!(
-        golden_results.keys().any(|k| k.contains("replay")),
-        "Should have replay cases"
+    let decisions: Vec<_> = gate
+        .audit_log()
+        .iter()
+        .map(|event| (event.allowed, event.denial_code.as_deref()))
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            (true, None),
+            (false, Some("REMOTECAP_REPLAY")),
+            (false, Some("REMOTECAP_REPLAY")),
+            (false, Some("REMOTECAP_REPLAY")),
+            (false, Some("REMOTECAP_REPLAY")),
+            (false, Some("REMOTECAP_SCOPE_DENIED")),
+            (false, Some("REMOTECAP_SCOPE_DENIED")),
+        ]
     );
 }
