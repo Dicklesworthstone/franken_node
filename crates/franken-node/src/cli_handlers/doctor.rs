@@ -973,6 +973,11 @@ pub(crate) fn coordination_health_from_agent_mail_payload(
         .get("durability_state")
         .and_then(serde_json::Value::as_str)
     {
+        // The structured summary checks both capabilities and all refusal
+        // signals for this readiness response. Preserve the observed state.
+        Some("not_probed") if agent_mail_coordination.healthy => {
+            reasons.push("agent_mail_durability=not_probed".to_string());
+        }
         Some(value) => {
             let health = agent_mail_status_value_health(value);
             status = worst_coordination_health(status, health);
@@ -3498,6 +3503,60 @@ mod doctor_tests {
             let bytes = serde_json::to_vec(&sample).unwrap();
             assert_eq!(rch_pool_slots(&bytes, 100_000), None, "{path}");
         }
+    }
+
+    #[test]
+    fn agent_mail_readiness_requires_both_capabilities_and_current_archive_evidence() {
+        use serde_json::json;
+
+        let ready = json!({
+            "status": "ready", "durability_state": "not_probed",
+            "capabilities": {"mail_read": true, "mail_write": true, "lexical_search": true}
+        });
+        let mail = coordination_health_from_agent_mail_payload(&ready);
+        assert!(mail.is_healthy(), "{}", mail.reason);
+        assert!(mail.reason.contains("agent_mail_durability=not_probed"));
+        for (reservations, age, healthy) in [
+            (Some(2), Some(3_600), true),
+            (Some(2), Some(3_601), false),
+            (Some(2), None, false),
+            (None, Some(0), false),
+        ] {
+            let report = assess_coordination_health(mail.clone(), reservations, age);
+            assert_eq!(report.is_healthy(), healthy, "{}", report.reason);
+        }
+
+        for (key, value) in [
+            ("status", json!("unavailable")),
+            ("status", json!("unknown")),
+            ("capabilities", json!({"mail_read": true})),
+            (
+                "capabilities",
+                json!({"mail_read": false, "mail_write": true}),
+            ),
+            (
+                "capabilities",
+                json!({"mail_read": true, "mail_write": false}),
+            ),
+            (
+                "capabilities",
+                json!({"mail_read": true, "mail_write": "true"}),
+            ),
+            ("capabilities", json!(null)),
+            ("writes_refused", json!("DISK_FULL")),
+            ("reason", json!("database_probe_stale")),
+            ("durability_state", json!("read_only")),
+            ("durability_state", json!("unknown")),
+            ("lock_owner", json!({"pid": 53})),
+            ("next_action", json!("repair")),
+        ] {
+            let mut denied = ready.clone();
+            denied[key] = value;
+            let mail = coordination_health_from_agent_mail_payload(&denied);
+            assert!(!mail.is_healthy(), "{denied}");
+        }
+        let missing = json!({"status":"ready", "durability_state":"not_probed"});
+        assert!(!coordination_health_from_agent_mail_payload(&missing).is_healthy());
     }
 
     #[test]

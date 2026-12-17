@@ -3745,9 +3745,12 @@ fn active_reservation_count_from_agent_mail_archive() -> Option<u32> {
 
 /// Count active Agent Mail file reservation leases in a reservation archive directory.
 pub fn count_active_reservations_in_dir(dir: &Path) -> Option<u32> {
+    use sha2::{Digest, Sha256};
+
     let entries = std::fs::read_dir(dir).ok()?;
     let now = Utc::now();
     let mut count = 0_u32;
+    let mut active = BTreeSet::new();
 
     for entry in entries {
         let path = entry.ok()?.path();
@@ -3779,9 +3782,21 @@ pub fn count_active_reservations_in_dir(dir: &Path) -> Option<u32> {
             continue;
         };
 
-        if expires_at.with_timezone(&Utc) > now {
-            count = count.saturating_add(1);
+        if expires_at.with_timezone(&Utc) <= now {
+            continue;
         }
+        // Agent Mail publishes the same bytes under the pattern digest
+        // and the reservation ID. Only collapse exact copies of an identified
+        // lease. Conflicting revisions and reused IDs stay visible.
+        if payload
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|id| id > 0)
+            && !active.insert(Sha256::digest(contents.as_bytes()))
+        {
+            continue;
+        }
+        count = count.saturating_add(1);
     }
 
     Some(count)
@@ -3914,6 +3929,32 @@ mod tests {
         std::fs::write(reservations_dir.join("ignored.txt"), b"{}").expect("write ignored");
 
         assert_eq!(count_active_reservations_in_dir(&reservations_dir), Some(1));
+    }
+
+    #[test]
+    fn active_reservation_archive_counter_distinguishes_aliases_from_concurrent_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let future = (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        let mut lease = serde_json::json!({
+            "id": 7, "path_pattern": "src/lib.rs", "agent": "BlueOak",
+            "db_generation": "abcdef", "revision": 1, "expires_ts": future,
+        });
+        let write = |name, record: &serde_json::Value| {
+            std::fs::write(dir.path().join(name), serde_json::to_vec(record).unwrap()).unwrap();
+        };
+        write("id-7-gabcdef.json", &lease);
+        write("pattern.json", &lease);
+        assert_eq!(count_active_reservations_in_dir(dir.path()), Some(1));
+        lease["db_generation"] = serde_json::json!("defabc");
+        write("id-7-gdefabc.json", &lease);
+        assert_eq!(count_active_reservations_in_dir(dir.path()), Some(2));
+        lease["revision"] = serde_json::json!(2);
+        write("pattern-revised.json", &lease);
+        assert_eq!(count_active_reservations_in_dir(dir.path()), Some(3));
+        let anonymous = serde_json::json!({"expires_ts": future});
+        write("one.json", &anonymous);
+        write("two.json", &anonymous);
+        assert_eq!(count_active_reservations_in_dir(dir.path()), Some(5));
     }
 
     #[test]

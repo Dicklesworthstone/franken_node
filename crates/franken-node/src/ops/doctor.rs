@@ -535,6 +535,23 @@ impl AgentMailCoordinationSummary {
             push_signal(&mut signals, "lock_owner_active".to_string());
         }
 
+        // Agent Mail's readiness endpoint reports "not_probed" even when
+        // its database is ready. In that case the server explicitly reports
+        // read and write availability, including any durability refusal.
+        let readiness = durability_state == Some("not_probed");
+        let unavailable = payload.get("writes_refused").is_some()
+            || (readiness && (status != Some("ready") || payload.get("reason").is_some()))
+            || ((readiness || payload.get("capabilities").is_some())
+                && ["mail_read", "mail_write"].iter().any(|key| {
+                    payload
+                        .get("capabilities")
+                        .and_then(|caps| caps.get(*key))
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true)
+                }));
+        if unavailable {
+            push_signal(&mut signals, "mail_read_write_unavailable".to_string());
+        }
         let degraded_read_only = matches!(
             durability_state.map(normalized_health_word).as_deref(),
             Some("degraded_read_only" | "read_only")
@@ -556,6 +573,8 @@ impl AgentMailCoordinationSummary {
             AgentMailHealthState::DegradedReadOnly
         } else if repair_recommended {
             AgentMailHealthState::RepairRecommended
+        } else if unavailable {
+            AgentMailHealthState::Unavailable
         } else if matches!(
             status.map(normalized_health_word).as_deref(),
             Some("ready" | "healthy" | "ok" | "pass" | "green")
@@ -1146,7 +1165,8 @@ impl WorkspacePressureDoctor {
         }
 
         // Determine overall status
-        let has_coordination_issues = !resources.agent_mail_coordination.healthy
+        let has_coordination_issues = !resources.coordination_healthy
+            || !resources.agent_mail_coordination.healthy
             || !resources
                 .agent_mail_coordination
                 .reservation_hygiene
@@ -2580,6 +2600,20 @@ mod tests {
         assert!(output.summary.contains("low"));
         assert_eq!(output.resources.active_builds, 1);
         assert_eq!(output.policy_decisions.len(), 6);
+
+        // A ready backend cannot compensate for a stale message archive
+        // or a missing reservation census, even with ample RCH capacity.
+        let stale = WorkspacePressureInputs {
+            coordination_healthy: false,
+            ..inputs
+        };
+        let report = doctor.generate_report_with_agent_mail_coordination(
+            &stale,
+            AgentMailCoordinationSummary::healthy(),
+        );
+        assert_eq!(report.status, DoctorStatus::Degraded);
+        assert!(!report.resources.coordination_healthy);
+        assert!(report.resources.agent_mail_coordination.healthy);
     }
 
     #[test]
