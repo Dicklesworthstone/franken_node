@@ -348,7 +348,10 @@ fn issue_osv_fixture_remotecap(workspace: &Path, osv_url: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system clock after epoch")
         .as_secs();
-    let provider = CapabilityProvider::new(FIXTURE_REMOTECAP_KEY).expect("fixture provider");
+    let key =
+        frankenengine_node::security::remote_cap::derive_ed25519_signing_key(FIXTURE_REMOTECAP_KEY)
+            .expect("fixture signing key");
+    let provider = CapabilityProvider::with_ed25519_signing_key(key);
     let (cap, _) = provider
         .issue(
             "trust-cli-e2e",

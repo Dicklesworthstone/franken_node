@@ -2275,9 +2275,10 @@ mod trust_command_tests {
 
     #[test]
     fn trust_scan_deep_fetch_denies_token_without_network_egress_scope() {
-        let secret = "trust-scan-egress-test-secret";
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x35; 32]);
+        let verifying_key = signing_key.verifying_key();
         let issued_at = now_unix_secs();
-        let provider = CapabilityProvider::new(secret).expect("provider");
+        let provider = CapabilityProvider::with_ed25519_signing_key(signing_key);
         let (cap, _) = provider
             .issue(
                 "trust-scan-test",
@@ -2294,7 +2295,7 @@ mod trust_command_tests {
             .expect("issue non-egress token");
         let project = tempfile::tempdir().expect("authority project");
         let mut remote_cap =
-            TrustScanRemoteCapContext::for_project(project.path(), secret, Some(cap))
+            TrustScanRemoteCapContext::for_project(project.path(), verifying_key, Some(cap))
                 .expect("project capability context");
 
         let err = fetch_trust_scan_npm_metadata("left-pad", None, &mut remote_cap)
@@ -2305,9 +2306,12 @@ mod trust_command_tests {
         assert_eq!(remote_cap_err.code(), "REMOTECAP_SCOPE_DENIED");
     }
 
+    fn trust_scan_egress_test_key() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[0x28; 32])
+    }
+
     fn trust_scan_egress_test_cap(single_use: bool) -> RemoteCap {
-        CapabilityProvider::new("trust-scan-live-authority-secret")
-            .expect("provider")
+        CapabilityProvider::with_ed25519_signing_key(trust_scan_egress_test_key())
             .issue(
                 "trust-scan-live-authority",
                 RemoteScope::new(
@@ -2331,7 +2335,7 @@ mod trust_command_tests {
         let cap = trust_scan_egress_test_cap(false);
         let mut context = TrustScanRemoteCapContext::for_project(
             project.path(),
-            "trust-scan-live-authority-secret",
+            trust_scan_egress_test_key().verifying_key(),
             Some(cap.clone()),
         )
         .unwrap();
@@ -2355,7 +2359,7 @@ mod trust_command_tests {
         assert!(
             TrustScanRemoteCapContext::for_project(
                 project.path(),
-                "trust-scan-live-authority-secret",
+                trust_scan_egress_test_key().verifying_key(),
                 Some(cap),
             )
             .is_err()
@@ -2367,7 +2371,7 @@ mod trust_command_tests {
         let project = tempfile::tempdir().unwrap();
         let mut context = TrustScanRemoteCapContext::for_project(
             project.path(),
-            "trust-scan-live-authority-secret",
+            trust_scan_egress_test_key().verifying_key(),
             Some(trust_scan_egress_test_cap(false)),
         )
         .unwrap();
@@ -2398,7 +2402,7 @@ mod trust_command_tests {
         {
             let mut context = TrustScanRemoteCapContext::for_project(
                 project.path(),
-                "trust-scan-live-authority-secret",
+                trust_scan_egress_test_key().verifying_key(),
                 Some(cap.clone()),
             )
             .unwrap();
@@ -2412,7 +2416,7 @@ mod trust_command_tests {
         );
         let mut restarted = TrustScanRemoteCapContext::for_project(
             project.path(),
-            "trust-scan-live-authority-secret",
+            trust_scan_egress_test_key().verifying_key(),
             Some(cap),
         )
         .unwrap();
@@ -2428,7 +2432,7 @@ mod trust_command_tests {
         let project = tempfile::tempdir().unwrap();
         let mut context = TrustScanRemoteCapContext::for_project(
             project.path(),
-            "trust-scan-live-authority-secret",
+            trust_scan_egress_test_key().verifying_key(),
             Some(trust_scan_egress_test_cap(false)),
         )
         .unwrap();

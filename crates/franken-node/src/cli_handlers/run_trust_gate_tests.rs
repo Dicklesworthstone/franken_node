@@ -3687,35 +3687,40 @@ mod run_trust_gate_tests {
             }
         }
 
-        /// Regression tests for bd-2vzvm: remotecap default signing key enables token forgery
-        /// These tests verify that remotecap operations fail closed when FRANKEN_NODE_REMOTECAP_KEY
-        /// is absent or empty outside test mode, preventing token forgery vulnerabilities.
+        /// bd-2vzvm: neither a missing key nor an empty explicit override
+        /// authorizes issuance, even when a provisioned file is available.
         #[test]
         fn test_remotecap_fails_closed_without_signing_key_in_production() {
             let tmp = tempfile::tempdir().expect("tempdir");
 
-            // Test 1: Empty environment variable falls back to dev key in #[cfg(test)]
-            let result_with_test_cfg = resolve_remotecap_signing_key_with_env(tmp.path(), Some(""));
+            let missing = resolve_remotecap_signing_key_with_env(tmp.path(), None)
+                .expect_err("no signing authority");
             assert!(
-                result_with_test_cfg.is_ok(),
-                "In test mode, empty key should fall back to dev key"
+                missing
+                    .to_string()
+                    .contains("FRANKEN_NODE_REMOTECAP_KEY is not set")
             );
-
-            // Test 2: Absent environment variable falls back to dev key when no provisioned key exists
-            let result_absent_with_test_cfg =
-                resolve_remotecap_signing_key_with_env(tmp.path(), None);
-            assert!(
-                result_absent_with_test_cfg.is_ok(),
-                "In test mode, absent key should fall back to dev key"
-            );
-
-            // Test 3: Valid explicit key always takes precedence
-            let result_valid = resolve_remotecap_signing_key_with_env(
+            let path = tmp.path().join(REMOTECAP_SIGNING_KEY_RELATIVE_PATH);
+            std::fs::create_dir_all(path.parent().expect("key parent")).expect("mkdir");
+            std::fs::write(&path, "franken-node-remotecap-fixture-key-2026\n").expect("key");
+            let file = resolve_remotecap_signing_key_with_env(tmp.path(), None).expect("key file");
+            let empty = resolve_remotecap_signing_key_with_env(tmp.path(), Some(""))
+                .expect_err("empty override must not use file");
+            assert!(empty.to_string().contains("environment variable is empty"));
+            let explicit = resolve_remotecap_signing_key_with_env(
                 tmp.path(),
                 Some("valid-production-key-12345"),
+            )
+            .expect("explicit override");
+            // Independent HKDF and Ed25519 vectors from Python cryptography.
+            assert_eq!(
+                hex::encode(file.verifying_key().as_bytes()),
+                "388acbd867c9922c2e0ce3df181826f017a699233c686ce643324e5d8456ae74"
             );
-            assert!(result_valid.is_ok(), "Valid key should always work");
-            assert_eq!(result_valid.unwrap(), "valid-production-key-12345");
+            assert_eq!(
+                hex::encode(explicit.verifying_key().as_bytes()),
+                "7360a3caa596125346304f9ab5524f805d57074ead715a0ad76e3a8b0e72e64e"
+            );
         }
 
         /// Test that verifies remotecap CLI operations require valid signing key material
@@ -3723,25 +3728,11 @@ mod run_trust_gate_tests {
         fn test_remotecap_cli_operations_require_valid_signing_key() {
             let tmp = tempfile::tempdir().expect("tempdir");
 
-            // Test case 1: Whitespace-only key falls back to dev key in test mode
-            let result = resolve_remotecap_signing_key_with_env(tmp.path(), Some("   "));
-            assert!(
-                result.is_ok(),
-                "Even whitespace key falls back to dev in test mode"
-            );
-
-            // Test case 2: Short non-empty key works
-            let result = resolve_remotecap_signing_key_with_env(tmp.path(), Some("x"));
-            assert!(result.is_ok(), "Short but non-empty key should work");
-            assert_eq!(result.unwrap(), "x");
-
-            // Test case 3: Normal production key
-            let result =
-                resolve_remotecap_signing_key_with_env(tmp.path(), Some("prod-key-abc123"));
-            assert!(result.is_ok(), "Production key should work");
-            assert_eq!(result.unwrap(), "prod-key-abc123");
-
-            // Test case 4: Empty provisioned key file fails closed even in test mode
+            for material in ["   ", "x", "prod-key-abc123", "passwordpasswordpassword"] {
+                assert!(
+                    resolve_remotecap_signing_key_with_env(tmp.path(), Some(material)).is_err()
+                );
+            }
             let key_path = tmp.path().join(REMOTECAP_SIGNING_KEY_RELATIVE_PATH);
             std::fs::create_dir_all(key_path.parent().expect("key parent")).expect("mkdir");
             std::fs::write(&key_path, "   \n").expect("write empty key");
@@ -3752,31 +3743,37 @@ mod run_trust_gate_tests {
             );
         }
 
-        /// Integration test demonstrating that CapabilityProvider/Gate construction
-        /// would fail in production without proper signing key configuration
+        /// A resolved key issues a token verifiable with its public key alone.
         #[test]
         fn test_remotecap_provider_gate_construction_security_invariants() {
-            // BD-2VZVM: Verify that CapabilityProvider and CapabilityGate construction
-            // depends on resolve_remotecap_signing_key() for security
-
-            use crate::security::remote_cap::{CapabilityGate, CapabilityProvider};
-
-            // Get a valid signing key (will use dev fallback in test mode)
-            let signing_key =
-                resolve_remotecap_signing_key().expect("Should get signing key in test mode");
-
-            // Test that both CapabilityProvider and CapabilityGate can be constructed
-            // with the resolved signing key
-            let provider_result = CapabilityProvider::new(&signing_key);
-            assert!(
-                provider_result.is_ok(),
-                "CapabilityProvider should construct with resolved key"
-            );
-
-            let gate_result = CapabilityGate::new(&signing_key);
-            assert!(
-                gate_result.is_ok(),
-                "CapabilityGate should construct with resolved key"
+            use crate::security::remote_cap::{
+                CapabilityGate, CapabilityProvider, RemoteCapError, RemoteOperation, RemoteScope,
+            };
+            let tmp = tempfile::tempdir().expect("project");
+            let material = "valid-production-key-12345";
+            let key = resolve_remotecap_signing_key_with_env(tmp.path(), Some(material))
+                .expect("resolved key");
+            let mut gate = CapabilityGate::with_ed25519_verifying_key(key.verifying_key());
+            let provider = CapabilityProvider::with_ed25519_signing_key(key);
+            let op = RemoteOperation::NetworkEgress;
+            let endpoint = "https://api.example.com/data";
+            let (cap, _) = provider
+                .issue(
+                    "operator",
+                    RemoteScope::new(vec![op], vec![endpoint.into()]),
+                    100,
+                    60,
+                    true,
+                    false,
+                    "issue",
+                )
+                .expect("issue");
+            gate.authorize_network(Some(&cap), op, endpoint, 101, "authorize")
+                .expect("public key verifies");
+            let mut shared = CapabilityGate::new(material).expect("shared-secret mode");
+            assert_eq!(
+                shared.authorize_network(Some(&cap), op, endpoint, 101, "wrong-scheme"),
+                Err(RemoteCapError::InvalidSignature)
             );
 
             // Test that empty/whitespace keys are rejected by the constructors themselves
@@ -3803,9 +3800,6 @@ mod run_trust_gate_tests {
                 whitespace_gate.is_err(),
                 "CapabilityGate should reject whitespace key"
             );
-
-            // This demonstrates the defense-in-depth: both resolve_remotecap_signing_key()
-            // AND the CapabilityProvider/Gate constructors validate the key material
         }
 
         #[test]

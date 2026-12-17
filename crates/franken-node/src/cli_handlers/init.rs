@@ -7,7 +7,9 @@ use frankenengine_node::cli;
 use frankenengine_node::config::{self, CliOverrides};
 use frankenengine_node::ops::{self, engine_dispatcher::RunProjectPaths};
 use frankenengine_node::runtime;
-use frankenengine_node::security::remote_cap::{CapabilityProvider, RemoteOperation, RemoteScope};
+use frankenengine_node::security::remote_cap::{
+    CapabilityGate, CapabilityProvider, RemoteOperation, RemoteScope,
+};
 use frankenengine_node::supply_chain::{
     self,
     trust_card::{SnapshotSourceContext, TrustCardRegistry},
@@ -24,9 +26,10 @@ use crate::{
     RUN_EXECUTION_RECEIPT_DEFAULT_MAX_RECEIPTS, RunExecutionTelemetrySummary,
     TRUST_SCAN_DEFAULT_TOKEN_RELATIVE_PATH, TRUST_SCAN_DEFAULT_TOKEN_TTL_SECS,
     TRUST_SCAN_DEPS_DEV_BASE_URL, TRUST_SCAN_NPM_REGISTRY_BASE_URL, TRUST_SCAN_OSV_QUERY_URL,
-    TrustScanReport, fail_closed_after_json, normalized_directory, now_unix_secs,
-    parse_profile_override, parse_signing_key_from_blob, read_remotecap_token,
-    resolve_remotecap_signing_key_for, run_trust_scan, write_bytes_atomically,
+    TrustScanReport, fail_closed_after_json, load_remotecap_cli_state_from, normalized_directory,
+    now_unix_secs, parse_profile_override, parse_signing_key_from_blob, read_remotecap_token,
+    remotecap_cli_state_path, resolve_remotecap_signing_key_for, run_trust_scan,
+    write_bytes_atomically,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -1140,8 +1143,8 @@ pub(crate) fn provision_receipt_signing_key(
 /// obtain one. `init` therefore issues it directly, with a fixed scope: network
 /// egress to the three public metadata endpoints trust scanning reads. With
 /// `FRANKEN_NODE_REMOTECAP_KEY` set, no key file is written and the token is
-/// signed with that key. An existing key is kept; the token is re-issued only
-/// when missing or expired.
+/// signed with that key. Keep a current matching grant or an explicit
+/// revocation. A key change must not leave the project with a stale signature.
 pub(crate) fn provision_trust_scan_remotecap(
     root: &Path,
     now_secs: u64,
@@ -1163,21 +1166,7 @@ pub(crate) fn provision_trust_scan_remotecap(
         });
     }
 
-    let token_path = root.join(TRUST_SCAN_DEFAULT_TOKEN_RELATIVE_PATH);
-    let current = read_remotecap_token(&token_path)
-        .ok()
-        .filter(|cap| now_secs < cap.expires_at_epoch_secs());
-    if current.is_some() {
-        actions.push(InitFileAction {
-            path: token_path.display().to_string(),
-            action: InitFileActionKind::SkippedExisting,
-            backup_path: None,
-        });
-        return Ok(actions);
-    }
     let signing_key = resolve_remotecap_signing_key_for(root)?;
-    let provider = CapabilityProvider::try_new(&signing_key)
-        .map_err(|err| anyhow::anyhow!("failed creating RemoteCap provider: {err}"))?;
     let scope = RemoteScope::new(
         vec![RemoteOperation::NetworkEgress],
         vec![
@@ -1186,6 +1175,37 @@ pub(crate) fn provision_trust_scan_remotecap(
             TRUST_SCAN_OSV_QUERY_URL.to_string(),
         ],
     );
+    let token_path = root.join(TRUST_SCAN_DEFAULT_TOKEN_RELATIVE_PATH);
+    let replaced = token_path.try_exists()?;
+    if replaced {
+        let current = read_remotecap_token(&token_path)?;
+        let state = load_remotecap_cli_state_from(&root.join(remotecap_cli_state_path()))?;
+        let revoked = state.revoked_token_ids.contains(current.token_id());
+        let mut gate = CapabilityGate::with_ed25519_verifying_key(signing_key.verifying_key());
+        if revoked
+            || (current.issuer_identity() == "franken-node-init"
+                && current.scope() == &scope
+                && !current.is_single_use()
+                && gate
+                    .recheck_network(
+                        Some(&current),
+                        RemoteOperation::NetworkEgress,
+                        TRUST_SCAN_NPM_REGISTRY_BASE_URL,
+                        now_secs,
+                        "trace-init-trust-scan-recheck",
+                    )
+                    .is_ok())
+        {
+            actions.push(InitFileAction {
+                path: token_path.display().to_string(),
+                action: InitFileActionKind::SkippedExisting,
+                backup_path: None,
+            });
+            return Ok(actions);
+        }
+    }
+
+    let provider = CapabilityProvider::with_ed25519_signing_key(signing_key);
     let (cap, _) = provider
         .issue(
             "franken-node-init",
@@ -1197,7 +1217,6 @@ pub(crate) fn provision_trust_scan_remotecap(
             "trace-init-trust-scan-remotecap",
         )
         .map_err(|err| anyhow::anyhow!("failed issuing the default trust-scan token: {err}"))?;
-    let replaced = token_path.exists();
     write_bytes_atomically(
         &token_path,
         &serde_json::to_vec_pretty(&serde_json::json!({ "token": cap }))?,

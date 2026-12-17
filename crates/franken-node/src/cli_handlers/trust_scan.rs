@@ -857,7 +857,7 @@ pub(crate) struct TrustScanRemoteCapContext {
 impl TrustScanRemoteCapContext {
     pub(crate) fn for_project(
         project_root: &Path,
-        signing_key: &str,
+        verifying_key: ed25519_dalek::VerifyingKey,
         cap: Option<RemoteCap>,
     ) -> Result<Self> {
         // Pin every authority path to the project selected by the command.
@@ -867,11 +867,11 @@ impl TrustScanRemoteCapContext {
             .context("failed resolving trust scan capability authority project")?;
         let gate = match cap.as_ref() {
             Some(cap) => remotecap_cli_capability_gate_at(
-                signing_key,
+                verifying_key,
                 cap,
                 &project_root.join(remotecap_cli_replay_store_path()),
             )?,
-            None => CapabilityGate::try_new(signing_key)?,
+            None => CapabilityGate::with_ed25519_verifying_key(verifying_key),
         };
         let context = Self {
             cap,
@@ -963,8 +963,8 @@ pub(crate) fn trust_scan_remote_cap_context(
         }
         None => None,
     };
-    let signing_key = resolve_remotecap_signing_key_for(project_root)?;
-    TrustScanRemoteCapContext::for_project(project_root, &signing_key, cap)
+    let verifying_key = resolve_remotecap_signing_key_for(project_root)?.verifying_key();
+    TrustScanRemoteCapContext::for_project(project_root, verifying_key, cap)
 }
 
 pub(crate) fn is_remote_cap_denial(err: &anyhow::Error) -> bool {
