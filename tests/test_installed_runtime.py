@@ -169,6 +169,7 @@ def native_project(project_cli):
 @pytest.mark.skipif(os.name != "posix", reason="the native watchdog requires POSIX process groups")
 def test_watchdog_preserves_guest_arguments_and_signed_policy(native_project, tmp_path):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from scripts.bench_installed_apps import verify_records
 
     project, owner, _ = native_project
     binary = release_binary("release-perf")
@@ -215,6 +216,19 @@ def test_watchdog_preserves_guest_arguments_and_signed_policy(native_project, tm
     assert receipt["policy_mode"] == "balanced"
     assert receipt["process_shape_read_allowed"] is True
     assert receipt["exit_code"] == 0
+
+    # The application runner must bind each observation to a distinct live
+    # native receipt, the requested entry and the key pinned before launch.
+    public = bytes.fromhex(key)
+    verified = verify_records(state, public, entry.name, 1)
+    assert verified["receipt_hashes"] == {receipt_path.stem: record["receipt_hash"]}
+    assert verified["graph_input_hash"] == receipt["native_module_graph"]["graph_input_hash"]
+    with pytest.raises(ValueError, match="incomplete native receipt"):
+        verify_records(state, public, entry.name, 2)
+    with pytest.raises(ValueError, match="unexpected execution"):
+        verify_records(state, public, "another report.cjs", 1)
+    with pytest.raises(ValueError, match="invalid native ledger signature"):
+        verify_records(state, bytes([public[0] ^ 1]) + public[1:], entry.name, 1)
 
 
 def verify_remote_capability(token, material):

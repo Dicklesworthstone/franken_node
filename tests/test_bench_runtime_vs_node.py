@@ -42,6 +42,45 @@ def run_script(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def test_installed_application_inputs_reject_substitution_and_symlinks(tmp_path):
+    from scripts.bench_installed_apps import find_package, package_digest
+
+    installed = tmp_path / "acorn@8.17.0"
+    installed.mkdir()
+    (installed / "package.json").write_text('{"name":"acorn","version":"8.17.0"}')
+    metadata_only = package_digest(installed)
+    with pytest.raises(ValueError, match="missing or modified package"):
+        find_package(installed.name, tmp_path, tmp_path)
+    (installed / "dist").mkdir()
+    app = ROOT / "tests/fixtures/migrate_corpora/commander_command_v12_1_0.js"
+    shutil.copyfile(app, installed / "dist/command.js")
+    assert package_digest(installed) != metadata_only
+    with pytest.raises(ValueError, match="missing or modified package"):
+        find_package(installed.name, tmp_path, tmp_path)
+    (installed / "entry.js").symlink_to(app)
+    with pytest.raises(ValueError, match="non-regular package entry"):
+        package_digest(installed)
+
+
+def test_installed_application_output_gate_rejects_drift_errors_and_short_results():
+    from scripts.bench_installed_apps import matches
+
+    # Use a full repository source file as a byte stream. Changing one byte
+    # must invalidate the observation even when the two lengths still agree.
+    import hashlib
+
+    source = (ROOT / "tests/fixtures/migrate_corpora/commander_command_v12_1_0.js").read_bytes()
+    expected = {"bytes": len(source), "sha256": hashlib.sha256(source).hexdigest()}
+    good = {"exit": 0, "stderr_bytes": 0, **expected}
+    assert matches(good, expected, len(source))
+    changed = hashlib.sha256(source[:-1] + bytes([source[-1] ^ 1])).hexdigest()
+    for update in ({"exit": 1}, {"stderr_bytes": 1}, {"bytes": len(source) - 1}, {"sha256": changed}):
+        assert not matches(good | update, expected, 1)
+    assert not matches(good, expected, len(source) + 1)
+    assert not matches({"error": "TimeoutExpired"}, expected, 1)
+    assert not matches(good, {"error": "reference missing"}, 1)
+
+
 def test_identical_samples_give_unit_ratio_ci():
     samples = [10.0, 11.0, 12.0, 10.5, 11.5]
     low, high = bench.bootstrap_ratio_ci(samples, samples)
