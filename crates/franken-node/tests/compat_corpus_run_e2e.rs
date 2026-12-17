@@ -1758,6 +1758,7 @@ fn compat_corpus_run_authenticates_run_scoped_child_process_authority() {
             "artifacts/corpus_results.json",
             "--case-timeout-secs",
             "30",
+            "--require-node-reference",
             "--json",
         ])
         .current_dir(work.path());
@@ -1802,6 +1803,20 @@ fn compat_corpus_run_authenticates_run_scoped_child_process_authority() {
         "tc::child_process::authority-e2e"
     );
     assert_eq!(artifact["per_test_results"][0]["status"], "pass");
+    let observations = &artifact["per_test_results"][0]["runtime_observations"];
+    let expected = b"authority-ok:0\n";
+    for runtime in ["node", "bun", "franken-engine-native"] {
+        let leg = &observations[runtime];
+        assert_eq!(leg["exit_code"], 0, "{runtime} failed");
+        assert_eq!(leg["termination_kind"], "exited", "{runtime}");
+        assert_eq!(leg["timed_out"], false, "{runtime}");
+        assert_eq!(leg["stdout_truncated"], false, "{runtime}");
+        assert_eq!(leg["stderr_truncated"], false, "{runtime}");
+        assert_eq!(leg["stdout_bytes"], expected.len(), "{runtime}");
+        assert_eq!(leg["stdout_digest"], sha256_prefixed(expected), "{runtime}");
+        assert_eq!(leg["stderr_bytes"], 0, "{runtime}");
+        assert_eq!(leg["stderr_digest"], sha256_prefixed(b""), "{runtime}");
+    }
 }
 
 /// Mock-free e2e: the real binary runs a tiny corpus across bun and the

@@ -73,6 +73,8 @@ use frankenengine_extension_host::host_io::{
     EnvironmentSnapshotHostIo, HostIoCapability, HostIoError, HostIoExceptionProvenance,
     HostIoOutcome, HostIoProvider, HostIoRequest,
 };
+#[cfg(all(feature = "engine", target_os = "linux"))]
+use frankenengine_extension_host::process_spawn::TrustedSystemSnapshot;
 #[cfg(feature = "engine")]
 use frankenengine_extension_host::process_spawn::{
     NativeProcessSpawn, ProcessSignal, ProcessSpawnCapability, ProcessSpawnControl,
@@ -316,6 +318,11 @@ struct NativeSessionRequest {
     policy_mode: String,
     config: Config,
     process_spawn_trust_key_hex: Option<String>,
+    /// Only the supervisor can inspect the real owners of unmapped files.
+    /// Keep observations off the signed policy and on the private channel.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trusted_system_snapshot: Option<TrustedSystemSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ifc_trust_key_hex: Option<String>,
     runtime_evidence_grant: RuntimeEvidenceSessionGrant,
@@ -358,6 +365,30 @@ struct NativeSessionRequest {
 
 #[cfg(feature = "engine")]
 impl NativeSessionRequest {
+    #[cfg(target_os = "linux")]
+    fn needs_system_snapshot(config: &Config) -> bool {
+        config
+            .security
+            .child_process_spawn
+            .as_ref()
+            .is_some_and(|spawn| {
+                spawn
+                    .execution_policy
+                    .allowed_executables
+                    .values()
+                    .any(|executable| executable.trusted_system)
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn validate_system_snapshot_requirement(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.trusted_system_snapshot.is_some() == Self::needs_system_snapshot(&self.config),
+            "native-session system ownership observations disagree with the signed process grants"
+        );
+        Ok(())
+    }
+
     fn validate_module_requirements(&self) -> Result<()> {
         if self.config.runtime.capture_replay == Some(true) && !self.capture_replay {
             anyhow::bail!("native-session replay capture does not satisfy its configuration");
@@ -3784,6 +3815,8 @@ struct NativeEngineRunContext {
     telemetry_guard: NativeTelemetryGuard,
     cancellation: NativeEngineCancellation,
     process_spawn_admission: Option<ChildProcessSpawnAdmission>,
+    #[cfg(target_os = "linux")]
+    trusted_system_snapshot: Option<TrustedSystemSnapshot>,
     ifc_trust_key_hex: Option<String>,
     evidence_authority: RuntimeEvidenceAuthority,
     effect_wal: Option<NativeEffectWalEmitter>,
@@ -13301,6 +13334,7 @@ impl EngineDispatcher {
                 );
             }
 
+            request.validate_system_snapshot_requirement()?;
             if request.config.security.child_process_spawn.is_some() {
                 if peer_credentials.pid != 0 {
                     anyhow::bail!(
@@ -13397,6 +13431,8 @@ impl EngineDispatcher {
         #[cfg(unix)]
         let admitted_source_snapshot = request.admitted_source_snapshot;
         let ifc_trust_key_hex = request.ifc_trust_key_hex;
+        #[cfg(target_os = "linux")]
+        let trusted_system_snapshot = request.trusted_system_snapshot;
         let nonce = request.nonce;
         let effect_wal = NativeEffectWalEmitter::new(
             nonce.clone(),
@@ -13416,6 +13452,8 @@ impl EngineDispatcher {
                     telemetry_guard,
                     cancellation,
                     process_spawn_admission,
+                    #[cfg(target_os = "linux")]
+                    trusted_system_snapshot,
                     ifc_trust_key_hex,
                     evidence_authority,
                     effect_wal: Some(effect_wal),
@@ -14122,6 +14160,22 @@ impl EngineDispatcher {
         trust_requirements
             .verify_dependency_capture(project_paths.project_root())
             .context("dependency metadata changed before native-session launch")?;
+        // A user namespace can report the same UID for root and a non-root
+        // owner. Authenticate ownership here before recording admission.
+        #[cfg(target_os = "linux")]
+        let trusted_system_snapshot = if NativeSessionRequest::needs_system_snapshot(config) {
+            anyhow::ensure!(
+                process_spawn_admission.is_some(),
+                "system executable observations require a signed process admission"
+            );
+            let policy = Self::process_spawn_policy_for_execution(config)?;
+            Some(
+                TrustedSystemSnapshot::capture(&policy)
+                    .context("verify protected system executables before native-session launch")?,
+            )
+        } else {
+            None
+        };
         // The enclosing owners' revision is captured before rechecking live
         // authority and compared atomically with the admission record. A
         // completed parent fence cannot admit a preflight predating its census.
@@ -14392,6 +14446,8 @@ impl EngineDispatcher {
             policy_mode: policy_mode.to_string(),
             config: config.clone(),
             process_spawn_trust_key_hex: process_spawn_trust_key_hex.map(str::to_string),
+            #[cfg(target_os = "linux")]
+            trusted_system_snapshot,
             ifc_trust_key_hex,
             runtime_evidence_grant,
             app_args: app_args.to_vec(),
@@ -16412,6 +16468,8 @@ impl EngineDispatcher {
                 telemetry_guard: telemetry_guard.take().expect("telemetry guard exists"),
                 cancellation: NativeEngineCancellation::new(),
                 process_spawn_admission: None,
+                #[cfg(target_os = "linux")]
+                trusted_system_snapshot: None,
                 ifc_trust_key_hex: None,
                 evidence_authority,
                 effect_wal: None,
@@ -16444,6 +16502,8 @@ impl EngineDispatcher {
             telemetry_guard,
             cancellation,
             process_spawn_admission,
+            #[cfg(target_os = "linux")]
+            trusted_system_snapshot,
             ifc_trust_key_hex,
             evidence_authority,
             effect_wal,
@@ -16909,7 +16969,14 @@ impl EngineDispatcher {
                     &mut telemetry_guard,
                 )
             })?;
-            let provider = NativeProcessSpawn::new(policy).map_err(|error| {
+            #[cfg(target_os = "linux")]
+            let installed = match trusted_system_snapshot {
+                Some(snapshot) => NativeProcessSpawn::new_with_host_snapshot(policy, snapshot),
+                None => NativeProcessSpawn::new(policy),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let installed = NativeProcessSpawn::new(policy);
+            let provider = installed.map_err(|error| {
                 native_engine_spawn_error_with_telemetry_cleanup(
                     format!("Process-spawn provider policy was invalid: {error}"),
                     &mut telemetry_guard,
@@ -33287,6 +33354,8 @@ exec "$2" pinned-worker-image"#,
                 config
             },
             process_spawn_trust_key_hex: Some("11".repeat(32)),
+            #[cfg(target_os = "linux")]
+            trusted_system_snapshot: None,
             ifc_trust_key_hex: None,
             runtime_evidence_grant: runtime_evidence_grant_for_test(&nonce, [0x21; 32], [0x42; 32]),
             app_args: vec!["alpha".to_string()],
@@ -33309,6 +33378,22 @@ exec "$2" pinned-worker-image"#,
         assert_eq!(decoded.config, request.config);
         assert_eq!(decoded.project_paths, request.project_paths);
         assert_eq!(decoded.trust_requirements, request.trust_requirements);
+        #[cfg(target_os = "linux")]
+        {
+            decoded.validate_system_snapshot_requirement().unwrap();
+            let mut wire = serde_json::to_value(&request).unwrap();
+            assert!(wire.get("trusted_system_snapshot").is_none());
+            let mut policy = ProcessSpawnPolicy::jailed("/").unwrap();
+            policy
+                .authorize_trusted_system_executable("/bin/true")
+                .unwrap();
+            wire["trusted_system_snapshot"] =
+                serde_json::to_value(TrustedSystemSnapshot::capture(&policy).unwrap()).unwrap();
+            let extra: NativeSessionRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert!(extra.validate_system_snapshot_requirement().is_err());
+            wire["trusted_system_snapshot"]["root_uid"] = serde_json::json!(65534);
+            assert!(serde_json::from_value::<NativeSessionRequest>(wire).is_err());
+        }
         assert_eq!(
             decoded.trust_requirements.operator_safe_mode_scope.as_ref(),
             Some(&operator_scope)

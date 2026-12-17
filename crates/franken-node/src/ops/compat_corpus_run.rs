@@ -1686,11 +1686,11 @@ fn is_multicall_uutils_binary(path: &Path) -> bool {
 
 #[cfg(all(feature = "engine", target_os = "linux"))]
 fn resolve_corpus_process_executable(alias: &str) -> Result<ChildProcessExecutablePolicy> {
+    if !CORPUS_PROCESS_ALIASES.contains(&alias) {
+        bail!("undeclared corpus process executable alias {alias:?}");
+    }
     let resolved = resolve_fixed_path_executable(alias)?;
-    // Sealed immutable memfd snapshots (trusted_system = false) are strictly
-    // stronger than named host-inode execution and work inside unprivileged
-    // `bwrap --unshare-user` workers (where host root files map to overflowuid
-    // 65534). On Ubuntu 26.04, default coreutils symlinks point to multicall
+    // On Ubuntu 26.04, default coreutils symlinks point to multicall
     // uutils binaries that require `/proc/self/exe` basename matching; prefer
     // the companion standalone root-owned `gnu<alias>` binary when installed
     // in the same fixed system PATH.
@@ -1700,10 +1700,26 @@ fn resolve_corpus_process_executable(alias: &str) -> Result<ChildProcessExecutab
     } else {
         resolved
     };
+    // Confined workers can be forbidden from executing anonymous memfds.
+    // Sign an explicit named-inode grant only for these fixed system tools.
+    // The host provider must independently validate the complete protected
+    // path, capabilities and digest before this run's authority is issued.
+    let mut policy = frankenengine_extension_host::process_spawn::ProcessSpawnPolicy::default();
+    let canonical = policy
+        .authorize_trusted_system_executable(&executable.path)
+        .with_context(|| format!("verify protected corpus utility for alias {alias:?}"))?;
+    if Path::new(&canonical) != executable.path
+        || !policy
+            .allowed_executables
+            .get(&canonical)
+            .is_some_and(|digest| hex::encode(digest) == executable.sha256)
+    {
+        bail!("corpus process executable changed during authorization for alias {alias:?}");
+    }
     Ok(ChildProcessExecutablePolicy {
         path: executable.path,
         sha256: executable.sha256,
-        trusted_system: false,
+        trusted_system: true,
     })
 }
 
@@ -3950,7 +3966,14 @@ mod snapshot_staging_tests {
     #[test]
     fn child_process_authority_is_exact_signed_bounded_and_staged_identically() {
         use crate::config::Profile;
+        use crate::security::impossible_default::{
+            ChildProcessSpawnAdmissionError, ERR_IBD_SUBJECT_MISMATCH,
+            configured_child_process_spawn_admission_from_authenticated_run_key,
+        };
         use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
+        use frankenengine_extension_host::process_spawn::{
+            ProcessSpawnPolicy, TrustedSystemSnapshot,
+        };
 
         // Hosts without bubblewrap cannot provision the corpus process
         // authority at all — the `bwrap` alias must resolve inside the fixed
@@ -4025,19 +4048,30 @@ mod snapshot_staging_tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            CORPUS_PROCESS_ALIASES
+            ["cat", "echo", "false", "printf", "sh", "true"]
         );
-        for executable in opt_in.execution_policy.allowed_executables.values() {
+        assert!(resolve_corpus_process_executable("env").is_err());
+        let mut protected = ProcessSpawnPolicy::jailed(&canonical_run_root).unwrap();
+        let mut sealed = ProcessSpawnPolicy::jailed(&canonical_run_root).unwrap();
+        for (alias, executable) in &opt_in.execution_policy.allowed_executables {
             assert!(executable.path.is_absolute());
-            assert!(
-                !executable.trusted_system,
-                "corpus executables use immutable sealed memfd snapshots by default"
-            );
+            assert!(executable.trusted_system, "{alias} requires explicit trust");
+            let canonical = protected
+                .authorize_trusted_system_alias(alias.clone(), &executable.path)
+                .expect("revalidate system utility");
+            assert_eq!(Path::new(&canonical), executable.path);
+            sealed
+                .authorize_alias(alias.clone(), &executable.path)
+                .unwrap();
             assert_eq!(
                 sha256_file(&executable.path).expect("rehash authorized executable"),
                 executable.sha256
             );
         }
+        assert!(sealed.trusted_system_executables.is_empty());
+        assert_eq!(sealed.allowed_executables, protected.allowed_executables);
+        TrustedSystemSnapshot::capture(&protected)
+            .expect("verify host ownership before confinement");
         assert_eq!(opt_in.execution_policy.limits.max_children, 4);
         assert_eq!(
             opt_in.execution_policy.limits.max_output_bytes,
@@ -4069,6 +4103,25 @@ mod snapshot_staging_tests {
         verifying_key
             .verify(opt_in.token.content_hash().as_bytes(), &signature)
             .expect("verify exact policy-bound token");
+        let mut changed = parsed.clone();
+        changed
+            .security
+            .child_process_spawn
+            .as_mut()
+            .unwrap()
+            .execution_policy
+            .allowed_executables
+            .get_mut("echo")
+            .unwrap()
+            .trusted_system = false;
+        assert!(matches!(
+            configured_child_process_spawn_admission_from_authenticated_run_key(
+                &changed,
+                &authority.public_key_hex
+            ),
+            Err(ChildProcessSpawnAdmissionError::Enforcement(error))
+                if error.code == ERR_IBD_SUBJECT_MISMATCH
+        ));
     }
 
     #[cfg(target_os = "linux")]
