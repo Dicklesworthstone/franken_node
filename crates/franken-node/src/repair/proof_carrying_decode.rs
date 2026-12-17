@@ -3579,8 +3579,10 @@ mod tests {
 
     #[test]
     fn negative_signature_verification_timing_attack_resistance() {
-        // Test constant-time behavior in signature verification
+        // Check the verdict at each mutation position. Timing is measured separately.
         let fragments = test_fragments();
+        // Python hashlib over the v1 length-framed output AA*32 || BB*32 || CC*32.
+        let output = "34d79cd0371329661a0f6c719500ece5f0cdcfe9219520e3e85384733ab01f3a";
 
         // Generate multiple proofs with similar but different signatures
         let mut proofs = Vec::new();
@@ -3599,24 +3601,27 @@ mod tests {
         let fragment_hashes = original_hashes(&fragments);
 
         for (i, proof) in proofs.iter().enumerate() {
+            assert_eq!(
+                api.verify(proof, &fragment_hashes, output),
+                VerificationResult::Valid,
+                "original proof {i}"
+            );
             // Create near-miss signatures (single bit flips)
-            for bit_pos in 0..std::cmp::min(proof.attestation.signature.len() * 8, 64) {
+            assert_eq!(proof.attestation.signature.len(), 64);
+            for bit_pos in 0..64 {
                 let mut modified_proof = proof.clone();
                 let byte_idx = bit_pos / 8;
                 let bit_idx = bit_pos % 8;
 
-                if byte_idx < modified_proof.attestation.signature.len() {
-                    let mut sig_bytes = modified_proof.attestation.signature.clone().into_bytes();
-                    sig_bytes[byte_idx] ^= 1 << bit_idx;
-                    modified_proof.attestation.signature =
-                        String::from_utf8_lossy(&sig_bytes).into_owned();
-
-                    // Verification should be constant-time regardless of where the error is
-                    let result = api.verify(&modified_proof, &fragment_hashes, &proof.output_hash);
-
-                    // Should always be Invalid (unless we accidentally created a valid signature)
-                    assert!(!result.is_valid());
-                }
+                let mut sig_bytes = modified_proof.attestation.signature.into_bytes();
+                sig_bytes[byte_idx] ^= 1 << bit_idx;
+                modified_proof.attestation.signature =
+                    String::from_utf8_lossy(&sig_bytes).into_owned();
+                assert_eq!(
+                    api.verify(&modified_proof, &fragment_hashes, output),
+                    VerificationResult::InvalidSignature,
+                    "proof {i}, bit {bit_pos}"
+                );
             }
 
             // Test with completely wrong signatures of various lengths
@@ -3633,18 +3638,18 @@ mod tests {
                 wrong_proof.attestation.signature =
                     String::from_utf8_lossy(&wrong_sig).into_owned();
 
-                let result = api.verify(&wrong_proof, &fragment_hashes, &proof.output_hash);
-
-                assert!(!result.is_valid());
+                assert_eq!(
+                    api.verify(&wrong_proof, &fragment_hashes, output),
+                    VerificationResult::InvalidSignature,
+                    "proof {i}, replacement of {} bytes",
+                    wrong_sig.len()
+                );
             }
         }
     }
 
     #[test]
     fn negative_fragment_hash_collision_and_preimage_resistance() {
-        // Test resistance to various hash collision and preimage attack attempts
-        let fragments = test_fragments();
-
         // Test with fragments designed to potentially cause hash collisions
         let collision_fragments = vec![
             // Identical data in different fragments
@@ -3700,11 +3705,20 @@ mod tests {
             assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
         }
 
-        // Verify each fragment produces a deterministic, unique hash
+        // Independent Python hashlib vectors for the v2 length-prefixed ID and data.
+        let expected = [
+            "3734c5f79f1f21b20e6c08e876819c72d6387695c363bf6e6301f27b0bee7cc2",
+            "3bfdaa58b23a6fa7580c409bac5b71edb7cb7b51aa16851851fb36b0a1c910cd",
+            "80842781d29e0f1bdd5f702497ee9d48f7e542bb67fcbb1f8a0920b4c0023671",
+            "cc9a72a67acffb89eb0c89862d7bec529416cada576c1e26cf1a85453b2999ad",
+            "d94a25cef674ccaab25bacb03b99d51246dfed8d7634e1466ab1688ad6ff5ba3",
+            "e171b35febbb702222a734067eb3fa4a977dcc6841c3381935b94efb8bc4b9d7",
+        ];
+        assert_eq!(proof.input_fragment_hashes.len(), expected.len());
         for (i, fragment) in collision_fragments.iter().enumerate() {
             let individual_hash = hex::encode(fragment.hash());
-            assert_eq!(individual_hash, proof.input_fragment_hashes[i]);
-            assert_eq!(individual_hash.len(), 64);
+            assert_hash_eq(&individual_hash, expected[i]);
+            assert_hash_eq(&proof.input_fragment_hashes[i], expected[i]);
         }
 
         // Test preimage resistance by attempting to craft fragments for specific hashes
@@ -3745,8 +3759,8 @@ mod tests {
     fn negative_proof_serialization_deserialization_corruption_recovery() {
         // Test proof serialization/deserialization under various corruption scenarios
         let fragments = test_fragments();
-        let result = decode_with("serialization_test", &fragments, 5000, "serial_trace");
-        let original_proof = result.proof.unwrap();
+        let decoded = decode_with("serialization_test", &fragments, 5000, "serial_trace");
+        let original_proof = decoded.proof.unwrap();
 
         // Test JSON serialization corruption recovery
         let json_str = serde_json::to_string(&original_proof).unwrap();
@@ -3782,49 +3796,49 @@ mod tests {
             );
         }
 
-        // Test field-level corruption in valid JSON structure
-        let mut json_value: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-
-        // Corrupt individual fields
-        json_value["algorithm_id"] = serde_json::Value::Null;
-        let corrupted = serde_json::to_string(&json_value).unwrap();
-        let result: Result<RepairProof, _> = serde_json::from_str(&corrupted);
-        assert!(result.is_err(), "Null algorithm_id should not deserialize");
-
-        json_value["fragment_count"] = serde_json::Value::String("not_a_number".to_string());
-        let corrupted = serde_json::to_string(&json_value).unwrap();
-        let result: Result<RepairProof, _> = serde_json::from_str(&corrupted);
-        assert!(
-            result.is_err(),
-            "String fragment_count should not deserialize"
+        // Start from valid JSON each time so one bad field cannot mask another.
+        let pristine: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let replace_field = |field: &str, value: serde_json::Value| {
+            let mut changed = pristine.clone();
+            changed[field] = value;
+            serde_json::from_str::<RepairProof>(&changed.to_string())
+        };
+        assert_eq!(
+            serde_json::from_str::<RepairProof>(&json_str).unwrap(),
+            original_proof
         );
+        for (field, value) in [
+            ("algorithm_id", serde_json::Value::Null),
+            ("fragment_count", serde_json::json!("not_a_number")),
+            ("timestamp_epoch_secs", serde_json::json!(-1)),
+        ] {
+            let error = replace_field(field, value).expect_err("invalid field type");
+            assert!(error.is_data(), "unexpected error for {field}: {error}");
+        }
 
-        json_value["timestamp_epoch_secs"] = serde_json::Value::Number((-1).into());
-        let corrupted = serde_json::to_string(&json_value).unwrap();
-        let result: Result<RepairProof, _> = serde_json::from_str(&corrupted);
-        assert!(
-            result.is_err(),
-            "Negative timestamp_epoch_secs should not deserialize"
-        );
-
-        // Test very large field values
-        json_value["fragment_count"] = serde_json::Value::Number((u64::MAX).into());
-        let corrupted = serde_json::to_string(&json_value).unwrap();
-        let result: Result<RepairProof, _> = serde_json::from_str(&corrupted);
-        // May succeed or fail depending on serde's handling of u64::MAX -> u32
-
-        // Verify original proof still works after corruption tests
-        let verification = verification_api().verify(
-            &original_proof,
-            &original_hashes(&fragments),
-            &original_proof.output_hash,
-        );
-        assert_eq!(verification, VerificationResult::Valid);
+        // fragment_count is usize. A representable but inconsistent count must
+        // still fail verification, even when it passes deserialization.
+        let result = replace_field("fragment_count", serde_json::json!(u64::MAX));
+        if let Ok(limit) = usize::try_from(u64::MAX) {
+            let changed = result.expect("u64::MAX fits this target's usize");
+            assert_eq!(changed.fragment_count, limit);
+            assert_eq!(
+                verification_api().verify(
+                    &changed,
+                    &original_hashes(&fragments),
+                    &output_hash_hex(&decoded.output_data),
+                ),
+                VerificationResult::InvalidSignature
+            );
+        } else {
+            assert!(result.expect_err("count exceeds usize").is_data());
+        }
+        assert_proof_valid(&original_proof, &fragments, &decoded.output_data);
     }
 
     #[test]
     fn negative_concurrent_decode_operations_audit_trail_consistency() {
-        // Simulate concurrent decode operations to test audit trail consistency
+        // Interleave reads of the audit trail with a burst of distinct decodes.
         let mut decoder =
             ProofCarryingDecoder::new(ProofMode::Mandatory, "concurrent-test", "test-secret");
 
@@ -3844,12 +3858,12 @@ mod tests {
             })
             .collect();
 
-        // Simulate rapid concurrent decode operations
+        // Keep the original fragments until the whole batch has completed.
         let mut all_results = Vec::new();
-        for (i, fragments) in fragment_sets.into_iter().enumerate() {
+        for (i, fragments) in fragment_sets.iter().enumerate() {
             let result = decoder.decode(
                 &format!("concurrent_obj_{}", i),
-                &fragments,
+                fragments,
                 &AlgorithmId::new("simple_concat"),
                 6000 + i as u64,
                 &format!("concurrent_trace_{}", i),
@@ -3859,6 +3873,7 @@ mod tests {
 
             // Interleave with audit log inspection to test consistency
             let audit_entries = decoder.audit_log();
+            assert_eq!(audit_entries.len(), i + 1);
 
             // Audit log should maintain consistency during concurrent operations
             for entry in audit_entries {
@@ -3870,45 +3885,39 @@ mod tests {
             }
         }
 
-        // Verify all operations completed successfully
+        let final_audit = decoder.audit_log();
+        assert_eq!(final_audit.len(), fragment_sets.len());
+        assert!(final_audit.len() <= DEFAULT_MAX_AUDIT_LOG_ENTRIES);
+        let api = verification_api();
         for (i, result) in all_results {
-            assert!(result.is_ok(), "Concurrent operation {} should succeed", i);
-
-            let decode_result = result.unwrap();
-            assert!(decode_result.proof.is_some());
-
-            let proof = decode_result.proof.unwrap();
+            let decoded = result.expect("valid fragment pair");
+            let proof = decoded.proof.expect("mandatory proof");
+            let expected = format!("data_set_{i}_part_1data_set_{i}_part_2");
+            assert_eq!(decoded.output_data, expected.as_bytes());
+            let output_hash = output_hash_hex(expected.as_bytes());
+            let hashes = original_hashes(&fragment_sets[i]);
+            assert_eq!(proof.object_id, format!("concurrent_obj_{i}"));
+            assert_eq!(proof.trace_id, format!("concurrent_trace_{i}"));
+            assert_eq!(proof.timestamp_epoch_secs, 6000 + i as u64);
             assert_eq!(proof.fragment_count, 2);
             assert_eq!(proof.input_fragment_hashes.len(), 2);
-        }
+            assert_eq!(
+                api.verify(&proof, &hashes, &output_hash),
+                VerificationResult::Valid
+            );
+            let neighbor = original_hashes(&fragment_sets[(i + 1) % fragment_sets.len()]);
+            assert!(matches!(
+                api.verify(&proof, &neighbor, &output_hash),
+                VerificationResult::InvalidFragmentHash { index: 0, .. }
+            ));
 
-        // Final audit log integrity check
-        let final_audit = decoder.audit_log();
-        assert!(final_audit.len() <= DEFAULT_MAX_AUDIT_LOG_ENTRIES);
-
-        // Verify audit entries remain well-formed. NOTE: ProofAuditEvent no longer stores a
-        // timestamp field, so chronological ordering is guaranteed structurally (entries are
-        // appended in decode order); assert per-entry integrity instead.
-        for entry in final_audit {
-            assert!(!entry.proof_hash.is_empty());
-            assert!(!entry.event_code.is_empty());
-        }
-
-        // Test verification of proofs generated under concurrent conditions
-        let api = verification_api();
-        let sample_fragments = test_fragments();
-        let sample_hashes = original_hashes(&sample_fragments);
-
-        // All proofs should verify correctly despite concurrent generation
-        for entry in decoder.audit_log() {
-            if entry.event_code == REPAIR_PROOF_EMITTED && !entry.object_id.is_empty() {
-                // Verify the proof structure is valid
-                assert!(
-                    entry.trace_id.starts_with("concurrent_trace_")
-                        || entry.trace_id == "serial_trace"
-                );
-                assert!(!entry.proof_hash.is_empty());
-            }
+            let entry = &final_audit[i];
+            assert_eq!(entry.event_code, REPAIR_PROOF_EMITTED);
+            assert_eq!(entry.object_id, proof.object_id);
+            assert_eq!(entry.trace_id, proof.trace_id);
+            assert_eq!(entry.fragment_count, 2);
+            assert_eq!(entry.algorithm, "simple_concat");
+            assert_hash_eq(&entry.proof_hash, &output_hash);
         }
     }
 

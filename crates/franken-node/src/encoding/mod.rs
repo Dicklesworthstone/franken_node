@@ -584,9 +584,7 @@ mod encoding_root_negative_tests {
     /// Test JSON structure integrity validation in encoding serialization
     #[test]
     fn negative_encoding_json_integrity_validation() {
-        use super::deterministic_seed::{
-            ContentHash, DeterministicSeed, DomainTag, ScheduleConfig,
-        };
+        use super::deterministic_seed::{ContentHash, DeterministicSeed, ScheduleConfig};
 
         let json_corruption_patterns = vec![
             // Structural JSON attacks
@@ -1392,6 +1390,7 @@ mod encoding_root_negative_tests {
         ];
 
         let mut derived_seeds = Vec::new();
+        let mut previous_config_hash = None;
 
         for (predictable_hex, description) in predictable_patterns {
             let content_hash =
@@ -1400,6 +1399,20 @@ mod encoding_root_negative_tests {
             let config = ScheduleConfig::new(1).with_param("entropy_test", description);
 
             let (seed, bump) = deriver.derive_seed(&DomainTag::Encoding, &content_hash, &config);
+
+            // Each distinct parameter changes the config even at version 1.
+            if let Some(previous_hash) = previous_config_hash.replace(config.config_hash_hex()) {
+                let change = bump.expect("a new entropy_test value must record a config change");
+                assert_eq!(change.domain, DomainTag::Encoding);
+                assert_eq!(change.content_hash_hex, predictable_hex);
+                assert_eq!(change.old_config_hash, previous_hash);
+                assert_eq!(change.new_config_hash, config.config_hash_hex());
+                assert_eq!((change.old_version, change.new_version), (1, 1));
+                assert_eq!(change.new_seed_hex, seed.to_hex());
+                assert_ne!(change.old_seed_hex, change.new_seed_hex);
+            } else {
+                assert!(bump.is_none(), "first derivation has no previous config");
+            }
 
             // Verify seed derivation doesn't leak information about input patterns
             assert_eq!(

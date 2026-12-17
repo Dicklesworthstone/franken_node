@@ -2651,7 +2651,7 @@ mod tests {
             metadata: BTreeMap::new(),
         }];
 
-        let mut capsule = create_capsule("corruption_test", base_inputs, test_env())
+        let capsule = create_capsule("corruption_test", base_inputs, test_env())
             .expect("base capsule should create");
 
         // Store original expected output for comparison
@@ -3101,7 +3101,7 @@ mod tests {
 
         for version in version_attack_scenarios {
             // Create capsule with specific version manually (bypass constructor validation)
-            let mut test_capsule = ReplayCapsule {
+            let test_capsule = ReplayCapsule {
                 capsule_id: format!("version_test_{}", version),
                 format_version: version,
                 inputs: vec![CapsuleInput {
@@ -3117,59 +3117,26 @@ mod tests {
                 environment: test_env(),
             };
 
-            // Test validation with various versions
-            let validation = validate_capsule(&test_capsule);
-
-            match validation {
-                Ok(_) => {
-                    // Valid versions should pass
-                    assert!(
-                        version >= MIN_FORMAT_VERSION && version <= CURRENT_FORMAT_VERSION,
-                        "Only supported versions should pass validation: {}",
-                        version
-                    );
-
-                    // Test serialization/deserialization with valid version
-                    let serialized = serde_json::to_string(&test_capsule);
-                    assert!(serialized.is_ok(), "Valid version capsule should serialize");
-
-                    if let Ok(json_str) = serialized {
-                        let deserialized: Result<ReplayCapsule, _> =
-                            serde_json::from_str(&json_str);
-                        assert!(
-                            deserialized.is_ok(),
-                            "Valid version capsule should deserialize"
-                        );
-
-                        if let Ok(reconstructed) = deserialized {
-                            assert_eq!(reconstructed.format_version, version);
-                            assert_eq!(reconstructed.capsule_id, test_capsule.capsule_id);
-                        }
-                    }
-
-                    // Test replay compatibility
-                    let replay_result = replay_and_verify(&test_capsule);
-                    // May succeed or fail depending on version compatibility implementation
-                }
-                Err(err) => {
-                    // Invalid versions should be rejected
-                    match err {
-                        CapsuleError::UnsupportedVersion(v) => {
-                            assert_eq!(
-                                v, version,
-                                "Error should report the correct unsupported version"
-                            );
-                            assert!(
-                                version < MIN_FORMAT_VERSION || version > CURRENT_FORMAT_VERSION,
-                                "Only unsupported versions should produce UnsupportedVersion error"
-                            );
-                        }
-                        _ => {
-                            // Other validation errors may occur for extreme values
-                        }
-                    }
-                }
+            if !(MIN_FORMAT_VERSION..=CURRENT_FORMAT_VERSION).contains(&version) {
+                let error = CapsuleError::UnsupportedVersion(version);
+                assert_eq!(validate_capsule(&test_capsule), Err(error.clone()));
+                assert_eq!(replay_and_verify(&test_capsule), Err(error));
+                continue;
             }
+
+            validate_capsule(&test_capsule).expect("supported version");
+            let json = serde_json::to_string(&test_capsule).expect("serialize capsule");
+            let mut reconstructed: ReplayCapsule =
+                serde_json::from_str(&json).expect("deserialize capsule");
+            assert_eq!(reconstructed, test_capsule);
+
+            // The all-'a' digest is syntactically valid but does not commit
+            // to this input. Check both outcomes with an independent SHA-256
+            // vector for one v1 input, sequence 1, data "version_test_data".
+            assert_eq!(replay_and_verify(&test_capsule), Ok(false));
+            reconstructed.expected_outputs[0].output_hash =
+                "544e8ab025abba8e2cbdf922aff7589e7352aa403980c8d4e5612d37ba99aa21".to_string();
+            assert_eq!(replay_and_verify(&reconstructed), Ok(true));
 
             // Test schema evolution simulation with version downgrade attacks
             if version == CURRENT_FORMAT_VERSION {
@@ -3201,23 +3168,14 @@ mod tests {
                     "b".repeat(64)
                 );
 
-                // Should either accept (ignoring unknown fields) or reject gracefully
-                let parse_result: Result<ReplayCapsule, _> =
-                    serde_json::from_str(&future_schema_json);
-                match parse_result {
-                    Ok(parsed) => {
-                        // If parsed, should maintain schema integrity
-                        assert_eq!(parsed.format_version, version);
-                        assert_eq!(parsed.inputs.len(), 1);
-                        assert_eq!(parsed.expected_outputs.len(), 1);
-
-                        // Validation should still work
-                        let _validation = validate_capsule(&parsed);
-                    }
-                    Err(_) => {
-                        // Rejection of unknown fields is acceptable
-                    }
-                }
+                // Unknown metadata must not turn a mismatched output into a match.
+                let parsed: ReplayCapsule =
+                    serde_json::from_str(&future_schema_json).expect("ignore future fields");
+                assert_eq!(parsed.format_version, version);
+                assert_eq!(parsed.inputs.len(), 1);
+                assert_eq!(parsed.expected_outputs.len(), 1);
+                validate_capsule(&parsed).expect("structurally valid capsule");
+                assert_eq!(replay_and_verify(&parsed), Ok(false));
             }
         }
 
@@ -3251,32 +3209,15 @@ mod tests {
             let mut migrated_capsule = base_capsule.clone();
             migrated_capsule.format_version = to_version;
 
-            let original_validation = validate_capsule(&base_capsule);
-            let migrated_validation = validate_capsule(&migrated_capsule);
-
-            // Both should be consistent (both valid or both invalid based on version support)
-            match (original_validation, migrated_validation) {
-                (Ok(_), Ok(_)) => {
-                    // Both valid - versions should be in supported range
-                    assert!(
-                        from_version >= MIN_FORMAT_VERSION
-                            && from_version <= CURRENT_FORMAT_VERSION
-                    );
-                    assert!(
-                        to_version >= MIN_FORMAT_VERSION && to_version <= CURRENT_FORMAT_VERSION
-                    );
-                }
-                (Err(_), Err(_)) => {
-                    // Both invalid - at least one version should be unsupported
-                    assert!(
-                        from_version < MIN_FORMAT_VERSION
-                            || from_version > CURRENT_FORMAT_VERSION
-                            || to_version < MIN_FORMAT_VERSION
-                            || to_version > CURRENT_FORMAT_VERSION
-                    );
-                }
-                _ => {
-                    // Mixed results indicate version-dependent behavior
+            for capsule in [&base_capsule, &migrated_capsule] {
+                let version = capsule.format_version;
+                if (MIN_FORMAT_VERSION..=CURRENT_FORMAT_VERSION).contains(&version) {
+                    validate_capsule(capsule).expect("supported version");
+                    assert_eq!(replay_and_verify(capsule), Ok(false));
+                } else {
+                    let error = CapsuleError::UnsupportedVersion(version);
+                    assert_eq!(validate_capsule(capsule), Err(error.clone()));
+                    assert_eq!(replay_and_verify(capsule), Err(error));
                 }
             }
         }
@@ -3372,96 +3313,32 @@ mod tests {
                 metadata: BTreeMap::new(),
             };
 
-            let result =
-                create_capsule(&format!("env_test_{}", env_idx), vec![test_input], test_env);
+            // Environment fields are inert data. Control characters must
+            // survive both JSON round trips without affecting replay.
+            let capsule = create_capsule(
+                &format!("env_test_{env_idx}"),
+                vec![test_input],
+                test_env.clone(),
+            )
+            .expect("complete environment");
+            assert!(!capsule.environment.runtime_version.is_empty());
+            assert!(!capsule.environment.platform.is_empty());
+            assert_eq!(capsule.environment, test_env);
+            let env_json = serde_json::to_string(&capsule.environment).expect("encode environment");
+            let env_roundtrip: EnvironmentSnapshot =
+                serde_json::from_str(&env_json).expect("decode environment");
+            assert_eq!(env_roundtrip, test_env);
 
-            match result {
-                Ok(capsule) => {
-                    // If capsule creation succeeds, verify environment safety
-                    assert!(!capsule.environment.runtime_version.is_empty());
-                    assert!(!capsule.environment.platform.is_empty());
-
-                    // Prod stores the environment snapshot VERBATIM: it does not
-                    // reject or strip NUL/control bytes in fields or property
-                    // keys/values (they are inert capsule DATA, never used as a
-                    // filesystem path or shell argument here). The injection-
-                    // resistance property is therefore not absence-of-NUL but
-                    // that any NUL/binary content is preserved without
-                    // corruption and survives a canonical JSON round-trip
-                    // (serde escapes control bytes, so the encoding stays
-                    // well-formed). Assert that fidelity instead of rejection.
-                    let env_json = serde_json::to_string(&capsule.environment)
-                        .expect("environment with NUL/binary bytes should serialize");
-                    let env_roundtrip: EnvironmentSnapshot = serde_json::from_str(&env_json)
-                        .expect("environment with NUL/binary bytes should deserialize");
-                    assert_eq!(
-                        env_roundtrip, capsule.environment,
-                        "NUL/binary environment fields and property keys/values must round-trip \
-                         verbatim, not be rejected or silently mutated"
-                    );
-
-                    // Test serialization safety
-                    let serialized = serde_json::to_string(&capsule);
-                    match serialized {
-                        Ok(json_str) => {
-                            // JSON should be well-formed despite injection attempts
-                            assert!(!json_str.contains("\0"));
-
-                            // Should be deserializable
-                            let deserialized: Result<ReplayCapsule, _> =
-                                serde_json::from_str(&json_str);
-                            assert!(
-                                deserialized.is_ok(),
-                                "Injection-resistant capsule should deserialize"
-                            );
-
-                            if let Ok(reconstructed) = deserialized {
-                                // Reconstructed environment should maintain integrity
-                                assert_eq!(
-                                    reconstructed.environment.runtime_version,
-                                    capsule.environment.runtime_version
-                                );
-                                assert_eq!(
-                                    reconstructed.environment.platform,
-                                    capsule.environment.platform
-                                );
-                                assert_eq!(
-                                    reconstructed.environment.properties.len(),
-                                    capsule.environment.properties.len()
-                                );
-                            }
-                        }
-                        Err(_) => {
-                            // May fail to serialize extreme content - acceptable safety measure
-                        }
-                    }
-
-                    // Test validation with potentially malicious environment
-                    let validation = validate_capsule(&capsule);
-                    match validation {
-                        Ok(_) => {
-                            // Environment passed validation checks
-                            // Test replay with potentially malicious environment
-                            let replay_result = replay_and_verify(&capsule);
-                            // May succeed or fail, but should not cause security issues
-                        }
-                        Err(err) => {
-                            // Validation may reject obviously malicious environments
-                            match err {
-                                CapsuleError::IncompleteEnvironment(_) => {
-                                    // Expected for malformed environments
-                                }
-                                _ => {
-                                    // Other validation failures are acceptable
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    // Creation may reject environments with obvious injection attempts
-                }
-            }
+            validate_capsule(&capsule).expect("valid environment");
+            assert_eq!(replay_and_verify(&capsule), Ok(true));
+            let json = serde_json::to_string(&capsule).expect("serialize capsule");
+            assert!(!json.contains('\0'));
+            let mut reconstructed: ReplayCapsule =
+                serde_json::from_str(&json).expect("deserialize capsule");
+            assert_eq!(reconstructed, capsule);
+            assert_eq!(replay_and_verify(&reconstructed), Ok(true));
+            reconstructed.inputs[0].data[0] ^= 1;
+            assert_eq!(replay_and_verify(&reconstructed), Ok(false));
         }
 
         // Test environment hash consistency and tampering detection
@@ -4226,8 +4103,6 @@ mod tests {
     #[cfg(test)]
     mod replay_capsule_comprehensive_security_and_boundary_tests {
         use super::*;
-        use crate::security::constant_time;
-        use std::collections::HashMap;
 
         #[test]
         fn test_capsule_input_data_injection_and_overflow_attacks() {

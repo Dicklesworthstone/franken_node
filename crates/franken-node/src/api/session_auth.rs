@@ -5707,124 +5707,74 @@ mod session_auth_boundary_negative_tests {
     /// Negative test: Session exhaustion and resource attacks
     #[test]
     fn negative_session_exhaustion_resource_attacks() {
-        // Use small session limit for testing
-        let mut mgr =
-            SessionManager::new(default_config(), test_root_secret(), ControlEpoch::new(1));
+        let mut mgr = default_manager();
+        let limit = mgr.config().max_sessions;
+        assert!(limit < 300);
 
-        // Test session exhaustion attack
-        let mut established_sessions = Vec::new();
-        for i in 0..300 {
-            // Try to exceed reasonable limits
-            let session_id = format!("exhaust-session-{}", i);
-            let handshake = format!("handshake-{}", i).into_bytes();
-
+        for i in 0..300usize {
+            let session_id = format!("exhaust-session-{i}");
             let result = mgr.create_session(
                 &session_id,
-                &handshake,
-                1000 + i,
-                &format!("exhaust-trace-{}", i),
+                format!("handshake-{i}").as_bytes(),
+                1000 + i as u64,
+                &format!("exhaust-trace-{i}"),
             );
-
-            match result {
-                Ok(()) => {
-                    established_sessions.push(session_id);
-                }
-                Err(SessionError::MaxSessionsReached { .. }) => {
-                    // Hit session limit, which is expected behavior
-                    break;
-                }
-                Err(other) => {
-                    panic!(
-                        "Unexpected error during session exhaustion test: {:?}",
-                        other
-                    );
-                }
+            if i < limit {
+                result.expect("session within capacity");
+            } else {
+                assert_eq!(result, Err(SessionError::MaxSessionsReached { limit }));
+                assert!(mgr.get_session(&session_id).is_none());
             }
         }
+        assert_eq!(mgr.active_session_count(), limit);
 
-        // Test rapid session creation/destruction cycles
+        // Release one slot so every cycle exercises both creation and teardown.
+        mgr.terminate_session("exhaust-session-1", 1500, "release-slot")
+            .unwrap();
         for rapid_cycle in 0..100 {
-            let rapid_session_id = format!("rapid-{}", rapid_cycle);
-            let rapid_handshake = format!("rapid-handshake-{}", rapid_cycle).into_bytes();
-
-            let rapid_result = mgr.create_session(
+            let rapid_session_id = format!("rapid-{rapid_cycle}");
+            mgr.create_session(
                 &rapid_session_id,
-                &rapid_handshake,
+                format!("rapid-handshake-{rapid_cycle}").as_bytes(),
                 2000 + rapid_cycle,
-                &format!("rapid-trace-{}", rapid_cycle),
-            );
-
-            match rapid_result {
-                Ok(()) => {
-                    // Immediately terminate to free up capacity
-                    let _ = mgr.terminate_session(
-                        &rapid_session_id,
-                        2100 + rapid_cycle,
-                        &format!("rapid-terminate-{}", rapid_cycle),
-                    );
-                }
-                Err(SessionError::MaxSessionsReached { .. }) => {
-                    // Resource exhaustion is expected under rapid cycling
-                    break;
-                }
-                Err(other) => {
-                    // Other errors during rapid cycling are acceptable
-                    break;
-                }
-            }
+                &format!("rapid-trace-{rapid_cycle}"),
+            )
+            .unwrap();
+            assert_eq!(mgr.active_session_count(), limit);
+            mgr.terminate_session(
+                &rapid_session_id,
+                2100 + rapid_cycle,
+                &format!("rapid-terminate-{rapid_cycle}"),
+            )
+            .unwrap();
+            assert_eq!(mgr.active_session_count(), limit - 1);
         }
 
-        // Test massive payload attacks on established sessions
-        if let Some(session_id) = established_sessions.first() {
-            let massive_payload = vec![0xAB; 1_000_000]; // 1MB payload
+        // Authenticate the full payload digest on a session that survived the churn.
+        let sid = "exhaust-session-0";
+        let hash = hex::encode(Sha256::digest(vec![0xAB; 1_000_000]));
+        let dir = MessageDirection::Receive;
+        let mac = sign_msg(&mgr, sid, dir, 0, &hash);
+        let message = mgr
+            .process_message(sid, dir, 0, &hash, &mac, 3000, "massive-payload-test")
+            .unwrap();
+        assert_eq!(message.payload_hash, hash);
+        assert_eq!(mgr.get_session(sid).unwrap().recv_seq, 1);
 
-            let massive_result = mgr.authenticate_message_valid_hmac(
-                session_id,
-                Direction::Receive,
-                &massive_payload,
-                3000,
-                "massive-payload-test",
-            );
-
-            // Should handle large payloads or reject gracefully
-            match massive_result {
-                Ok(_) => {
-                    // Large payload accepted - verify system remains responsive
-                }
-                Err(_) => {
-                    // Size-based rejection is acceptable
-                }
-            }
-        }
-
-        // Verify manager remains functional after resource attacks
         let recovery_session_id = "recovery-test";
-        let recovery_result =
-            mgr.create_session(recovery_session_id, b"recovery", 4000, "recovery-trace");
-
-        // Should either succeed (if capacity available) or fail cleanly
-        match recovery_result {
-            Ok(()) => {
-                // Recovery succeeded
-                let auth_result = mgr.authenticate_message_valid_hmac(
-                    recovery_session_id,
-                    Direction::Receive,
-                    b"recovery-message",
-                    4001,
-                    "recovery-message-trace",
-                );
-                assert!(
-                    auth_result.is_ok(),
-                    "System should remain functional after resource attacks"
-                );
-            }
-            Err(SessionError::MaxSessionsReached { .. }) => {
-                // Resource exhaustion is acceptable
-            }
-            Err(other) => {
-                panic!("Unexpected error during recovery test: {:?}", other);
-            }
-        }
+        mgr.create_session(recovery_session_id, b"recovery", 4000, "recovery-trace")
+            .unwrap();
+        let recovery = mgr
+            .authenticate_message_valid_hmac(
+                recovery_session_id,
+                Direction::Receive,
+                b"recovery-message",
+                4001,
+                "recovery-message-trace",
+            )
+            .unwrap();
+        assert_eq!(recovery.sequence, 0);
+        assert_eq!(mgr.active_session_count(), limit);
     }
 
     /// Negative test: Arithmetic overflow in sequence numbers and timestamps
@@ -5873,78 +5823,63 @@ mod session_auth_boundary_negative_tests {
                 &format!("exhaust-trace-{}", seq_test),
             );
 
-            match result {
-                Ok(_) => {
-                    // Sequence incremented successfully
-                }
-                Err(SessionError::SequenceExhausted { .. }) => {
-                    // Hit sequence limit, which is expected
-                    break;
-                }
-                Err(other) => {
-                    panic!(
-                        "Unexpected error during sequence exhaustion test: {:?}",
-                        other
-                    );
-                }
+            if seq_test < 3 {
+                assert_eq!(result.unwrap().sequence, u64::MAX - 2 + seq_test);
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    SessionError::SequenceExhausted {
+                        session_id: "overflow-session".into(),
+                        direction: MessageDirection::Receive,
+                    }
+                );
             }
         }
 
-        // Test timestamp overflow scenarios
-        let overflow_timestamps = vec![
-            u64::MAX - 1000,
-            u64::MAX,
-            0, // Minimum timestamp
-        ];
-
-        for (i, overflow_timestamp) in overflow_timestamps.iter().enumerate() {
-            let timestamp_session_id = format!("timestamp-{}", i);
-            let timestamp_result = mgr.create_session(
-                &timestamp_session_id,
+        // A message at the maximum timestamp must not expire a fresh session.
+        for timestamp in [u64::MAX - 1000, u64::MAX, 0] {
+            let sid = format!("timestamp-{timestamp}");
+            mgr.create_session(
+                &sid,
                 b"timestamp-handshake",
-                *overflow_timestamp,
-                &format!("timestamp-trace-{}", i),
-            );
-
-            // Should handle timestamp edge cases gracefully
-            match timestamp_result {
-                Ok(()) => {
-                    // Timestamp accepted, test message authentication
-                    let auth_result = mgr.authenticate_message_valid_hmac(
-                        &timestamp_session_id,
-                        Direction::Receive,
-                        b"timestamp-test",
-                        overflow_timestamp.saturating_add(1),
-                        &format!("timestamp-auth-{}", i),
-                    );
-                    // Message authentication may succeed or fail based on timestamp validation
-                }
-                Err(_) => {
-                    // Timestamp rejection is acceptable for edge cases
-                }
-            }
+                timestamp,
+                &format!("timestamp-trace-{timestamp}"),
+            )
+            .unwrap();
+            let now = timestamp.saturating_add(1);
+            let message = mgr
+                .authenticate_message_valid_hmac(
+                    &sid,
+                    Direction::Receive,
+                    b"timestamp-test",
+                    now,
+                    &format!("timestamp-auth-{timestamp}"),
+                )
+                .unwrap();
+            assert_eq!(message.sequence, 0);
+            let session = mgr.get_session(&sid).unwrap();
+            assert_eq!(session.established_at, timestamp);
+            assert_eq!(session.last_activity_at, now);
+            assert_eq!(session.recv_seq, 1);
         }
 
-        // Test epoch arithmetic overflow
-        let max_epoch = ControlEpoch::new(u64::from(u32::MAX));
-        let overflow_mgr_result = std::panic::catch_unwind(|| {
-            SessionManager::new(default_config(), test_root_secret(), max_epoch)
-        });
-
-        match overflow_mgr_result {
-            Ok(mut overflow_mgr) => {
-                // If construction succeeds with max epoch, test session creation
-                let max_epoch_result = overflow_mgr.create_session(
+        for epoch in [u64::from(u32::MAX), u64::MAX] {
+            let mut overflow_mgr = SessionManager::new(
+                default_config(),
+                test_root_secret(),
+                ControlEpoch::new(epoch),
+            );
+            overflow_mgr
+                .create_session(
                     "max-epoch-session",
                     b"max-epoch-handshake",
                     5000,
                     "max-epoch-trace",
-                );
-                // Should handle max epoch gracefully
-            }
-            Err(_) => {
-                // Panic with max epoch is acceptable
-            }
+                )
+                .unwrap();
+            let session = overflow_mgr.get_session("max-epoch-session").unwrap();
+            assert_eq!(session.epoch, epoch);
+            assert_eq!(session.state, SessionState::Active);
         }
     }
 
@@ -5955,64 +5890,51 @@ mod session_auth_boundary_negative_tests {
         mgr.create_session("replay-session", b"replay-handshake", 1000, "replay-setup")
             .unwrap();
 
-        let payload = b"replay-test-message";
+        let sid = "replay-session";
+        let dir = MessageDirection::Receive;
+        let first = mgr
+            .authenticate_message_valid_hmac(
+                sid,
+                Direction::Receive,
+                b"replay-test-message",
+                1100,
+                "first-message",
+            )
+            .unwrap();
+        assert_eq!(first.sequence, 0);
 
-        // Send legitimate message
-        let first_result = mgr.authenticate_message_valid_hmac(
-            "replay-session",
-            Direction::Receive,
-            payload,
-            1100,
-            "first-message",
-        );
-        assert!(first_result.is_ok(), "First message should succeed");
-
-        // Attempt replay attack with same sequence number
-        let replay_result = mgr.authenticate_message_valid_hmac(
-            "replay-session",
-            Direction::Receive,
-            payload,
-            1200,
-            "replay-attempt",
-        );
-
-        // Should be rejected due to sequence violation
-        match replay_result {
-            Ok(_) => {
-                // If accepted, verify sequence advanced properly
-                let session = mgr.get_session("replay-session").unwrap();
-                assert!(session.recv_seq > 1, "Sequence should have advanced");
-            }
-            Err(SessionError::SequenceViolation { .. }) => {
-                // Expected rejection
-            }
-            Err(other) => {
-                panic!("Unexpected error for replay attack: {:?}", other);
-            }
+        // Submit the original packet and a validly signed future packet without
+        // changing the receiver's expected sequence to match either one.
+        let future_hash = bridge_payload_hash(b"future-sequence-attack");
+        let future_mac = sign_msg(&mgr, sid, dir, 1001, &future_hash);
+        for (seq, hash, mac, now, trace) in [
+            (
+                0,
+                &first.payload_hash,
+                &first.verified_mac,
+                1200,
+                "replay-attempt",
+            ),
+            (1001, &future_hash, &future_mac, 1300, "future-sequence"),
+        ] {
+            let err = mgr
+                .process_message(sid, dir, seq, hash, mac, now, trace)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                SessionError::SequenceViolation {
+                    session_id: sid.into(),
+                    direction: dir,
+                    expected_min: 1,
+                    got: seq,
+                }
+            );
+            let session = mgr.get_session(sid).unwrap();
+            assert_eq!(session.recv_seq, 1);
+            assert_eq!(session.last_activity_at, 1100);
         }
 
-        // Test out-of-order sequence attack
-        let session = mgr.get_session_mut("replay-session").unwrap();
-        let current_seq = session.recv_seq;
-
-        // Try to send message with much higher sequence number
-        let future_seq_payload = b"future-sequence-attack";
-        session.recv_seq = current_seq.saturating_add(1000); // Jump far ahead
-
-        let future_result = mgr.authenticate_message_valid_hmac(
-            "replay-session",
-            Direction::Receive,
-            future_seq_payload,
-            1300,
-            "future-sequence",
-        );
-
-        // Reset sequence for further tests
-        let session_reset = mgr.get_session_mut("replay-session").unwrap();
-        session_reset.recv_seq = current_seq;
-
-        // Test sequence number wraparound scenarios
-        session_reset.recv_seq = u64::MAX - 5;
+        mgr.get_session_mut(sid).unwrap().recv_seq = u64::MAX - 5;
 
         for wraparound_test in 0..10 {
             let wraparound_result = mgr.authenticate_message_valid_hmac(
@@ -6023,23 +5945,23 @@ mod session_auth_boundary_negative_tests {
                 &format!("wraparound-trace-{}", wraparound_test),
             );
 
-            match wraparound_result {
-                Ok(_) => {
-                    // Wraparound handled
-                }
-                Err(SessionError::SequenceExhausted { .. }) => {
-                    // Hit sequence limit before wraparound
-                    break;
-                }
-                Err(SessionError::SequenceViolation { .. }) => {
-                    // Sequence violation detected
-                    break;
-                }
-                Err(other) => {
-                    panic!("Unexpected error during wraparound test: {:?}", other);
-                }
+            if wraparound_test < 6 {
+                let accepted = wraparound_result.unwrap();
+                assert_eq!(accepted.sequence, u64::MAX - 5 + wraparound_test);
+            } else {
+                assert_eq!(
+                    wraparound_result.unwrap_err(),
+                    SessionError::SequenceExhausted {
+                        session_id: sid.into(),
+                        direction: dir,
+                    }
+                );
             }
         }
+        let session = mgr.get_session(sid).unwrap();
+        assert_eq!(session.recv_seq, u64::MAX);
+        assert!(session.recv_seq_exhausted);
+        assert_eq!(session.last_activity_at, 1405);
     }
 
     /// Negative test: Concurrent session access and race conditions
@@ -6085,7 +6007,7 @@ mod session_auth_boundary_negative_tests {
                             &trace_id,
                         );
 
-                    thread_results.push((operation, result.is_ok()));
+                    thread_results.push(result.expect("concurrent receive").sequence);
 
                     // Occasionally try session operations
                     if operation % 10 == 0 {
@@ -6102,16 +6024,15 @@ mod session_auth_boundary_negative_tests {
                                     &format!("temp-trace-{}-{}", thread_id, operation),
                                 );
 
-                        if create_result.is_ok() {
-                            let _ =
-                                try_lock(&mgr_clone, "session auth concurrent session terminate")
-                                    .expect("session auth manager mutex should not be poisoned")
-                                    .terminate_session(
-                                        &session_id,
-                                        3100 + (thread_id * 100) + operation as u64,
-                                        &format!("temp-terminate-{}-{}", thread_id, operation),
-                                    );
-                        }
+                        create_result.expect("distinct temporary session");
+                        try_lock(&mgr_clone, "session auth concurrent session terminate")
+                            .expect("session auth manager mutex should not be poisoned")
+                            .terminate_session(
+                                &session_id,
+                                3100 + (thread_id * 100) + operation as u64,
+                                &format!("temp-terminate-{}-{}", thread_id, operation),
+                            )
+                            .unwrap();
                     }
                 }
                 thread_results
@@ -6124,28 +6045,17 @@ mod session_auth_boundary_negative_tests {
         for handle in handles {
             all_results.extend(handle.join().unwrap());
         }
+        all_results.sort_unstable();
+        assert_eq!(all_results, (0..100u64).collect::<Vec<_>>());
 
         // Verify session remains in consistent state after concurrent access
         let final_mgr = try_lock(&mgr, "session auth final consistency check")
             .expect("session auth manager mutex should not be poisoned");
-        let session_result = final_mgr.get_session("concurrent-session");
-
-        assert!(
-            session_result.is_some(),
-            "Session should remain accessible after concurrent operations"
-        );
-
-        if let Some(session) = session_result {
-            // Verify session state is consistent
-            assert!(session.recv_seq >= 0, "Sequence number should be valid");
-            assert!(
-                matches!(
-                    session.state,
-                    SessionState::Active | SessionState::Terminated | SessionState::Expired
-                ),
-                "Session should be in valid state"
-            );
-        }
+        let session = final_mgr.get_session("concurrent-session").unwrap();
+        assert_eq!(final_mgr.active_session_count(), 1);
+        assert_eq!(session.state, SessionState::Active);
+        assert_eq!(session.recv_seq, 100);
+        assert_eq!(session.send_seq, 0);
     }
 
     /// Negative test: Memory exhaustion through massive session metadata
@@ -6153,30 +6063,41 @@ mod session_auth_boundary_negative_tests {
     fn negative_memory_exhaustion_session_metadata() {
         let mut mgr = malicious_manager();
 
-        // Test extremely large handshake transcripts
-        let massive_handshake = vec![0xCC; 100_000]; // 100KB handshake
+        // Put the large identity in the signed transcript itself. The test
+        // create_session helper only distinguishes empty and nonempty inputs.
+        let client = "c".repeat(100_000);
         let huge_session_id = "s".repeat(50_000); // 50KB session ID
         let huge_trace_id = "t".repeat(50_000); // 50KB trace ID
 
-        let massive_result =
-            mgr.create_session(&huge_session_id, &massive_handshake, 1000, &huge_trace_id);
+        let mac = sign_handshake(
+            &huge_session_id,
+            &client,
+            "server",
+            "enc-key",
+            "sign-key",
+            test_epoch(),
+            1000,
+            &test_root_secret(),
+        );
+        let massive_result = mgr.establish_session(
+            huge_session_id.clone(),
+            client,
+            "server".into(),
+            "enc-key".into(),
+            "sign-key".into(),
+            1000,
+            huge_trace_id,
+            mac,
+        );
 
-        match massive_result {
-            Ok(()) => {
-                // If accepted, verify system remains functional
-                let auth_result = mgr.authenticate_message_valid_hmac(
-                    &huge_session_id,
-                    Direction::Receive,
-                    b"massive-test",
-                    1100,
-                    "massive-auth-trace",
-                );
-                // Should work or fail gracefully
-            }
-            Err(_) => {
-                // Size-based rejection is acceptable
-            }
-        }
+        let overlong = SessionError::InvalidSessionId {
+            reason: "session_id exceeds maximum length",
+        };
+        assert_eq!(massive_result.unwrap_err(), overlong);
+        assert!(mgr.get_session(&huge_session_id).is_none());
+        let rejected = mgr.events().last().unwrap();
+        assert_eq!(rejected.event_code, event_codes::SCC_MESSAGE_REJECTED);
+        assert_eq!(rejected.session_id, "[INVALID]");
 
         // Test rapid session creation with large metadata
         for metadata_cycle in 0..100 {
@@ -6192,83 +6113,84 @@ mod session_auth_boundary_negative_tests {
                 &large_trace,
             );
 
-            match result {
-                Ok(()) => {
-                    // Created successfully, test one message
-                    let _ = mgr.authenticate_message_valid_hmac(
-                        &large_session_id,
-                        Direction::Receive,
-                        b"metadata-test",
-                        2100 + metadata_cycle,
-                        "metadata-msg",
-                    );
-                }
-                Err(SessionError::MaxSessionsReached { .. }) => {
-                    // Hit capacity limit
-                    break;
-                }
-                Err(_) => {
-                    // Other rejection is acceptable
-                    break;
-                }
-            }
+            assert_eq!(result.unwrap_err(), overlong);
         }
+        assert!(mgr.session_ids().is_empty());
 
-        // Verify manager remains functional after metadata stress test
-        let recovery_result =
-            mgr.create_session("metadata-recovery", b"recovery", 3000, "recovery");
-        // Should either succeed or fail cleanly
-        assert!(
-            recovery_result.is_ok()
-                || matches!(
-                    recovery_result,
-                    Err(SessionError::MaxSessionsReached { .. })
-                )
-        );
+        // A maximum-length valid ID can still establish and authenticate.
+        let valid_id = "s".repeat(MAX_SESSION_ID_BYTES);
+        mgr.create_session(&valid_id, b"recovery", 3000, "recovery")
+            .unwrap();
+        let accepted = mgr
+            .authenticate_message_valid_hmac(
+                &valid_id,
+                Direction::Receive,
+                b"metadata-test",
+                3001,
+                "metadata-msg",
+            )
+            .unwrap();
+        assert_eq!(accepted.session_id, valid_id);
+        assert_eq!(accepted.sequence, 0);
+        assert_eq!(mgr.active_session_count(), 1);
     }
 
     /// Negative test: Key derivation manipulation and cryptographic attacks
     #[test]
     fn negative_key_derivation_cryptographic_attacks() {
-        // Test with weak/edge-case root secrets
-        let weak_secrets = vec![
-            vec![0x00; 32],    // All zeros
-            vec![0xFF; 32],    // All ones
-            vec![0xAA; 32],    // Repeating pattern
-            (0..32).collect(), // Sequential bytes
+        let weak_secrets = [
+            [0x00; 32],
+            [0xFF; 32],
+            [0xAA; 32],
+            std::array::from_fn(|i| i as u8),
         ];
 
-        for (i, weak_secret) in weak_secrets.iter().enumerate() {
-            let weak_root = RootSecret::from_bytes(
-                <[u8; 32]>::try_from(weak_secret.as_slice()).expect("weak secret is 32 bytes"),
-            );
+        for (i, weak_secret) in weak_secrets.into_iter().enumerate() {
+            let weak_root = RootSecret::from_bytes(weak_secret);
             let mut weak_mgr =
                 SessionManager::new(default_config(), weak_root, ControlEpoch::new(1));
 
-            let session_id = format!("weak-secret-{}", i);
-            let result = weak_mgr.create_session(
+            let session_id = format!("weak-secret-{i}");
+            weak_mgr
+                .create_session(
+                    &session_id,
+                    b"weak-test",
+                    1000 + i as u64,
+                    &format!("weak-trace-{i}"),
+                )
+                .unwrap();
+            // Even these roots must reject a MAC from a different root without
+            // consuming the expected sequence.
+            let payload = b"weak-secret-test";
+            let foreign_mac = sign_session_message(
                 &session_id,
-                b"weak-test",
-                1000 + i as u64,
-                &format!("weak-trace-{}", i),
+                MessageDirection::Receive,
+                0,
+                &bridge_payload_hash(payload),
+                test_epoch(),
+                &weak_mgr.get_session(&session_id).unwrap().handshake_mac,
+                &RootSecret::from_bytes([0x55; 32]),
             );
-
-            match result {
-                Ok(()) => {
-                    // If session creation succeeds, test authentication
-                    let auth_result = weak_mgr.authenticate_message_valid_hmac(
-                        &session_id,
-                        Direction::Receive,
-                        b"weak-secret-test",
-                        1100 + i as u64,
-                        &format!("weak-auth-{}", i),
-                    );
-                    // Should produce deterministic but secure results
-                }
-                Err(_) => {
-                    // Rejection of weak secrets is acceptable
-                }
-            }
+            let rejected = weak_mgr.authenticate_message(
+                &session_id,
+                Direction::Receive,
+                payload,
+                &foreign_mac,
+                1050 + i as u64,
+                "foreign-root",
+            );
+            assert!(matches!(rejected, Err(SessionError::AuthFailed { .. })));
+            let accepted = weak_mgr
+                .authenticate_message_valid_hmac(
+                    &session_id,
+                    Direction::Receive,
+                    payload,
+                    1100 + i as u64,
+                    &format!("weak-auth-{i}"),
+                )
+                .unwrap();
+            assert_eq!(accepted.sequence, 0);
+            assert_eq!(weak_mgr.get_session(&session_id).unwrap().recv_seq, 1);
         }
 
         // Test epoch manipulation for key confusion
@@ -6277,7 +6199,7 @@ mod session_auth_boundary_negative_tests {
         let epoch_2 = ControlEpoch::new(2);
 
         let mut mgr_1 = SessionManager::new(default_config(), root_secret.clone(), epoch_1);
-        let mut mgr_2 = SessionManager::new(default_config(), root_secret, epoch_2);
+        let mgr_2 = SessionManager::new(default_config(), root_secret, epoch_2);
 
         // Create session in epoch 1
         mgr_1
@@ -6291,23 +6213,56 @@ mod session_auth_boundary_negative_tests {
             "Cross-epoch session access should fail"
         );
 
-        // Test with extremely high epoch numbers
-        let max_epoch = ControlEpoch::new(u64::from(u32::MAX));
-        let max_epoch_mgr_result = std::panic::catch_unwind(|| {
-            SessionManager::new(default_config(), test_root_secret(), max_epoch)
-        });
+        // The same transcript signed with epoch 2 must fail in epoch 1.
+        let dir = MessageDirection::Receive;
+        let wrong_epoch_mac = sign_session_message(
+            "epoch-test",
+            dir,
+            0,
+            "payload",
+            mgr_2.epoch,
+            &mgr_1.get_session("epoch-test").unwrap().handshake_mac,
+            &mgr_2.root_secret,
+        );
+        let cross_epoch = mgr_1.process_message(
+            "epoch-test",
+            dir,
+            0,
+            "payload",
+            &wrong_epoch_mac,
+            1100,
+            "epoch-2",
+        );
+        assert!(matches!(cross_epoch, Err(SessionError::AuthFailed { .. })));
+        assert_eq!(mgr_1.get_session("epoch-test").unwrap().recv_seq, 0);
 
-        // Should either work or panic cleanly
-        match max_epoch_mgr_result {
-            Ok(mut max_mgr) => {
-                let max_result =
-                    max_mgr.create_session("max-epoch", b"max-handshake", 2000, "max-trace");
-                // Should handle maximum epoch values
-            }
-            Err(_) => {
-                // Panic with extreme epoch values is acceptable
-            }
-        }
+        // Equal low 32 bits must not collapse distinct epochs onto a single key.
+        let mut max_mgr = SessionManager::new(
+            default_config(),
+            test_root_secret(),
+            ControlEpoch::new(u64::MAX),
+        );
+        max_mgr
+            .create_session("max-epoch", b"max-handshake", 2000, "max-trace")
+            .unwrap();
+        let low_epoch = ControlEpoch::new(u64::from(u32::MAX));
+        let low_mac = sign_session_message(
+            "max-epoch",
+            dir,
+            0,
+            "payload",
+            low_epoch,
+            &max_mgr.get_session("max-epoch").unwrap().handshake_mac,
+            &test_root_secret(),
+        );
+        let truncated =
+            max_mgr.process_message("max-epoch", dir, 0, "payload", &low_mac, 2001, "truncated");
+        assert!(matches!(truncated, Err(SessionError::AuthFailed { .. })));
+        let max_mac = sign_msg(&max_mgr, "max-epoch", dir, 0, "payload");
+        let accepted = max_mgr
+            .process_message("max-epoch", dir, 0, "payload", &max_mac, 2002, "full")
+            .unwrap();
+        assert_eq!(accepted.sequence, 0);
 
         // Test domain separation in key derivation
         let domain_root = test_root_secret();

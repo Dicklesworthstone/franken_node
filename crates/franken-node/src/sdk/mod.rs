@@ -806,7 +806,7 @@ mod tests {
     #[test]
     fn negative_capsule_format_version_with_floating_point_precision_edge_cases() {
         // Test version handling near floating-point precision boundaries
-        let mut capsule = valid_capsule();
+        let capsule = valid_capsule();
 
         // Test versions at u32 boundaries (format_version is u32; exercise precision/overflow edges)
         let edge_versions = [

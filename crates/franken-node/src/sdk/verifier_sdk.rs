@@ -2967,7 +2967,7 @@ mod tests {
         let sdk = test_sdk();
 
         // Create reports with carefully crafted inconsistencies
-        let mut report1 = sdk
+        let report1 = sdk
             .verify_artifact(&valid_request())
             .expect("should verify");
         let mut report2 = sdk
@@ -5481,70 +5481,39 @@ mod verifier_sdk_boundary_negative_tests {
             },
         ];
 
-        for (version_idx, attack_capsule) in version_attack_capsules.into_iter().enumerate() {
-            let verify_result = sdk.verify_capsule(&attack_capsule);
+        for attack_capsule in version_attack_capsules {
+            let version = attack_capsule.format_version;
+            let report = sdk
+                .verify_capsule(&attack_capsule)
+                .expect("an unsupported version must produce a rejection report");
+            let failures = ["format_version_valid", "replay_deterministic_match"];
+            assert_eq!(failed_checks(&report), failures);
+            assert_eq!(
+                report.verdict,
+                VerifyVerdict::Fail(failures.map(String::from).to_vec())
+            );
+            let version_check = report
+                .evidence
+                .iter()
+                .find(|entry| entry.check_name == "format_version_valid")
+                .expect("format evidence");
+            assert_eq!(version_check.detail, format!("format_version={version}"));
+            let replay_check = report
+                .evidence
+                .iter()
+                .find(|entry| entry.check_name == "replay_deterministic_match")
+                .expect("replay evidence");
+            assert_eq!(
+                replay_check.detail,
+                format!(
+                    "unsupported format_version={version} (supported={MIN_FORMAT_VERSION}..={CURRENT_FORMAT_VERSION})"
+                )
+            );
 
-            match verify_result {
-                Ok(capsule_report) => {
-                    // If verification succeeds, should handle version appropriately
-                    assert!(!capsule_report.evidence.is_empty());
-
-                    // Evidence should mention version handling for extreme versions
-                    if attack_capsule.format_version == 0 || attack_capsule.format_version > 100 {
-                        let evidence_mentions_version = capsule_report.evidence.iter().any(|e| {
-                            e.detail.contains("version")
-                                || e.detail.contains("format")
-                                || e.detail.contains("unsupported")
-                        });
-
-                        assert!(
-                            evidence_mentions_version
-                                || matches!(capsule_report.verdict, VerifyVerdict::Fail(_)),
-                            "Should handle extreme version {}: {:?}",
-                            attack_capsule.format_version,
-                            capsule_report.evidence
-                        );
-                    }
-
-                    // Test serialization/deserialization with version attacks
-                    let serialized = serde_json::to_string(&capsule_report);
-                    match serialized {
-                        Ok(json_str) => {
-                            let deserialized: Result<VerificationReport, _> =
-                                serde_json::from_str(&json_str);
-                            match deserialized {
-                                Ok(_) => {
-                                    // Should handle extreme versions in serialization
-                                }
-                                Err(_) => {
-                                    // Extreme versions may cause serialization issues
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            // Extreme versions may prevent serialization
-                        }
-                    }
-                }
-                Err(err) => {
-                    // Extreme versions may be rejected
-                    match err {
-                        SdkError::MalformedCapsule(msg) => {
-                            // Expected for unsupported versions
-                            assert!(
-                                msg.contains("version")
-                                    || msg.contains("format")
-                                    || msg.contains("unsupported"),
-                                "Version error should mention version issue: {}",
-                                msg
-                            );
-                        }
-                        _ => {
-                            // Other capsule verification errors are acceptable
-                        }
-                    }
-                }
-            }
+            let json = serde_json::to_string(&report).expect("serialize rejection report");
+            let parsed: VerificationReport =
+                serde_json::from_str(&json).expect("deserialize rejection report");
+            assert_eq!(parsed, report);
         }
 
         // Test schema injection attacks
@@ -8184,7 +8153,6 @@ mod verifier_sdk_comprehensive_attack_vector_tests {
         }
 
         // Test: Concurrent error handling
-        use crate::security::constant_time;
         use std::sync::{Arc, Mutex};
         use std::thread;
 

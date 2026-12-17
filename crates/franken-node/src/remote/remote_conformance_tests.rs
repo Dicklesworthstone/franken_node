@@ -14,7 +14,6 @@ mod tests {
         computation_registry::*, eviction_saga::*, idempotency::*, idempotency_store::*,
         remote_bulkhead::*, virtual_transport_faults::*,
     };
-    use crate::security::constant_time;
     use crate::{
         capacity_defaults::aliases::{MAX_LATENCY_SAMPLES, MAX_SAGAS},
         config::RemoteConfig,
@@ -23,8 +22,7 @@ mod tests {
             remote_cap::{CapabilityGate, CapabilityProvider, RemoteOperation, RemoteScope},
         },
     };
-    use serde_json::Value;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     // ── Virtual Transport Faults Edge Cases ─────────────────────────────────────
 
@@ -130,10 +128,18 @@ mod tests {
         // Should validate correctly
         assert!(config.validate().is_ok());
 
-        // Generate schedule - should not panic with very small probabilities
-        let schedule = FaultSchedule::from_seed(42, &config, 10000)
+        // Only roll zero falls below MIN_POSITIVE. The first 10,000
+        // xorshift64 values for seed 42 are all nonzero modulo 10,000.
+        let schedule = FaultSchedule::from_seed(42, &config, 10_000)
             .expect("valid tiny-probability config must build a schedule");
-        assert!(schedule.faults.len() >= 0); // May be 0 due to tiny probabilities
+        assert_eq!(schedule.total_messages, 10_000);
+        assert!(schedule.faults.is_empty());
+
+        // Seed 2225 starts with 2,370,970,060,000, an exact zero roll.
+        let boundary = FaultSchedule::from_seed(2225, &config, 1).expect("one message");
+        assert_eq!(boundary.faults.len(), 1);
+        assert_eq!(boundary.faults[0].message_index, 0);
+        assert_eq!(boundary.faults[0].fault, FaultClass::Drop);
     }
 
     // ── Idempotency Key Derivation Edge Cases ───────────────────────────────────
@@ -733,16 +739,17 @@ mod tests {
             "a",                   // Single character
             "req-123",             // Normal ID
             "测试-request",        // Unicode
-            "request with spaces", // Internal spaces (should be valid)
-            " leading-space",      // Leading space should be invalid
-            "trailing-space ",     // Trailing space should be invalid
+            "request with spaces", // Internal spaces
         ];
 
-        // Only the internal spaces one should succeed
-        let permit = bulkhead
-            .acquire(RemoteCapLookup::Granted, "request with spaces", 1000)
-            .unwrap();
-        bulkhead.release(permit, 1001).unwrap();
+        for id in valid_ids {
+            let permit = bulkhead
+                .acquire(RemoteCapLookup::Granted, id, 1000)
+                .expect("valid request ID must receive a permit");
+            assert_eq!(bulkhead.current_in_flight(), 1);
+            bulkhead.release(permit, 1001).expect("release permit");
+            assert_eq!(bulkhead.current_in_flight(), 0);
+        }
 
         // The ones with leading/trailing spaces should fail
         for &id in &[" leading-space", "trailing-space "] {
@@ -867,13 +874,23 @@ mod tests {
         // Idempotency store payload hash
         let ids_hash = hash_payload(payload);
 
-        // Virtual transport fault payload hash
+        // Independent SHA-256 vectors use little-endian u64 length prefixes.
+        // The idempotency digest covers the payload under idempotency_payload_v1.
+        assert_eq!(
+            ids_hash,
+            "98e8f81638bf7c1528c72671a8185dc16be46457e2209d806a12173f7b090e60"
+        );
+
+        // The campaign commits to an empty fault list and one delivered
+        // payload digest for "vtf-msg-1" under the transport domains.
         let mut harness = VirtualTransportFaultHarness::new(42);
-        let vtf_hash = {
-            let test_result = harness.run_campaign("test", &no_faults(), 1, "test");
-            // Extract hash from content_hash calculation
-            test_result.content_hash
-        };
+        let campaign = harness.run_campaign("test", &no_faults(), 1, "test");
+        assert_eq!(campaign.total_messages, 1);
+        assert_eq!(campaign.total_faults, 0);
+        assert_eq!(
+            campaign.content_hash,
+            "5d75b42800392300d729a4d21387700ee839cad7bbc01359b06e826062e4cf98"
+        );
 
         // Both should be deterministic and consistent
         let ids_hash_2 = hash_payload(payload);

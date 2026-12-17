@@ -6,9 +6,9 @@ mod metamorphic_tests;
 #[cfg(test)]
 mod tests {
     use super::proof_carrying_decode::{
-        AlgorithmId, Attestation, DecodeResult, Fragment, ProofAuditEvent,
-        ProofCarryingDecodeError, ProofCarryingDecoder, ProofMode, ProofVerificationApi,
-        REPAIR_PROOF_INVALID, RepairProof, VerificationResult,
+        AlgorithmId, DecodeResult, Fragment, ProofAuditEvent, ProofCarryingDecodeError,
+        ProofCarryingDecoder, ProofMode, ProofVerificationApi, REPAIR_PROOF_INVALID, RepairProof,
+        VerificationResult,
     };
 
     fn fragments() -> Vec<Fragment> {
@@ -2004,7 +2004,7 @@ mod tests {
     /// Test proof verification timing consistency and side-channel resistance
     #[test]
     fn test_proof_verification_timing_consistency() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let (fragments, proof) = valid_proof();
         let fragment_digests = fragment_digests(&fragments);
@@ -3035,20 +3035,14 @@ mod tests {
             "Final audit log should be at capacity"
         );
 
-        // Should contain most recent successful operations
-        let recent_object_ids: Vec<_> = final_audit
-            .iter()
-            .map(|entry| entry.object_id.as_str())
-            .collect();
-
-        // At least some of the last operations should be present
-        let last_expected_id = format!("rapid_audit_test_{:04}", 199);
-        assert!(
-            recent_object_ids
-                .iter()
-                .any(|id| id.contains("rapid_audit_test")),
-            "Audit log should contain recent operations"
-        );
+        assert_eq!(successful_operations, 200);
+        // Overflow must evict the oldest entries and preserve append order.
+        for (i, entry) in (100..200).zip(final_audit) {
+            assert_eq!(entry.object_id, format!("rapid_audit_test_{i:04}"));
+            assert_eq!(entry.trace_id, format!("rapid_trace_{i:04}"));
+            assert_eq!(entry.event_code, "REPAIR_PROOF_EMITTED");
+            assert_eq!(entry.proof_hash, ORIGINAL_OUTPUT);
+        }
 
         // Test 2: Operations with extreme data that might corrupt audit entries
         let long_object_id = "x".repeat(100000);
@@ -3223,7 +3217,7 @@ mod tests {
         // with hash collisions to poison repair operations and bypass integrity checks
 
         let mut decoder = decoder();
-        let mut verifier_api = verifier("repair-secret");
+        let verifier_api = verifier("repair-secret");
 
         // Create base legitimate fragments
         let legitimate_fragments = vec![
@@ -3410,7 +3404,7 @@ mod tests {
         // signatures to create valid-appearing proofs without access to signing key
 
         let mut decoder = decoder();
-        let mut verifier_api = verifier("repair-secret");
+        let verifier_api = verifier("repair-secret");
 
         // Generate base legitimate proof
         let fragments = fragments();
@@ -3426,12 +3420,15 @@ mod tests {
             .expect("Base decode should succeed");
 
         let base_proof = legitimate_result.proof.expect("Should have proof");
-        let base_verification = verifier_api.verify(
-            &base_proof,
-            &base_proof.input_fragment_hashes,
-            &base_proof.output_hash,
-        );
-        assert!(base_verification.is_valid(), "Base proof should be valid");
+        let originals = original_digests();
+        let verify = |proof: &RepairProof| verifier_api.verify(proof, &originals, ORIGINAL_OUTPUT);
+        assert_eq!(verify(&base_proof), VerificationResult::Valid);
+        // Python hashlib over the v3 signed fields for this object and trace.
+        let signature = "6abfe1c85baffef47d4bf6e0e4aea439716b403f38c7c95324a44bf52b0b2a22";
+        assert!(crate::security::constant_time::ct_eq(
+            &base_proof.attestation.signature,
+            signature
+        ));
 
         // Attempt various signature malleability attacks
         let malleability_attacks = [
@@ -3537,69 +3534,36 @@ mod tests {
             ),
         ];
 
+        let mut unchanged = 0;
         for (attack_idx, (malicious_signature, attack_description)) in
             malleability_attacks.iter().enumerate()
         {
-            println!("Testing {}: {}", attack_idx, attack_description);
-
-            // Create malicious proof with manipulated signature
-            let malicious_proof = RepairProof {
-                proof_id: base_proof.proof_id.clone(),
-                object_id: format!("malleability_attack_{}", attack_idx),
-                input_fragment_hashes: base_proof.input_fragment_hashes.clone(),
-                algorithm_id: base_proof.algorithm_id.clone(),
-                output_hash: base_proof.output_hash.clone(),
-                fragment_count: base_proof.fragment_count,
-                timestamp_epoch_secs: base_proof.timestamp_epoch_secs,
-                trace_id: format!("malleability_trace_{}", attack_idx),
-                attestation: Attestation {
-                    signer_id: base_proof.attestation.signer_id.clone(),
-                    signature: malicious_signature.clone(),
-                    payload_hash: base_proof.attestation.payload_hash.clone(),
-                },
+            // First isolate the signature. Lowercasing and stripping absent
+            // padding both preserve the canonical lowercase hex spelling.
+            let mut changed = base_proof.clone();
+            changed
+                .attestation
+                .signature
+                .clone_from(malicious_signature);
+            let original = crate::security::constant_time::ct_eq(malicious_signature, signature);
+            let expected = if original {
+                unchanged += 1;
+                VerificationResult::Valid
+            } else {
+                VerificationResult::InvalidSignature
             };
+            assert_eq!(verify(&changed), expected, "{attack_description}");
 
-            // Test malicious proof verification
-            let malicious_verification = verifier_api.verify(
-                &malicious_proof,
-                &malicious_proof.input_fragment_hashes,
-                &malicious_proof.output_hash,
+            changed.object_id = format!("malleability_attack_{attack_idx}");
+            changed.trace_id = format!("malleability_trace_{attack_idx}");
+            assert_eq!(
+                verify(&changed),
+                VerificationResult::InvalidSignature,
+                "relabelled object and trace with {attack_description}"
             );
-
-            // Verify malleability attack is detected and rejected
-            assert!(
-                !malicious_verification.is_valid(),
-                "Attack {}: Malleability attack should be rejected: {}",
-                attack_idx,
-                attack_description
-            );
-
-            match malicious_verification {
-                VerificationResult::InvalidSignature => {
-                    // Expected behavior for signature attacks
-                }
-                // NOTE(bd-yom8c): VerificationResult::ProofFormatError was removed from the
-                // API; a tampered signature now always surfaces as InvalidSignature, so any
-                // other result is an unexpected (non-rejecting) outcome.
-                _ => assert!(
-                    false,
-                    "Attack {}: Unexpected verification result for malleability attack",
-                    attack_idx
-                ),
-            }
-
-            // Test that malicious proof doesn't affect subsequent legitimate operations
-            let post_attack_verification = verifier_api.verify(
-                &base_proof,
-                &base_proof.input_fragment_hashes,
-                &base_proof.output_hash,
-            );
-            assert!(
-                post_attack_verification.is_valid(),
-                "Attack {}: Base proof should remain valid after malleability attack",
-                attack_idx
-            );
+            assert_eq!(verify(&base_proof), VerificationResult::Valid);
         }
+        assert_eq!(unchanged, 2);
 
         // Test signature substitution attacks (using signatures from other contexts)
         let different_fragments = vec![Fragment {
@@ -3620,32 +3584,12 @@ mod tests {
 
         let different_proof = different_result.proof.expect("Should have different proof");
 
-        // Attempt signature substitution
-        let substitution_proof = RepairProof {
-            proof_id: base_proof.proof_id.clone(),
-            object_id: "signature_substitution_attack".to_string(),
-            input_fragment_hashes: base_proof.input_fragment_hashes.clone(),
-            algorithm_id: base_proof.algorithm_id.clone(),
-            output_hash: base_proof.output_hash.clone(),
-            fragment_count: base_proof.fragment_count,
-            timestamp_epoch_secs: base_proof.timestamp_epoch_secs,
-            trace_id: "substitution_trace".to_string(),
-            attestation: Attestation {
-                signer_id: base_proof.attestation.signer_id.clone(),
-                signature: different_proof.attestation.signature, // Wrong signature
-                payload_hash: base_proof.attestation.payload_hash.clone(),
-            },
-        };
-
-        let substitution_verification = verifier_api.verify(
-            &substitution_proof,
-            &substitution_proof.input_fragment_hashes,
-            &substitution_proof.output_hash,
-        );
-        assert!(
-            !substitution_verification.is_valid(),
-            "Signature substitution attack should be rejected"
-        );
+        let mut substituted = base_proof.clone();
+        substituted.attestation.signature = different_proof.attestation.signature;
+        assert_eq!(verify(&substituted), VerificationResult::InvalidSignature);
+        substituted.object_id = "signature_substitution_attack".to_owned();
+        substituted.trace_id = "substitution_trace".to_owned();
+        assert_eq!(verify(&substituted), VerificationResult::InvalidSignature);
     }
 
     #[test]
@@ -3815,13 +3759,12 @@ mod tests {
         // Test timing correlation attacks where attacker analyzes decode timing
         // patterns to infer information about fragment contents or system state
 
-        use crate::security::constant_time;
         use std::time::{Duration, Instant};
 
         let mut decoder = decoder();
         // Verifier must share the decoder's signing secret ("repair-secret" from `decoder()`)
         // so legitimately generated proofs verify as valid under the current verify() API.
-        let mut verifier_api = verifier("repair-secret");
+        let verifier_api = verifier("repair-secret");
 
         // Create baseline timing measurements
         let baseline_fragments = fragments();

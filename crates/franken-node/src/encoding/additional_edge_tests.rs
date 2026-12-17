@@ -35,7 +35,7 @@ mod additional_encoding_edge_tests {
     #[test]
     fn test_ct_eq_with_near_identical_inputs() {
         // Test timing attack protection with inputs that differ by single bits
-        let mut base = [0x42u8; 32];
+        let base = [0x42u8; 32];
         let mut modified = base;
 
         // Test each bit position to ensure constant-time behavior
@@ -202,7 +202,7 @@ mod additional_encoding_edge_tests {
     #[test]
     fn test_hash_collision_resistance() {
         // Test that similar content hashes produce different seeds
-        let mut hash1_data = [0x42u8; 32];
+        let hash1_data = [0x42u8; 32];
         let mut hash2_data = hash1_data;
         hash2_data[31] ^= 1; // Flip one bit in last byte
 
