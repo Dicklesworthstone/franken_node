@@ -774,6 +774,75 @@ def test_commonjs_jobs_wait_for_require_and_stop_on_first_failure(native_project
         assert receipt.get("native_module_graph") is None
 
 
+@pytest.mark.parametrize("frozen", [False, True], ids=["disk", "frozen"])
+@pytest.mark.parametrize("failure", [None, "module", "microtask", "tick"])
+def test_dynamic_import_delivers_jobs_before_ticks(native_project, frozen, failure):
+    operator, owner, invoke = native_project
+    guest = operator / "invoices"
+    guest.mkdir()
+    (guest / "package.json").write_text('{"name":"invoices","type":"commonjs"}\n')
+    (guest / "rates.mjs").write_text("""
+        export const total = 42;
+        const failure = %s;
+        process.nextTick(() => {
+            console.log("publish");
+            if (failure === "tick") throw new Error("publication failed");
+        });
+        queueMicrotask(() => {
+            console.log("price");
+            if (failure === "microtask") throw new Error("pricing failed");
+        });
+        await Promise.resolve();
+        if (failure === "module") throw new Error("rate expired");
+    """ % json.dumps(failure))
+    entry = guest / "index.cjs"
+    entry.write_text("""
+        process.nextTick(() => console.log("open"));
+        import("./rates.mjs").then(
+            rates => console.log("invoice", rates.total),
+            error => console.log("refused", error.message)
+        );
+        Promise.resolve().then(() => console.log("read"));
+    """)
+    fatal = {"microtask": "pricing failed", "tick": "publication failed"}.get(failure)
+    expected = "open\nread\nprice\n"
+    if failure != "microtask":
+        expected += "refused rate expired\n" if failure == "module" else "invoice 42\n"
+        expected += "publish\n"
+    node = subprocess.run(
+        ["node", entry.name], cwd=guest, text=True, capture_output=True,
+        env=cli_environment(owner, operator.parent), timeout=15,
+    )
+    assert node.returncode == int(fatal is not None), node.stderr
+    assert node.stdout == expected
+    if fatal:
+        assert fatal in node.stderr
+
+    graph = invoke("verify", "source-graph", guest.name, entry.name)
+    assert [(edge["kind"], edge["specifier"]) for edge in graph["edges"]] == [
+        ("dynamic_import", "./rates.mjs")
+    ]
+    options = ("--frozen-modules", "--frozen-module-graph-hash", graph["input_hash"]) if frozen else ()
+    run = invoke(
+        "run", entry.relative_to(operator), "--config", "franken_node.toml",
+        "--runtime", "franken-engine", "--policy", "balanced", *options,
+        expected=fatal is None,
+        config={"FRANKEN_NODE_RUNTIME_FROZEN_MODULES": str(frozen).lower()},
+    )
+    assert run["dispatch"]["used_fallback_runtime"] is False
+    assert run["dispatch"]["captured_output"]["stdout"] == node.stdout
+    receipt = json.loads(Path(run["receipt_path"]).read_bytes())
+    assert receipt == run["receipt"]
+    assert receipt["exit_code"] == node.returncode
+    if fatal:
+        assert fatal in receipt["execution_failure"]
+        assert run["dispatch"].get("engine_decision") is None
+    elif frozen:
+        assert receipt["native_module_graph"]["graph_input_hash"] == graph["input_hash"]
+    else:
+        assert receipt.get("native_module_graph") is None
+
+
 def invoice_application(project, invoke):
     package = project / "node_modules/price-book"
     package.mkdir(parents=True)
