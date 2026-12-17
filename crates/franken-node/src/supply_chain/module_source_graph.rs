@@ -3686,6 +3686,64 @@ fn recover_javascript_tokens(
             })
     }
 
+    fn following_array_assignment(declaration: Node<'_>) -> Option<Node<'_>> {
+        declaration
+            .next_named_sibling()
+            .filter(|s| s.kind() == "expression_statement")
+            .and_then(|s| s.named_child(0))
+            .filter(|expr| expr.kind() == "assignment_expression")
+            .and_then(|expr| expr.child_by_field_name("left"))
+            .filter(|left| left.kind() == "array_pattern")
+    }
+
+    fn declaration_boundary<'tree>(
+        keyword: Node<'tree>,
+        name: Node<'tree>,
+        token: Node<'tree>,
+    ) -> Option<Node<'tree>> {
+        let declaration = keyword.parent()?;
+        if !matches!(
+            declaration.kind(),
+            "lexical_declaration" | "variable_declaration"
+        ) || !matches!(
+            declaration.parent()?.kind(),
+            "program" | "statement_block" | "switch_case" | "switch_default"
+        ) {
+            return None;
+        }
+        let parent = name.parent()?;
+        if parent.parent() != Some(declaration) {
+            return None;
+        }
+        if token.is_missing() {
+            // Some valid boundaries produce a zero-width missing semicolon
+            // after an intact declarator and a separate assignment. Check
+            // both siblings before borrowing the line break for the reparse.
+            if token.kind() == ";"
+                && token.parent() == Some(declaration)
+                && token.byte_range() == (name.end_byte()..name.end_byte())
+                && parent.kind() == "variable_declarator"
+                && parent.child_by_field_name("name") == Some(name)
+                && parent.child_by_field_name("value").is_none()
+            {
+                return following_array_assignment(declaration);
+            }
+            return None;
+        }
+        // The other grammar recovery discards the name inside an ERROR
+        // and interprets the assignment pattern as new bindings.
+        if !parent.is_error() || parent.byte_range() != name.byte_range() {
+            return None;
+        }
+        let pattern = token.parent().filter(|n| n.kind() == "array_pattern")?;
+        let binding = pattern.parent()?;
+        (binding.kind() == "variable_declarator"
+            && binding.parent() == Some(declaration)
+            && binding.child_by_field_name("name") == Some(pattern)
+            && binding.child_by_field_name("value").is_some())
+        .then_some(pattern)
+    }
+
     fn in_generator(
         mut token: Node<'_>,
         recovered_generators: &BTreeSet<usize>,
@@ -3796,39 +3854,21 @@ fn recover_javascript_tokens(
                 |first: Node<'_>, second: Node<'_>| first.kind() == "for" && second.kind() == "(";
             let awaited = for_open(lead, start) && text(before) == Some("await");
             let using = (for_open(start, before) || awaited) && text(word) == Some("using");
-            if token.kind() == "["
+            if (token.kind() == "[" || token.is_missing())
                 && matches!(word.kind(), "let" | "var")
                 && following.kind() == "identifier"
-                && let Some(error) = following.parent().filter(Node::is_error)
-                && error.byte_range() == following.byte_range()
-                && let Some(decl) = error.parent()
-                && word.parent() == Some(decl)
-                && matches!(decl.kind(), "lexical_declaration" | "variable_declaration")
-                && decl.parent().is_some_and(|parent| {
-                    matches!(
-                        parent.kind(),
-                        "program" | "statement_block" | "switch_case" | "switch_default"
-                    )
-                })
-                && let Some(pattern) = token.parent().filter(|n| n.kind() == "array_pattern")
-                && pattern.parent().is_some_and(|binding| {
-                    binding.kind() == "variable_declarator"
-                        && binding.parent() == Some(decl)
-                        && binding.child_by_field_name("name") == Some(pattern)
-                        && binding.child_by_field_name("value").is_some()
-                })
-                && let Some(gap) = source.get(following.end_byte()..range.start)
+                && let Some(pattern) = declaration_boundary(word, following, token)
+                && let Some(gap) = source.get(following.end_byte()..pattern.start_byte())
                 && gap.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
                 && gap
                     .chars()
                     .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{2028}' | '\u{2029}'))
             {
                 // In `let x\n[a, x] = f()` the bracket cannot continue an
-                // uninitialized declaration. The grammar instead discards x
-                // as ERROR and treats [a, x] as new bindings. Never split an
-                // initializer, a for header or a same-line expression.
+                // uninitialized declaration. Never split an initializer, a
+                // for header or a same-line expression.
                 budget.site()?;
-                let view = &mut input[following.end_byte()..range.start];
+                let view = &mut input[following.end_byte()..pattern.start_byte()];
                 for (offset, ch) in gap.char_indices() {
                     match ch {
                         '\r' if view.get(offset + 1) != Some(&b'\n') => view[offset] = b'\n',
@@ -3841,9 +3881,9 @@ fn recover_javascript_tokens(
                 // Use the indentation when possible. A bare LF needs a
                 // virtual token to preserve both line and byte coordinates.
                 if gap.ends_with([' ', '\t']) {
-                    input[range.start - 1] = b';';
+                    input[pattern.start_byte() - 1] = b';';
                 } else {
-                    implicit_semicolons.push(range.start);
+                    implicit_semicolons.push(pattern.start_byte());
                 }
                 expected.push((
                     following.byte_range(),
@@ -4006,13 +4046,7 @@ fn recover_javascript_tokens(
                 }) else {
                     return Ok(None);
                 };
-                let left = decl
-                    .next_named_sibling()
-                    .filter(|s| s.kind() == "expression_statement")
-                    .and_then(|s| s.named_child(0))
-                    .filter(|expr| expr.kind() == "assignment_expression")
-                    .and_then(|expr| expr.child_by_field_name("left"));
-                if !left.is_some_and(|n| n.kind() == "array_pattern" && n.byte_range() == pattern) {
+                if following_array_assignment(decl).is_none_or(|n| n.byte_range() != pattern) {
                     return Ok(None);
                 }
             }
@@ -11888,6 +11922,57 @@ console.log(require(request));
                 let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
                 assert_eq!(replay.report(), report);
             }
+        }
+    }
+
+    #[test]
+    fn declaration_asi_preserves_subparser_assignment_and_checked_loads() {
+        let root = tempfile::tempdir().unwrap();
+        put(root.path(), "defaults.json", r#"{"limit":8}"#);
+        // A declaration repeated in the first position of a destructuring
+        // assignment yields a missing ";" rather than an ERROR identifier.
+        // Exercise both shapes in the same class and pin the original sites.
+        let source = r#"class Parser {
+    call(parser, args) {
+        let subnamespace
+        [subnamespace, args] = parser.parse_known_args(args, undefined)
+        for (let [key, value] of Object.entries(subnamespace)) { this[key] = value }
+        return require("./defaults.json")
+    }
+    parse(args) {
+        let remaining
+        [args, remaining] = this.parse_known_args(args, undefined)
+        if (remaining.length) this.error(remaining)
+        return args
+    }
+}"#;
+        put(root.path(), "args.cjs", source);
+        let graph = capture(root.path(), "args.cjs", GraphOptions::default()).unwrap();
+        let report = graph.report();
+        assert!(report.fully_resolved, "{:?}", report.diagnostics);
+        assert_eq!(report.edges.len(), 1);
+        let site = &report.edges[0].site;
+        assert_eq!(site.line, 6);
+        assert_eq!(
+            &source[site.start_byte..site.end_byte],
+            r#"require("./defaults.json")"#
+        );
+        let capsule = capsule::encode(&graph).unwrap();
+        let replay = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+        assert_eq!(replay.report(), report);
+
+        for call in ["eval(args)", "class FileType extends Function {}"] {
+            put(root.path(), "args.cjs", &format!("{source}\n{call}"));
+            let graph = capture(root.path(), "args.cjs", GraphOptions::default()).unwrap();
+            let report = graph.report();
+            assert!(!report.fully_resolved);
+            assert_eq!(report.edges.len(), 1);
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "DYNAMIC_CODE_OR_LOADER")
+            );
         }
     }
 
