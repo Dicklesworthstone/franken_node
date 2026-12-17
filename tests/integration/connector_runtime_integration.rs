@@ -26,6 +26,11 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "control-plane")]
+mod execution_planner_determinism;
+#[path = "../conformance/placement_policy_schema.rs"]
+mod placement_policy_schema;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 

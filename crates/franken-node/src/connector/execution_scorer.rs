@@ -603,7 +603,7 @@ pub fn score_candidates(
         b.total_score
             .partial_cmp(&a.total_score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.device_id.cmp(&b.device_id))
+            .then_with(|| a.device_id.cmp(&b.device_id))
     });
 
     // Assign ranks (1-based)

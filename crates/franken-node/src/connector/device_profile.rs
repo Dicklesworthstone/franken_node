@@ -276,11 +276,9 @@ impl DeviceProfileRegistry {
         let mut matched = Vec::new();
         let mut rejected = Vec::new();
 
-        // Sort profiles by device_id for deterministic ordering
-        let mut sorted_profiles: Vec<&DeviceProfile> = self.profiles.values().collect();
-        sorted_profiles.sort_by(|a, b| a.device_id.cmp(&b.device_id));
-
-        for profile in sorted_profiles {
+        // The registry is keyed by device_id. Traversal already orders both
+        // rejection reasons and equal-score candidates by that tie-breaker.
+        for profile in self.profiles.values() {
             // INV-DPR-FRESHNESS: check staleness
             let age = now.saturating_sub(profile.registered_at);
             if age >= policy.freshness_max_age_secs {
@@ -351,8 +349,8 @@ impl DeviceProfileRegistry {
             }
         }
 
-        // Sort matched by score descending, then device_id for determinism
-        matched.sort_by(|a, b| b.score.cmp(&a.score).then(a.device_id.cmp(&b.device_id)));
+        // Keep the registry's device order within each score.
+        matched.sort_by_key(|candidate| std::cmp::Reverse(candidate.score));
 
         if matched.is_empty() {
             return Err(RegistryError::NoMatch);
