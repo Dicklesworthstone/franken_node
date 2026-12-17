@@ -151,6 +151,47 @@ class TestCli(unittest.TestCase):
 
 
 class TestLegacySectionGate(unittest.TestCase):
+    def test_child_exit_and_json_must_agree_with_every_check(self) -> None:
+        path = ROOT / "scripts/check_rollout_planner.py"
+        result = subprocess.run(
+            [sys.executable, str(path), "--json"], cwd=ROOT, timeout=30,
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(legacy_mod.script_result(path, result)["status"], "PASS")
+        report = json.loads(result.stdout)
+        checks = report["checks"]
+        denied = dict(checks[0], status="FAIL")
+        for code, output in (
+            (1, result.stdout),
+            (0, ""),
+            (0, "not json"),
+            (0, "[]"),
+            (0, json.dumps({"verdict": "PASS"})),
+            (0, json.dumps(dict(report, verdict="FAIL"))),
+            (0, json.dumps(dict(report, gate="other"))),
+            (0, json.dumps(dict(report, section="10.2"))),
+            (0, json.dumps(dict(report, checks=[]))),
+            (0, json.dumps(dict(report, checks=[denied, *checks[1:]]))),
+            (0, json.dumps(dict(report, checks=[checks[1], *checks[1:]]))),
+            (0, json.dumps(dict(report, summary=dict(report["summary"], failing_checks=1)))),
+        ):
+            with self.subTest(code=code, output=output[:100]):
+                invalid = subprocess.CompletedProcess(result.args, code, output, "")
+                self.assertEqual(legacy_mod.script_result(path, invalid)["status"], "FAIL")
+
+    def test_missing_test_file_cannot_silently_shrink_the_gate(self) -> None:
+        absent = "tests/absent_migration_contract.py"
+        result = legacy_mod.run_tests([legacy_mod.SECTION_TESTS[0], absent])
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["missing"], [absent])
+        self.assertEqual(legacy_mod.run_tests([])["status"], "FAIL")
+
+    def test_group_rejects_duplicate_and_unresolvable_node_ids(self) -> None:
+        case = "tests/test_check_project_scanner.py::TestScanProject::test_empty_project"
+        self.assertEqual(legacy_mod._run_group([case])["status"], "PASS")
+        self.assertEqual(legacy_mod._run_group([case, case])["status"], "FAIL")
+        self.assertEqual(legacy_mod._run_group([case, case + "_missing"])["status"], "FAIL")
+
     def test_legacy_run_script_missing_file_fails_closed(self) -> None:
         result = legacy_mod.run_script("scripts/not_a_real_section_gate.py")
         self.assertEqual(result["status"], "FAIL")
@@ -169,11 +210,19 @@ class TestLegacySectionGate(unittest.TestCase):
             timeout=30,
             check=False,
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         parsed = json.JSONDecoder().decode(proc.stdout)
         self.assertEqual(parsed["gate"], "section_10_3_verification")
         self.assertEqual(parsed["section"], "10.3")
-        self.assertIn(parsed["verdict"], ("PASS", "FAIL"))
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertEqual(parsed["verification_scripts"]["passing"], 8)
+        self.assertTrue(all(row["passing_checks"] > 0
+                            for row in parsed["verification_scripts"]["results"]))
+        tests = parsed["unit_tests"]
+        self.assertEqual(tests["status"], "PASS")
+        self.assertGreaterEqual(tests["collected"], 258)
+        self.assertEqual(tests["collected"], tests["passed"])
+        self.assertEqual(sum(group["passed"] for group in tests["groups"]), tests["passed"])
 
 
 class TestConstants(unittest.TestCase):

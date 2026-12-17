@@ -8,8 +8,11 @@ Usage:
 
 import json
 import os
+import re
 import subprocess
 import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,6 +46,29 @@ SECTION_TESTS = [
 EVIDENCE_DIRS = ["bd-2a0", "bd-33x", "bd-2ew", "bd-2st", "bd-3dn", "bd-12f", "bd-hg1", "bd-3f9"]
 
 
+def script_result(path: Path, result: subprocess.CompletedProcess[str]) -> dict:
+    if result.returncode:
+        return {"status": "FAIL", "error": f"{path.name} exited {result.returncode}"}
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return {"status": "FAIL", "error": f"{path.name} returned invalid JSON: {exc}"}
+    expected = path.stem.removeprefix("check_") + "_verification"
+    checks = report.get("checks") if isinstance(report, dict) else None
+    if (not isinstance(checks, list) or not checks
+            or report.get("section") != "10.3" or report.get("gate") != expected
+            or report.get("verdict") != "PASS"
+            or not all(isinstance(row, dict) and row.get("status") == "PASS"
+                       and isinstance(row.get("id"), str) and row["id"].strip()
+                       for row in checks)
+            or len({row["id"] for row in checks}) != len(checks)
+            or report.get("summary") != {
+                "total_checks": len(checks), "passing_checks": len(checks), "failing_checks": 0,
+            }):
+        return {"status": "FAIL", "error": f"{path.name} has incomplete or failing checks"}
+    return {"status": "PASS", "passing_checks": len(checks)}
+
+
 def run_script(script_path: str) -> dict:
     full_path = ROOT / script_path
     if not full_path.exists():
@@ -56,31 +82,63 @@ def run_script(script_path: str) -> dict:
             cwd=str(ROOT),
             check=False,
         )
-        try:
-            data = json.JSONDecoder().decode(result.stdout)
-            return {"status": data.get("verdict", "UNKNOWN")}
-        except json.JSONDecodeError:
-            return {"status": "PASS" if result.returncode == 0 else "FAIL"}
-    except Exception as e:
+        return script_result(full_path, result)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         return {"status": "FAIL", "error": str(e)}
 
 
-def run_tests() -> dict:
-    test_files = [str(ROOT / t) for t in SECTION_TESTS if (ROOT / t).exists()]
-    if not test_files:
-        return {"status": "FAIL", "error": "No test files"}
+def _pytest(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--color=no", *args],
+        capture_output=True, text=True, timeout=3600, cwd=ROOT, check=False,
+        env={**os.environ, "PYTEST_ADDOPTS": ""},
+    )
+
+
+def _run_group(ids: list[str]) -> dict:
+    if not ids or len(ids) != len(set(ids)):
+        return {"status": "FAIL", "error": "Empty or duplicate migration test selection"}
+    result = _pytest("-v", "--tb=short", *ids)
+    passed = re.findall(r"^(tests/.+?::.+?) PASSED(?:\s|$)", result.stdout, re.MULTILINE)
+    if result.returncode or Counter(passed) != Counter(ids):
+        return {
+            "status": "FAIL", "missing": sorted(set(ids) - set(passed)),
+            "returncode": result.returncode, "detail": (result.stdout + result.stderr)[-2048:],
+        }
+    return {"status": "PASS", "passed": len(passed)}
+
+
+def run_tests(test_files: list[str]) -> dict:
+    missing = [test for test in test_files if not (ROOT / test).is_file()]
+    if missing or not test_files:
+        return {"status": "FAIL", "error": "Missing migration test files", "missing": missing}
     try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest"] + test_files + ["-v", "--tb=short"],
-            capture_output=True,
-            text=True,
-            timeout=3600,
-            cwd=str(ROOT),
-            check=False,
-        )
-        lines = result.stdout.strip().split("\n")
-        return {"status": "PASS" if result.returncode == 0 else "FAIL", "summary": lines[-1] if lines else ""}
-    except Exception as e:
+        collection = _pytest("--collect-only", "-q", *test_files)
+        ids = [
+            line for line in collection.stdout.splitlines()
+            if line.startswith("tests/") and "::" in line
+        ]
+        totals = re.findall(r"^(\d+) tests? collected in ", collection.stdout, re.MULTILINE)
+        if (collection.returncode or not ids or totals != [str(len(ids))]
+                or len(set(ids)) != len(ids)
+                or {item.partition("::")[0] for item in ids} != set(test_files)):
+            return {"status": "FAIL", "error": "Incomplete migration test collection",
+                    "detail": (collection.stdout + collection.stderr)[-2048:]}
+
+        # Live migration tests hash both executables before and after each
+        # run. Distribute independent cases without caching those measurements.
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+        workers = min(5, cpus or 1, len(ids))
+        groups = [ids[i::workers] for i in range(workers)]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_run_group, groups))
+        passed = sum(group.get("passed", 0) for group in results)
+        return {
+            "status": "PASS" if passed == len(ids) else "FAIL",
+            "summary": f"{passed}/{len(ids)} tests verified in {workers} groups",
+            "collected": len(ids), "passed": passed, "groups": results,
+        }
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         return {"status": "FAIL", "error": str(e)}
 
 
@@ -103,9 +161,9 @@ def main():
     script_results = []
     for entry in SECTION_SCRIPTS:
         r = run_script(entry["script"])
-        script_results.append({"bead": entry["bead"], "name": entry["name"], "status": r["status"]})
+        script_results.append({"bead": entry["bead"], "name": entry["name"], **r})
 
-    test_result = run_tests()
+    test_result = run_tests(SECTION_TESTS)
     evidence_result = check_evidence()
 
     script_pass = all(r["status"] == "PASS" for r in script_results)
