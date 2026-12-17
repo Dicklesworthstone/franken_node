@@ -33,7 +33,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
-use crate::push_bounded;
 use crate::security::constant_time;
 use crate::storage::cas::{ContentAddressedStore, ContentHash, content_hash};
 
@@ -434,7 +433,7 @@ fn validate_step_side_effect_count(
 // ---------------------------------------------------------------------------
 
 /// A structured audit-log entry emitted on capture/replay events.
-#[derive(Debug, Clone, Serialize, Deserialize, arbitrary::Arbitrary)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, arbitrary::Arbitrary)]
 pub struct AuditEntry {
     pub event_code: String,
     pub trace_id: String,
@@ -443,13 +442,55 @@ pub struct AuditEntry {
 }
 
 impl AuditEntry {
-    pub fn new(event_code: &str, trace_id: &str, detail: &str, timestamp_ns: u64) -> Self {
+    pub fn new(
+        event_code: &str,
+        trace_id: &str,
+        detail: impl Into<String>,
+        timestamp_ns: u64,
+    ) -> Self {
         Self {
             event_code: event_code.to_string(),
             trace_id: sanitize_log_identifier(trace_id),
-            detail: detail.to_string(),
+            detail: detail.into(),
             timestamp_ns,
         }
+    }
+}
+
+/// Keep the newest entries contiguous for borrowed audit_log() readers. Drop
+/// expired strings immediately, but move the remaining entries only once per
+/// batch. Short traces need neither a full buffer nor a second allocation.
+#[derive(Debug, Default)]
+struct AuditLog {
+    entries: Vec<AuditEntry>,
+}
+
+impl AuditLog {
+    const SLACK: usize = MAX_AUDIT_LOG_ENTRIES / 8;
+
+    fn push(&mut self, entry: AuditEntry) {
+        let len = self.entries.len();
+        if let Some(expired) = len.checked_sub(MAX_AUDIT_LOG_ENTRIES) {
+            if expired == Self::SLACK {
+                self.entries.drain(..=expired);
+            } else {
+                if expired == 0 && len == self.entries.capacity() {
+                    self.entries.reserve_exact(Self::SLACK);
+                }
+                self.entries[expired] = AuditEntry::default();
+            }
+        }
+        self.entries.push(entry);
+    }
+
+    fn as_slice(&self) -> &[AuditEntry] {
+        &self.entries[self.entries.len().saturating_sub(MAX_AUDIT_LOG_ENTRIES)..]
+    }
+
+    fn into_vec(mut self) -> Vec<AuditEntry> {
+        let expired = self.entries.len().saturating_sub(MAX_AUDIT_LOG_ENTRIES);
+        self.entries.drain(..expired);
+        self.entries
     }
 }
 
@@ -705,10 +746,7 @@ impl TraceStep {
 
     /// Compute a SHA-256 digest of the step's output as raw bytes.
     pub fn output_digest_bytes(&self) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(b"replay_step_output_v1:");
-        update_hash_len_prefixed(&mut hasher, &self.output);
-        hasher.finalize().into()
+        digest_step_output(&self.output)
     }
 
     /// Compute a SHA-256 digest of the step's output for comparison.
@@ -718,16 +756,27 @@ impl TraceStep {
 
     /// Compute a SHA-256 digest of the step's side-effects as raw bytes.
     pub fn side_effects_digest_bytes(&self) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(STEP_EFFECTS_HASH_DOMAIN);
-        update_side_effects_hash_len_prefixed(&mut hasher, &self.side_effects);
-        hasher.finalize().into()
+        digest_step_effects(&self.side_effects)
     }
 
     /// Compute a SHA-256 digest of the step's side-effects for comparison.
     pub fn side_effects_digest(&self) -> String {
         hex::encode(self.side_effects_digest_bytes())
     }
+}
+
+fn digest_step_output(output: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"replay_step_output_v1:");
+    update_hash_len_prefixed(&mut hasher, output);
+    hasher.finalize().into()
+}
+
+fn digest_step_effects(effects: &[SideEffect]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(STEP_EFFECTS_HASH_DOMAIN);
+    update_side_effects_hash_len_prefixed(&mut hasher, effects);
+    hasher.finalize().into()
 }
 
 /// A complete workflow trace capturing all steps and the environment.
@@ -883,7 +932,7 @@ pub struct TraceBuilder {
     environment: EnvironmentSnapshot,
     steps: Vec<TraceStep>,
     next_seq: u64,
-    audit_log: Vec<AuditEntry>,
+    audit_log: AuditLog,
     capture_error: Option<TimeTravelError>,
 }
 
@@ -892,33 +941,25 @@ impl TraceBuilder {
     /// Emits event TTR-001 (capture started) and TTR-008 (environment sealed).
     pub fn new(trace_id: &str, workflow_name: &str, environment: EnvironmentSnapshot) -> Self {
         let now = environment.clock_seed_ns;
-        let mut audit_log = Vec::new();
-        push_bounded(
-            &mut audit_log,
-            AuditEntry::new(
-                event_codes::TTR_001,
-                trace_id,
-                &format!(
-                    "Capture started for workflow '{}'",
-                    sanitize_log_identifier(workflow_name)
-                ),
-                now,
+        let mut audit_log = AuditLog::default();
+        audit_log.push(AuditEntry::new(
+            event_codes::TTR_001,
+            trace_id,
+            format!(
+                "Capture started for workflow '{}'",
+                sanitize_log_identifier(workflow_name)
             ),
-            MAX_AUDIT_LOG_ENTRIES,
-        );
-        push_bounded(
-            &mut audit_log,
-            AuditEntry::new(
-                event_codes::TTR_008,
-                trace_id,
-                &format!(
-                    "Environment snapshot sealed: platform={}",
-                    environment.platform
-                ),
-                now,
+            now,
+        ));
+        audit_log.push(AuditEntry::new(
+            event_codes::TTR_008,
+            trace_id,
+            format!(
+                "Environment snapshot sealed: platform={}",
+                environment.platform
             ),
-            MAX_AUDIT_LOG_ENTRIES,
-        );
+            now,
+        ));
         Self {
             trace_id: trace_id.to_string(),
             workflow_name: workflow_name.to_string(),
@@ -955,16 +996,12 @@ impl TraceBuilder {
                 validate_step_side_effect_count(&self.trace_id, seq, side_effects.len())
             });
         if let Err(error) = limits {
-            push_bounded(
-                &mut self.audit_log,
-                AuditEntry::new(
-                    event_codes::TTR_010,
-                    &self.trace_id,
-                    &sanitize_log_identifier(&error.to_string()),
-                    timestamp_ns,
-                ),
-                MAX_AUDIT_LOG_ENTRIES,
-            );
+            self.audit_log.push(AuditEntry::new(
+                event_codes::TTR_010,
+                &self.trace_id,
+                sanitize_log_identifier(&error.to_string()),
+                timestamp_ns,
+            ));
             self.capture_error = Some(error);
             return seq;
         }
@@ -975,17 +1012,12 @@ impl TraceBuilder {
             side_effects,
             timestamp_ns,
         ));
-        let trace_id = self.trace_id.clone();
-        push_bounded(
-            &mut self.audit_log,
-            AuditEntry::new(
-                event_codes::TTR_002,
-                &trace_id,
-                &format!("Step {seq} recorded"),
-                timestamp_ns,
-            ),
-            MAX_AUDIT_LOG_ENTRIES,
-        );
+        self.audit_log.push(AuditEntry::new(
+            event_codes::TTR_002,
+            &self.trace_id,
+            format!("Step {seq} recorded"),
+            timestamp_ns,
+        ));
         seq
     }
 
@@ -1010,48 +1042,36 @@ impl TraceBuilder {
             schema_version: SCHEMA_VERSION.to_string(),
         }
         .with_canonical_digest();
-        let trace_digest = trace.trace_digest.clone();
+        let trace_digest = &trace.trace_digest;
 
         // Validate immediately after construction
-        match trace.validate_with_digest(&trace_digest) {
+        match trace.validate_with_digest(trace_digest) {
             Ok(()) => {
-                push_bounded(
-                    &mut self.audit_log,
-                    AuditEntry::new(
-                        event_codes::TTR_003,
-                        &trace.trace_id,
-                        &format!(
-                            "Capture completed: {} steps, digest={}",
-                            trace.steps.len(),
-                            &trace_digest[..16]
-                        ),
-                        0,
+                self.audit_log.push(AuditEntry::new(
+                    event_codes::TTR_003,
+                    &trace.trace_id,
+                    format!(
+                        "Capture completed: {} steps, digest={}",
+                        trace.steps.len(),
+                        &trace_digest[..16]
                     ),
-                    MAX_AUDIT_LOG_ENTRIES,
-                );
-                push_bounded(
-                    &mut self.audit_log,
-                    AuditEntry::new(
-                        event_codes::TTR_009,
-                        &trace.trace_id,
-                        "Trace integrity check passed",
-                        0,
-                    ),
-                    MAX_AUDIT_LOG_ENTRIES,
-                );
-                Ok((trace, self.audit_log))
+                    0,
+                ));
+                self.audit_log.push(AuditEntry::new(
+                    event_codes::TTR_009,
+                    &trace.trace_id,
+                    "Trace integrity check passed",
+                    0,
+                ));
+                Ok((trace, self.audit_log.into_vec()))
             }
             Err(e) => {
-                push_bounded(
-                    &mut self.audit_log,
-                    AuditEntry::new(
-                        event_codes::TTR_010,
-                        &trace.trace_id,
-                        &format!("Trace integrity check failed: {e}"),
-                        0,
-                    ),
-                    MAX_AUDIT_LOG_ENTRIES,
-                );
+                self.audit_log.push(AuditEntry::new(
+                    event_codes::TTR_010,
+                    &trace.trace_id,
+                    format!("Trace integrity check failed: {e}"),
+                    0,
+                ));
                 Err(e)
             }
         }
@@ -1059,7 +1079,7 @@ impl TraceBuilder {
 
     /// Access the audit log accumulated so far.
     pub fn audit_log(&self) -> &[AuditEntry] {
-        &self.audit_log
+        self.audit_log.as_slice()
     }
 
     /// Current step count.
@@ -1266,13 +1286,46 @@ fn replay_side_effect_from_cas(
 // ReplayEngine
 // ---------------------------------------------------------------------------
 
+/// Pair clock reads by their ordinal within the step. Invalid payloads still
+/// occupy their ordinal and remain visible to the full side-effect comparison.
+/// One drift diagnostic per step keeps the earliest offending read.
+fn first_clock_drift(step: &TraceStep, replayed: &[SideEffect]) -> Option<Divergence> {
+    let clocks = |effect: &&SideEffect| effect.effect_kind == "clock_read";
+    step.side_effects
+        .iter()
+        .filter(clocks)
+        .zip(replayed.iter().filter(clocks))
+        .find_map(|(expected, actual)| {
+            let expected_ns = u64::from_le_bytes(expected.payload.as_slice().try_into().ok()?);
+            let actual_ns = u64::from_le_bytes(actual.payload.as_slice().try_into().ok()?);
+            let drift_ns = actual_ns
+                .wrapping_sub(expected_ns)
+                .min(expected_ns.wrapping_sub(actual_ns));
+            (drift_ns > CLOCK_DRIFT_TOLERANCE_NS).then(|| Divergence {
+                step_seq: step.seq,
+                kind: DivergenceKind::ClockDrift {
+                    expected_ns,
+                    actual_ns,
+                    drift_ns,
+                    tolerance_ns: CLOCK_DRIFT_TOLERANCE_NS,
+                },
+                expected_digest: format!("timestamp_{expected_ns}"),
+                actual_digest: format!("timestamp_{actual_ns}"),
+                explanation: format!(
+                    "Clock drift detected: {drift_ns}ns exceeds tolerance {CLOCK_DRIFT_TOLERANCE_NS}ns ({})",
+                    error_codes::ERR_REPLAY_CLOCK_DRIFT
+                ),
+            })
+        })
+}
+
 /// The time-travel replay engine.
 /// Stores captured traces and replays them with divergence detection.
 #[derive(Debug)]
 pub struct ReplayEngine {
     traces: BTreeMap<String, WorkflowTrace>,
     trace_registration_order: VecDeque<String>,
-    audit_log: Vec<AuditEntry>,
+    audit_log: AuditLog,
 }
 
 impl ReplayEngine {
@@ -1281,7 +1334,7 @@ impl ReplayEngine {
         Self {
             traces: BTreeMap::new(),
             trace_registration_order: VecDeque::new(),
-            audit_log: Vec::new(),
+            audit_log: AuditLog::default(),
         }
     }
 
@@ -1355,16 +1408,12 @@ impl ReplayEngine {
             })?;
 
         // Emit TTR-004: Replay started
-        push_bounded(
-            &mut self.audit_log,
-            AuditEntry::new(
-                event_codes::TTR_004,
-                trace_id,
-                &format!("Replay started: {} steps", trace.steps.len()),
-                0,
-            ),
-            MAX_AUDIT_LOG_ENTRIES,
-        );
+        self.audit_log.push(AuditEntry::new(
+            event_codes::TTR_004,
+            trace_id,
+            format!("Replay started: {} steps", trace.steps.len()),
+            0,
+        ));
 
         let mut divergences = Vec::new();
         let mut divergence_count = 0usize;
@@ -1373,169 +1422,68 @@ impl ReplayEngine {
         for step in &trace.steps {
             let (replayed_output, replayed_effects) = replay_fn(step, &trace.environment)?;
 
-            let original_output_digest = step.output_digest();
-            let original_effects_digest = step.side_effects_digest();
-
-            // Compute replayed digests (must use same domain prefix as TraceStep methods)
-            let replayed_output_digest = {
-                let mut hasher = Sha256::new();
-                hasher.update(b"replay_step_output_v1:");
-                update_hash_len_prefixed(&mut hasher, &replayed_output);
-                hex::encode(hasher.finalize())
-            };
-            let replayed_effects_digest = {
-                let mut hasher = Sha256::new();
-                hasher.update(STEP_EFFECTS_HASH_DOMAIN);
-                update_side_effects_hash_len_prefixed(&mut hasher, &replayed_effects);
-                hex::encode(hasher.finalize())
-            };
-
-            let output_match =
-                constant_time::ct_eq(&original_output_digest, &replayed_output_digest);
-            let effects_match =
-                constant_time::ct_eq(&original_effects_digest, &replayed_effects_digest);
-
-            // Check for clock drift in timestamps (ERR_REPLAY_CLOCK_DRIFT)
-            let mut clock_drift_detected = false;
-            let mut clock_drift_divergence: Option<Divergence> = None;
-
-            // Extract timestamp from side effects if present
-            if let Some(original_clock_effect) = step
-                .side_effects
-                .iter()
-                .find(|e| e.effect_kind.as_str().eq("clock_read"))
-                && let Some(replayed_clock_effect) = replayed_effects
-                    .iter()
-                    .find(|e| e.effect_kind.as_str().eq("clock_read"))
-            {
-                // Verify exact payload length for timestamp safety
-                if original_clock_effect.payload.len() == 8
-                    && replayed_clock_effect.payload.len() == 8
-                {
-                    let original_timestamp = u64::from_le_bytes(
-                        original_clock_effect.payload[0..8]
-                            .try_into()
-                            .unwrap_or([0; 8]),
-                    );
-                    let replayed_timestamp = u64::from_le_bytes(
-                        replayed_clock_effect.payload[0..8]
-                            .try_into()
-                            .unwrap_or([0; 8]),
-                    );
-
-                    // Handle wraparound-aware drift calculation
-                    // Consider both forward and backward differences to handle u64 wraparound
-                    let forward_diff = replayed_timestamp.wrapping_sub(original_timestamp);
-                    let backward_diff = original_timestamp.wrapping_sub(replayed_timestamp);
-                    let drift_ns = forward_diff.min(backward_diff);
-
-                    if drift_ns > CLOCK_DRIFT_TOLERANCE_NS {
-                        clock_drift_detected = true;
-                        let explanation = format!(
-                            "Clock drift detected: {}ns exceeds tolerance {}ns",
-                            drift_ns, CLOCK_DRIFT_TOLERANCE_NS
-                        );
-
-                        // TTR-006: Clock drift detected
-                        push_bounded(
-                            &mut self.audit_log,
-                            AuditEntry::new(
-                                event_codes::TTR_006,
-                                trace_id,
-                                &explanation,
-                                step.timestamp_ns,
-                            ),
-                            MAX_AUDIT_LOG_ENTRIES,
-                        );
-
-                        clock_drift_divergence = Some(Divergence {
-                            step_seq: step.seq,
-                            kind: DivergenceKind::ClockDrift {
-                                expected_ns: original_timestamp,
-                                actual_ns: replayed_timestamp,
-                                drift_ns,
-                                tolerance_ns: CLOCK_DRIFT_TOLERANCE_NS,
-                            },
-                            expected_digest: format!("timestamp_{}", original_timestamp),
-                            actual_digest: format!("timestamp_{}", replayed_timestamp),
-                            explanation,
-                        });
-                    }
-                }
-            }
-
-            if output_match && effects_match && !clock_drift_detected {
-                // TTR-005: step identical
-                push_bounded(
-                    &mut self.audit_log,
-                    AuditEntry::new(
-                        event_codes::TTR_005,
-                        trace_id,
-                        &format!("Step {} identical", step.seq),
-                        step.timestamp_ns,
-                    ),
-                    MAX_AUDIT_LOG_ENTRIES,
-                );
-            } else {
-                divergence_count = divergence_count.saturating_add(1);
-
-                if clock_drift_detected
-                    && let Some(drift_divergence) = clock_drift_divergence
-                    && divergences.len() < MAX_DIVERGENCES
-                {
-                    divergences.push(drift_divergence);
-                }
-
-                if !output_match || !effects_match {
-                    // Handle output/effects mismatches
-                    let kind = match (output_match, effects_match) {
-                        (false, true) => DivergenceKind::OutputMismatch,
-                        (true, false) => DivergenceKind::SideEffectMismatch,
-                        _ => DivergenceKind::FullMismatch,
-                    };
-                    let explanation = format!(
-                        "Step {} diverged: kind={}, output_match={}, effects_match={}",
-                        step.seq, kind, output_match, effects_match
-                    );
-
-                    // TTR-006: step diverged
-                    push_bounded(
-                        &mut self.audit_log,
-                        AuditEntry::new(
-                            event_codes::TTR_006,
-                            trace_id,
-                            &explanation,
-                            step.timestamp_ns,
-                        ),
-                        MAX_AUDIT_LOG_ENTRIES,
-                    );
-
-                    // Preserve the earliest divergences so replay diagnostics keep the
-                    // first point of failure instead of silently evicting it.
-                    if divergences.len() < MAX_DIVERGENCES {
-                        let expected_digest = if !output_match {
-                            original_output_digest.clone()
-                        } else {
-                            original_effects_digest.clone()
-                        };
-                        let actual_digest = if !output_match {
-                            replayed_output_digest.clone()
-                        } else {
-                            replayed_effects_digest.clone()
-                        };
-
-                        divergences.push(Divergence {
-                            step_seq: step.seq,
-                            kind,
-                            expected_digest,
-                            actual_digest,
-                            explanation,
-                        });
-                    }
-                }
-            }
-
             replay_duration_ns = std::cmp::max(replay_duration_ns, step.timestamp_ns);
+            let expected_output = step.output_digest_bytes();
+            let expected_effects = step.side_effects_digest_bytes();
+            let actual_output = digest_step_output(&replayed_output);
+            let actual_effects = digest_step_effects(&replayed_effects);
+            let output_match = constant_time::ct_eq_bytes(&expected_output, &actual_output);
+            let effects_match = constant_time::ct_eq_bytes(&expected_effects, &actual_effects);
+            if output_match && effects_match {
+                self.audit_log.push(AuditEntry::new(
+                    event_codes::TTR_005,
+                    trace_id,
+                    format!("Step {} identical", step.seq),
+                    step.timestamp_ns,
+                ));
+                continue;
+            }
+
+            // Count a changed step once, even when the changed effects warrant
+            // a separate clock diagnostic. All clock payloads enter the digest.
+            divergence_count = divergence_count.saturating_add(1);
+            if !effects_match && let Some(drift) = first_clock_drift(step, &replayed_effects) {
+                self.audit_log.push(AuditEntry::new(
+                    event_codes::TTR_006,
+                    trace_id,
+                    &drift.explanation,
+                    step.timestamp_ns,
+                ));
+                if divergences.len() < MAX_DIVERGENCES {
+                    divergences.push(drift);
+                }
+            }
+            let kind = match (output_match, effects_match) {
+                (false, true) => DivergenceKind::OutputMismatch,
+                (true, false) => DivergenceKind::SideEffectMismatch,
+                _ => DivergenceKind::FullMismatch,
+            };
+            let explanation = format!(
+                "Step {} diverged: kind={}, output_match={}, effects_match={}",
+                step.seq, kind, output_match, effects_match
+            );
+            self.audit_log.push(AuditEntry::new(
+                event_codes::TTR_006,
+                trace_id,
+                &explanation,
+                step.timestamp_ns,
+            ));
+
+            // Preserve earliest failures and only render digests that escape.
+            if divergences.len() < MAX_DIVERGENCES {
+                let (expected, actual) = if output_match {
+                    (expected_effects, actual_effects)
+                } else {
+                    (expected_output, actual_output)
+                };
+                divergences.push(Divergence {
+                    step_seq: step.seq,
+                    kind,
+                    expected_digest: hex::encode(expected),
+                    actual_digest: hex::encode(actual),
+                    explanation,
+                });
+            }
         }
 
         let verdict = if divergence_count == 0 {
@@ -1545,16 +1493,12 @@ impl ReplayEngine {
         };
 
         // TTR-007: Replay completed
-        push_bounded(
-            &mut self.audit_log,
-            AuditEntry::new(
-                event_codes::TTR_007,
-                trace_id,
-                &format!("Replay completed: verdict={verdict}"),
-                0,
-            ),
-            MAX_AUDIT_LOG_ENTRIES,
-        );
+        self.audit_log.push(AuditEntry::new(
+            event_codes::TTR_007,
+            trace_id,
+            format!("Replay completed: verdict={verdict}"),
+            0,
+        ));
 
         Ok(ReplayResult {
             trace_id: trace_id.to_string(),
@@ -1600,12 +1544,12 @@ impl ReplayEngine {
 
     /// Access the engine's accumulated audit log.
     pub fn audit_log(&self) -> &[AuditEntry] {
-        &self.audit_log
+        self.audit_log.as_slice()
     }
 
     /// Clear the audit log (e.g., after flushing to external sink).
     pub fn drain_audit_log(&mut self) -> Vec<AuditEntry> {
-        std::mem::take(&mut self.audit_log)
+        std::mem::take(&mut self.audit_log).into_vec()
     }
 
     /// Remove a trace by ID.
@@ -2265,7 +2209,7 @@ mod tests {
     fn replay_push_bounded_zero_capacity_clears_without_panic() {
         let mut values = vec![1_u8, 2, 3];
 
-        push_bounded(&mut values, 4, 0);
+        crate::push_bounded(&mut values, 4, 0);
 
         assert!(values.is_empty());
     }
@@ -4641,7 +4585,6 @@ mod tests {
 
     #[test]
     fn hardening_audit_log_prevents_unbounded_growth() {
-        // HARDENING: Audit log accumulation must use push_bounded to prevent memory exhaustion
         let trace_id = "audit-dos-test".to_string();
 
         // Start a capture to initialize audit logging
@@ -4656,19 +4599,66 @@ mod tests {
                 format!("effect-{}", i).into_bytes(),
             )];
 
-            builder.record_step(input, output, effects, i);
+            assert_eq!(builder.record_step(input, output, effects, i), i);
+            let log = builder.audit_log();
+            let size = usize::try_from(i).unwrap() + 3; // start + environment + steps
+            assert_eq!(log.len(), size.min(MAX_AUDIT_LOG_ENTRIES));
+            assert_eq!(log.last().unwrap().timestamp_ns, i);
+            assert!(builder.audit_log.entries.len() <= MAX_AUDIT_LOG_ENTRIES + AuditLog::SLACK);
+            if size >= MAX_AUDIT_LOG_ENTRIES + 2 {
+                let oldest = i + 1 - u64::try_from(MAX_AUDIT_LOG_ENTRIES).unwrap();
+                assert_eq!(log[0].timestamp_ns, oldest);
+                assert_eq!(log[0].event_code, event_codes::TTR_002);
+                assert_eq!(log[0].detail, format!("Step {oldest} recorded"));
+            }
         }
 
-        // Complete capture and collect the accumulated audit log
-        let (_trace, audit_logs) = builder.build().expect("capture complete should succeed");
+        let (trace, audit) = builder.build().expect("capture complete should succeed");
+        let cap = MAX_AUDIT_LOG_ENTRIES;
+        assert_eq!(audit.len(), cap);
+        assert_eq!(audit[cap - 2].event_code, event_codes::TTR_003);
+        assert_eq!(audit[cap - 1].event_code, event_codes::TTR_009);
+        for (i, entry) in (10_002 - cap..10_000).zip(&audit) {
+            assert_eq!(entry.detail, format!("Step {i} recorded"));
+        }
 
-        // Should be bounded by MAX_AUDIT_LOG_ENTRIES
-        assert!(
-            audit_logs.len() <= MAX_AUDIT_LOG_ENTRIES,
-            "Audit log should be bounded to {} entries, got {}",
-            MAX_AUDIT_LOG_ENTRIES,
-            audit_logs.len()
-        );
+        let mut engine = ReplayEngine::new();
+        engine.register_trace(trace).unwrap();
+        let replay = engine
+            .replay(&trace_id, |step, _| {
+                let i = step.seq;
+                let effect = SideEffect::new("test", format!("effect-{i}").into_bytes());
+                (format!("output-{i}").into_bytes(), vec![effect])
+            })
+            .unwrap();
+        assert_eq!(replay.verdict, ReplayVerdict::Identical);
+        let retained = engine.audit_log();
+        assert_eq!(retained.len(), cap);
+        assert_eq!(retained[cap - 1].event_code, event_codes::TTR_007);
+        for (i, entry) in (10_001 - cap..10_000).zip(retained) {
+            assert_eq!(entry.detail, format!("Step {i} identical"));
+            assert_eq!(entry.timestamp_ns, u64::try_from(i).unwrap());
+        }
+
+        // A failed replay still appends its start, without a completion or
+        // losing the previous run's retained history at a batch boundary.
+        let error = engine
+            .replay_with_adapter(&trace_id, |_, _| {
+                Err(TimeTravelError::ReplayFailed {
+                    trace_id: trace_id.clone(),
+                    reason: "adapter interrupted".to_owned(),
+                })
+            })
+            .unwrap_err();
+        assert!(matches!(error, TimeTravelError::ReplayFailed { .. }));
+        let visible = serde_json::to_vec(engine.audit_log()).unwrap();
+        let drained = engine.drain_audit_log();
+        assert_eq!(serde_json::to_vec(&drained).unwrap(), visible);
+        assert_eq!(drained.len(), cap);
+        assert_eq!(drained[cap - 2].event_code, event_codes::TTR_007);
+        assert_eq!(drained[cap - 1].event_code, event_codes::TTR_004);
+        assert!(engine.audit_log().is_empty());
+        assert!(engine.drain_audit_log().is_empty());
     }
 
     #[test]
@@ -5748,6 +5738,47 @@ mod tests {
     }
 
     #[test]
+    fn replay_reports_first_excessive_clock_read_once_per_step() {
+        use crate::runtime::clock::{Clock, TestClock};
+        use chrono::{TimeDelta, TimeZone, Utc};
+
+        let clock = TestClock::new(Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap());
+        let now = || u64::try_from(clock.now().timestamp_nanos_opt().unwrap()).unwrap();
+        let first = now();
+        clock.advance(TimeDelta::seconds(1));
+        let second = now();
+        assert_eq!(second - first, 1_000_000_000);
+        let read = |ns: u64| SideEffect::new("clock_read", ns.to_le_bytes().to_vec());
+        let mut builder = TraceBuilder::new("double-read", "deadline", demo_env());
+        builder.record_step(vec![], vec![], vec![read(first), read(second)], second);
+        let mut engine = ReplayEngine::new();
+        engine.register_trace(builder.build().unwrap().0).unwrap();
+        clock.advance(TimeDelta::seconds(2));
+        let result = engine
+            .replay_with_adapter("double-read", |_, _| {
+                let start = read(now());
+                clock.advance(TimeDelta::seconds(5));
+                Ok((vec![], vec![start, read(now())]))
+            })
+            .unwrap();
+        assert_eq!(result.verdict, ReplayVerdict::Diverged(1));
+        assert_eq!(result.divergences.len(), 2);
+        assert_eq!(
+            result.divergences[0].kind,
+            DivergenceKind::ClockDrift {
+                expected_ns: first,
+                actual_ns: first + 3_000_000_000,
+                drift_ns: 3_000_000_000,
+                tolerance_ns: 1_000_000_000,
+            }
+        );
+        assert_eq!(
+            result.divergences[1].kind,
+            DivergenceKind::SideEffectMismatch
+        );
+    }
+
+    #[test]
     fn clock_drift_wraparound_boundary_calculation() {
         // Test wraparound-aware drift calculation for ERR_REPLAY_CLOCK_DRIFT
         // Covers the boundary case where timestamps wrap around u64::MAX
@@ -5822,36 +5853,28 @@ mod tests {
                 .any(|d| matches!(d.kind, DivergenceKind::SideEffectMismatch)),
             "clock_read payload change must surface as a SideEffectMismatch divergence"
         );
-        if let Some(divergence) = clock_drift {
-            if let DivergenceKind::ClockDrift {
-                expected_ns,
-                actual_ns,
-                drift_ns,
-                tolerance_ns,
-            } = &divergence.kind
-            {
-                // The actual drift should be small (150ns), not massive
-                // Real drift = min(|near_max - wrapped|, |wrapped - near_max|)
-                // forward_diff = wrapped_timestamp - near_max_timestamp (would underflow)
-                // backward_diff = near_max_timestamp - wrapped_timestamp (would be huge)
-                // So we expect drift_ns to be the minimum, which should be ~150ns
-                assert_eq!(*expected_ns, near_max_timestamp);
-                assert_eq!(*actual_ns, wrapped_timestamp);
-                assert_eq!(*tolerance_ns, CLOCK_DRIFT_TOLERANCE_NS);
-
-                // Drift should be reasonable (not massive false positive)
-                assert!(
-                    *drift_ns < 1000,
-                    "Drift calculation should handle wraparound correctly, got {}ns",
-                    drift_ns
-                );
-
-                eprintln!("Wraparound drift correctly calculated: {}ns", drift_ns);
+        let late = 1_000_000_050_u64;
+        let result = engine
+            .replay_with_adapter("wraparound-test", |_, _| {
+                let effect = SideEffect::new("clock_read", late.to_le_bytes().to_vec());
+                Ok((b"output".to_vec(), vec![effect]))
+            })
+            .unwrap();
+        assert_eq!(result.verdict, ReplayVerdict::Diverged(1));
+        assert_eq!(result.divergences.len(), 2);
+        assert_eq!(
+            result.divergences[0].kind,
+            DivergenceKind::ClockDrift {
+                expected_ns: near_max_timestamp,
+                actual_ns: late,
+                drift_ns: 1_000_000_151,
+                tolerance_ns: 1_000_000_000,
             }
-        } else {
-            // If drift is under tolerance due to the fix, that's also acceptable
-            eprintln!("Wraparound case correctly determined to be within tolerance");
-        }
+        );
+        assert_eq!(
+            result.divergences[1].kind,
+            DivergenceKind::SideEffectMismatch
+        );
     }
 
     #[test]

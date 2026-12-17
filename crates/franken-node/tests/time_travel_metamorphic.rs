@@ -3,6 +3,11 @@
 //! Tests the INV-TTR-STEP-ORDER invariant: trace steps are strictly ordered by
 //! sequence number and this order is preserved through all builder operations.
 
+#[path = "../../../tests/conformance/replay_clock_drift_detection.rs"]
+mod replay_clock_drift_detection;
+#[path = "../../../tests/lab/time_travel_replay_equivalence.rs"]
+mod time_travel_replay_equivalence;
+
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use std::collections::BTreeMap;
