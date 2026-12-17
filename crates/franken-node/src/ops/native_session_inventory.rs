@@ -1920,7 +1920,7 @@ impl RetainedNativeSessionSourceCapsule {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn retain_native_session_source_capsule(
     protected_root: &Path,
-    graph: &crate::supply_chain::module_resolution_graph::file_resolution::source_graph::CapturedModuleGraph,
+    graph: &mut crate::supply_chain::module_resolution_graph::file_resolution::source_graph::CapturedModuleGraph,
 ) -> Result<NativeSessionSourceCapsuleBinding> {
     retain_native_session_source_capsule_with_proof(protected_root, graph)
         .map(|retained| retained.binding)
@@ -1929,13 +1929,13 @@ pub(crate) fn retain_native_session_source_capsule(
 #[cfg(unix)]
 pub(crate) fn retain_native_session_source_capsule_with_proof(
     protected_root: &Path,
-    graph: &crate::supply_chain::module_resolution_graph::file_resolution::source_graph::CapturedModuleGraph,
+    graph: &mut crate::supply_chain::module_resolution_graph::file_resolution::source_graph::CapturedModuleGraph,
 ) -> Result<RetainedNativeSessionSourceCapsule> {
     use crate::supply_chain::module_resolution_graph::file_resolution::source_graph::capsule;
     use std::os::unix::fs::MetadataExt as _;
 
-    let encoded =
-        capsule::encode(graph).context("encode admitted native-session source capsule")?;
+    let encoded = capsule::take_or_encode_for_retention(graph)
+        .context("encode admitted native-session source capsule")?;
     let binding = NativeSessionSourceCapsuleBinding {
         capsule_digest: encoded.digest().to_owned(),
         graph_input_hash: graph.report().input_hash.clone(),
@@ -12422,10 +12422,11 @@ mod tests {
             "export const retainedValue = 42;\n",
         )
         .unwrap();
-        let graph = capture(&admission.project_root, "index.js", GraphOptions::default()).unwrap();
+        let mut graph =
+            capture(&admission.project_root, "index.js", GraphOptions::default()).unwrap();
         let capsule = capsule::encode(&graph).unwrap();
         admission.source_capsule =
-            Some(retain_native_session_source_capsule(root, &graph).unwrap());
+            Some(retain_native_session_source_capsule(root, &mut graph).unwrap());
         (admission, capsule.bytes().to_vec())
     }
 
@@ -12594,10 +12595,11 @@ mod tests {
         let root = temp.path().join("evidence");
         let (admission, original) = frozen_source_fixture(&root, 153);
         let binding = admission.source_capsule.as_ref().unwrap();
-        let graph = capture(&admission.project_root, "index.js", GraphOptions::default()).unwrap();
+        let mut graph =
+            capture(&admission.project_root, "index.js", GraphOptions::default()).unwrap();
         let before = forensic_state_snapshot(&root);
         assert_eq!(
-            retain_native_session_source_capsule(&root, &graph).unwrap(),
+            retain_native_session_source_capsule(&root, &mut graph).unwrap(),
             *binding
         );
         assert_eq!(forensic_state_snapshot(&root), before);
@@ -12608,7 +12610,7 @@ mod tests {
         // An incomplete retained object is still charged and never repaired.
         let path = source_capsule_path(&root, binding).unwrap();
         std::fs::write(&path, &original[..12]).unwrap();
-        assert!(retain_native_session_source_capsule(&root, &graph).is_err());
+        assert!(retain_native_session_source_capsule(&root, &mut graph).is_err());
         assert_eq!(std::fs::read(path).unwrap(), original[..12]);
     }
 
@@ -12622,8 +12624,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("evidence");
         let (admission, original) = frozen_source_fixture(&root, 155);
-        let graph = capture(&admission.project_root, "index.js", GraphOptions::default()).unwrap();
-        let proof = retain_native_session_source_capsule_with_proof(&root, &graph).unwrap();
+        let mut graph =
+            capture(&admission.project_root, "index.js", GraphOptions::default()).unwrap();
+        let proof = retain_native_session_source_capsule_with_proof(&root, &mut graph).unwrap();
         assert_eq!(proof.encoded_capsule().bytes(), original.as_slice());
         assert!(proof.verify_on_disk(&root, &admission));
 

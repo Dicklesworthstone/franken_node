@@ -1414,8 +1414,14 @@ impl NativeSourceGraphHint {
             return None;
         }
         let authenticated_pin = snapshot.input_hash().to_owned();
-        let graph =
-            paths.restore_frozen_source(snapshot, entrypoint, options, Some(&authenticated_pin))?;
+        // The signed report above matches the file operand exactly. Directory
+        // selection still takes the separate file-first cold capture path.
+        let graph = snapshot.verify_live_for_retention(
+            paths.project_root(),
+            entrypoint,
+            options,
+            &authenticated_pin,
+        )?;
         self.restored_with = Some(verifying_key);
         Some(graph)
     }
@@ -14503,7 +14509,7 @@ impl EngineDispatcher {
         // so signed `[security.child_process_spawn]` policy subjects stay valid
         // inside the worker, and carry the supervisor pin out-of-band.
         #[cfg(unix)]
-        let admitted_source_graph = if config.runtime.frozen_modules == Some(true) {
+        let mut admitted_source_graph = if config.runtime.frozen_modules == Some(true) {
             let root = project_paths.project_root();
             let entrypoint = project_paths
                 .entrypoint()
@@ -14582,7 +14588,7 @@ impl EngineDispatcher {
         // that must conservatively remain unknown to a later fleet drain.
         #[cfg(unix)]
         let retained_source_capsule = admitted_source_graph
-            .as_ref()
+            .as_mut()
             .map(|graph| {
                 crate::ops::native_session_inventory::retain_native_session_source_capsule_with_proof(
                     &prepared_evidence_directories.2,
@@ -25983,9 +25989,16 @@ mod tests {
         assert!(!payload.contains("capsule_base64"));
         assert!(!payload.contains("private text"));
         for pin in [None, Some(report.input_hash.as_str())] {
-            let restored = lookup(&options, pin).expect("exact same inputs");
+            let mut restored = lookup(&options, pin).expect("exact same inputs");
             assert_eq!(restored.report(), &report);
-            assert_eq!(capsule::encode(&restored).unwrap().bytes(), capsule.bytes());
+            let proof = crate::ops::native_session_inventory::retain_native_session_source_capsule_with_proof(
+                root,
+                &mut restored,
+            )
+            .unwrap();
+            assert_eq!(proof.encoded_capsule().bytes(), capsule.bytes());
+            assert_eq!(proof.binding().capsule_digest, capsule.digest());
+            assert_eq!(proof.binding().graph_input_hash, report.input_hash);
         }
         assert!(lookup(&options, Some(&format!("sha256:{}", "0".repeat(64)))).is_none());
         let custom = GraphOptions {

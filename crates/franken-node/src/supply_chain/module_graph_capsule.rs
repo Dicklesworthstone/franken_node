@@ -176,6 +176,18 @@ pub fn encode(graph: &CapturedModuleGraph) -> Result<EncodedCapsule> {
     })
 }
 
+/// Consume only a frame made from this immutable capture by the live verifier.
+/// A cold capture (or a second retention attempt) still seals the inputs here.
+#[cfg(unix)]
+pub(crate) fn take_or_encode_for_retention(
+    graph: &mut CapturedModuleGraph,
+) -> Result<EncodedCapsule> {
+    match graph.retention_capsule.take() {
+        Some(encoded) => Ok(encoded),
+        None => encode(graph),
+    }
+}
+
 fn capsule_parts(graph: &CapturedModuleGraph) -> Result<(Header, Vec<&[u8]>)> {
     if graph.inputs.len() > MAX_PROBES {
         return Err(limit());
@@ -663,6 +675,45 @@ impl AdmittedSourceGraphWire {
         expected_options: &GraphOptions,
         expected_graph_hash: Option<&str>,
     ) -> Option<CapturedModuleGraph> {
+        self.reconstruct(
+            project,
+            entrypoint,
+            expected_options,
+            expected_graph_hash,
+            false,
+        )
+    }
+
+    /// Only the supervisor needs the complete forensic frame. Require a
+    /// source-free report and a pin just authenticated by the hint reader.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_live_for_retention(
+        self,
+        project: &Path,
+        entrypoint: &str,
+        expected_options: &GraphOptions,
+        authenticated_pin: &str,
+    ) -> Option<CapturedModuleGraph> {
+        if !self.is_probe_only() {
+            return None;
+        }
+        self.reconstruct(
+            project,
+            entrypoint,
+            expected_options,
+            Some(authenticated_pin),
+            true,
+        )
+    }
+
+    fn reconstruct(
+        self,
+        project: &Path,
+        entrypoint: &str,
+        expected_options: &GraphOptions,
+        expected_graph_hash: Option<&str>,
+        retain_frame: bool,
+    ) -> Option<CapturedModuleGraph> {
         if !valid_hash(&self.capsule_digest) || !valid_hash(&self.input_hash) {
             return None;
         }
@@ -799,8 +850,21 @@ impl AdmittedSourceGraphWire {
             directory_operand,
             sources,
             inputs: recorded.entries,
+            #[cfg(unix)]
+            retention_capsule: None,
         };
         if let Some(size) = self.reprobe_capsule_bytes {
+            if retain_frame {
+                let encoded = encode(&graph).ok()?;
+                if encoded.bytes().len() != size || encoded.digest() != self.capsule_digest {
+                    return None;
+                }
+                #[cfg(unix)]
+                return Some(CapturedModuleGraph {
+                    retention_capsule: Some(encoded),
+                    ..graph
+                });
+            }
             // These are the worker's own live observations, already checked
             // against every probe. Stream the exact retained FNSGCAP1 frame
             // into its digest without a second copy of the source payload.
@@ -967,9 +1031,34 @@ mod tests {
         let options = GraphOptions::default();
         let pin = Some(restored.report().input_hash.as_str());
         let verify = |wire: AdmittedSourceGraphWire| {
-            wire.verify_live_and_reconstruct(root.path(), "app.mjs", &options, pin)
+            #[cfg(target_os = "linux")]
+            let supervisor = wire.clone().verify_live_for_retention(
+                root.path(),
+                "app.mjs",
+                &options,
+                &restored.report().input_hash,
+            );
+            let worker = wire.verify_live_and_reconstruct(root.path(), "app.mjs", &options, pin);
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(supervisor.is_some(), worker.is_some());
+                if let Some(mut graph) = supervisor {
+                    let buffer = graph.retention_capsule.as_ref().unwrap().bytes().as_ptr();
+                    let retained = take_or_encode_for_retention(&mut graph).unwrap();
+                    assert_eq!(retained.bytes().as_ptr(), buffer);
+                    assert_eq!(retained.bytes(), legacy);
+                    assert_eq!(retained.digest(), digest(&legacy));
+                    assert!(graph.retention_capsule.is_none());
+                    let sealed_again = take_or_encode_for_retention(&mut graph).unwrap();
+                    assert_eq!(sealed_again.bytes(), legacy);
+                    assert_ne!(sealed_again.bytes().as_ptr(), retained.bytes().as_ptr());
+                }
+            }
+            worker
         };
         let verified = verify(decoded).expect("live inputs reproduce the complete large capsule");
+        #[cfg(unix)]
+        assert!(verified.retention_capsule.is_none());
         assert_eq!(verified.report(), restored.report());
         assert_eq!(encode(&verified).unwrap().bytes(), legacy);
         assert!(

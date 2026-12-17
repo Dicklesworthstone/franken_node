@@ -362,6 +362,10 @@ pub struct CapturedModuleGraph {
     // Retain every consulted byte and negative observation for durable replay.
     // Directory descriptors are released when capture finishes.
     inputs: BTreeMap<String, Rc<Entry>>,
+    // A verified supervisor hint has already sealed these exact live inputs.
+    // Only retention can take the frame. It never travels in the report.
+    #[cfg(unix)]
+    retention_capsule: Option<capsule::EncodedCapsule>,
 }
 
 /// Source-free identity fields from a manifest retained by this graph. Missing
@@ -1047,6 +1051,8 @@ fn build(
         directory_operand,
         sources,
         inputs,
+        #[cfg(unix)]
+        retention_capsule: None,
     })
 }
 

@@ -25,7 +25,7 @@
      lockstep syscall audit, and native `--execute` replay fail closed explicitly
      rather than silently bypassing containment.
 
-## Machine-Checked Gate Matrix (27 Files, 423 Occurrences)
+## Machine-Checked Gate Matrix (28 Files, 426 Occurrences)
 
 The Linux and Not-Linux columns count the polarity of each Linux predicate.
 An odd number of enclosing `not(...)` operators makes it negative, including
@@ -59,6 +59,7 @@ inside `any(...)` or `all(...)`. The strict check compares both counts.
 | `crates/franken-node/src/security/isolation_backend.rs` | 23 | 20 | 3 | `kernel_and_containment` | `fail_closed_non_linux` | Bubblewrap (`bwrap`) binary probing, SHA-256 pinning, and Linux namespace flags; `not(target_os = "linux")` reports containment unavailable and fails closed. |
 | `crates/franken-node/src/supply_chain/module_dependency_topology.rs` | 19 | 18 | 1 | `module_graph_linux_only` | `cross_platform_fallback` | Linux-only root-override fields in topology capture; `not(target_os = "linux")` omits unsupported override metadata cleanly. |
 | `crates/franken-node/src/supply_chain/module_file_resolution.rs` | 2 | 2 | 0 | `module_graph_linux_only` | `cross_platform_fallback` | Linux can pin an absolute directory in one `openat2` lookup with `RESOLVE_NO_SYMLINKS`. Other Unix hosts and ineligible paths check the literal and canonical spellings and open the original directory with `O_NOFOLLOW`. All paths exclude operator state. |
+| `crates/franken-node/src/supply_chain/module_graph_capsule.rs` | 3 | 3 | 0 | `module_graph_linux_only` | `cross_platform_fallback` | The Linux supervisor seals the live source bytes once when it verifies a signed source-free report. Other Unix systems seal their fresh capture in inventory retention. Both paths verify identical capsule bytes on disk. Workers check the frame digest without retaining a second payload. |
 | `crates/franken-node/src/supply_chain/module_resolution_graph.rs` | 12 | 9 | 3 | `module_graph_linux_only` | `fail_closed_non_linux` | Linux-only captured root-override resolution paths; `not(target_os = "linux")` explicitly detects and refuses unsupported root overrides. |
 | `crates/franken-node/src/tools/benchmark_suite.rs` | 8 | 7 | 1 | `kernel_and_containment` | `fail_closed_non_linux` | Live triad process runner (`franken-node` vs `node` vs `bun`) uses Linux pipe-drain/process-group isolation; `not(target_os = "linux")` fails closed on live triad execution. |
 <!-- PARITY_MATRIX_END -->
