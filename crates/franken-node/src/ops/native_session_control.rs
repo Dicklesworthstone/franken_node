@@ -17,7 +17,7 @@ const CANCEL: u8 = 1;
 const DURABLE_EFFECT_ADMITTED: u8 = 2;
 const HEADER_LEN: usize = MAGIC.len() + 2;
 const FRAME_LEN: usize = HEADER_LEN + 16;
-const EFFECT_ADMISSION_ACK_FRAME_LEN: usize = FRAME_LEN + 8 + 32;
+pub(crate) const EFFECT_ADMISSION_ACK_FRAME_LEN: usize = FRAME_LEN + 8 + 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeSessionControlFrame {

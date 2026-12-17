@@ -1890,12 +1890,12 @@ fn read_adjacent_native_frame(
 }
 
 /// Owned by the response reader, never the supervisor's deadline loop. Each
-/// complete admission is signed and synchronized before its ACK is queued.
+/// complete admission is signed and synchronized before its ACK is sent.
 #[cfg(feature = "engine")]
 struct NativeSessionDurableOutput {
     nonce: String,
     journal: crate::ops::native_session_journal::NativeSessionEffectJournalWriter,
-    commands: std::sync::mpsc::SyncSender<NativeSessionControlCommand>,
+    controls: Arc<Mutex<NativeSessionControlRoute>>,
     offset: usize,
     journal_bytes: usize,
     started: bool,
@@ -2082,14 +2082,16 @@ impl NativeSessionDurableOutput {
                         .map_err(|error| {
                             format!("cannot durably admit native host effect: {error}")
                         })?;
-                    self.commands
-                        .try_send(NativeSessionControlCommand::DurableEffectAdmitted {
-                            sequence,
-                            request_hash: hash,
-                        })
-                        .map_err(|_| {
-                            "durable effect admission ACK could not be queued".to_string()
-                        })?;
+                    self.controls
+                        .lock()
+                        .map_err(|_| "native-session control route poisoned".to_string())?
+                        .send(
+                            &self.nonce,
+                            NativeSessionControlCommand::DurableEffectAdmitted {
+                                sequence,
+                                request_hash: hash,
+                            },
+                        )?;
                 }
                 NativeSessionJournalFrame::HostEffectCompleted {
                     schema_version,
@@ -3864,6 +3866,166 @@ enum NativeSessionControlCommand {
 }
 
 #[cfg(feature = "engine")]
+impl NativeSessionControlCommand {
+    fn write(self, stream: &mut impl Write, nonce: &str) -> std::result::Result<(), String> {
+        use crate::ops::native_session_control::{
+            write_cancel_request, write_effect_admission_ack,
+        };
+
+        match self {
+            Self::Cancel => write_cancel_request(stream, nonce)
+                .map_err(|error| format!("failed requesting native-session cancellation: {error}")),
+            Self::DurableEffectAdmitted {
+                sequence,
+                request_hash,
+            } => write_effect_admission_ack(stream, nonce, sequence, request_hash)
+                .map_err(|error| format!("failed acknowledging durable effect admission: {error}")),
+            Self::Release => Ok(()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_nonblocking(
+        self,
+        mut stream: &std::os::unix::net::UnixStream,
+        nonce: &str,
+    ) -> std::result::Result<(), String> {
+        use crate::ops::native_session_control::EFFECT_ADMISSION_ACK_FRAME_LEN;
+
+        // Encode into the largest control frame first. Make one socket
+        // attempt, even under signal pressure or a stalled peer.
+        let mut frame = [0; EFFECT_ADMISSION_ACK_FRAME_LEN];
+        let mut tail = &mut frame[..];
+        self.write(&mut tail, nonce)?;
+        let len = EFFECT_ADMISSION_ACK_FRAME_LEN - tail.len();
+        match stream.write(&frame[..len]) {
+            Ok(sent) if sent == len => Ok(()),
+            Ok(sent) => Err(format!(
+                "partial native-session control frame ({sent}/{len})"
+            )),
+            Err(error) => Err(format!("failed writing native-session control: {error}")),
+        }
+    }
+}
+
+/// The reader can acknowledge only after the parent has selected a route.
+/// A retained reader must never keep the parent-liveness socket open.
+#[cfg(feature = "engine")]
+enum NativeSessionControlRoute {
+    Closed,
+    Queued(std::sync::mpsc::SyncSender<NativeSessionControlCommand>),
+    #[cfg(target_os = "linux")]
+    Direct(std::sync::Weak<std::os::unix::net::UnixStream>),
+}
+
+#[cfg(feature = "engine")]
+impl NativeSessionControlRoute {
+    fn send(
+        &mut self,
+        nonce: &str,
+        command: NativeSessionControlCommand,
+    ) -> std::result::Result<(), String> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = nonce;
+        match self {
+            Self::Closed => Err("native-session control stream unavailable".to_string()),
+            Self::Queued(sender) => sender
+                .try_send(command)
+                .map_err(|_| "native-session control command could not be queued".to_string()),
+            #[cfg(target_os = "linux")]
+            Self::Direct(endpoint) => {
+                let stream = endpoint
+                    .upgrade()
+                    .ok_or_else(|| "native-session control stream released".to_string())?;
+                // Serialize ACKs with cancellation. Never append a second
+                // frame after a possibly partial nonblocking control write.
+                let result = command.write_nonblocking(&stream, nonce);
+                if result.is_err() {
+                    *self = Self::Closed;
+                }
+                result
+            }
+        }
+    }
+}
+
+#[cfg(feature = "engine")]
+enum NativeSessionRequestDelivery {
+    Threaded(NativeSessionRequestWriter),
+    #[cfg(target_os = "linux")]
+    Direct(Arc<std::os::unix::net::UnixStream>),
+}
+
+#[cfg(feature = "engine")]
+impl NativeSessionRequestDelivery {
+    fn start(
+        #[cfg(target_os = "linux")] mut stream: std::os::unix::net::UnixStream,
+        #[cfg(not(target_os = "linux"))] stream: impl Write + Send + 'static,
+        request: Zeroizing<Vec<u8>>,
+        nonce: &str,
+        controls: &Mutex<NativeSessionControlRoute>,
+    ) -> io::Result<Self> {
+        let mut route = controls
+            .lock()
+            .map_err(|_| io::Error::other("native-session control route poisoned"))?;
+        // A fresh Unix socket usually accepts an ordinary request at once.
+        // Bound the supervisor's work to one small, nonblocking attempt. If
+        // the kernel takes only a prefix, the owned writer sends the suffix
+        // before any controls. The original buffer stays zeroizing throughout.
+        #[cfg(target_os = "linux")]
+        let sent = if request.len() <= 2 * NATIVE_SESSION_PIPE_READ_BYTES
+            && stream.set_nonblocking(true).is_ok()
+        {
+            let sent = match stream.write(&request) {
+                Ok(count) => count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    0
+                }
+                Err(error) => return Err(error),
+            };
+            if sent == request.len() {
+                let endpoint = Arc::new(stream);
+                *route = NativeSessionControlRoute::Direct(Arc::downgrade(&endpoint));
+                return Ok(Self::Direct(endpoint));
+            }
+            stream.set_nonblocking(false)?;
+            sent
+        } else {
+            0
+        };
+        #[cfg(not(target_os = "linux"))]
+        let sent = 0;
+        let (commands, receiver) = std::sync::mpsc::sync_channel(1);
+        let writer = spawn_native_session_request_writer(
+            stream,
+            request,
+            sent,
+            nonce.to_string(),
+            commands,
+            receiver,
+        )?;
+        *route = NativeSessionControlRoute::Queued(writer.commands.clone());
+        Ok(Self::Threaded(writer))
+    }
+
+    fn finish(self, terminated: bool) -> std::result::Result<(), String> {
+        match self {
+            Self::Threaded(writer) => receive_native_session_request_writer(writer, terminated),
+            #[cfg(target_os = "linux")]
+            Self::Direct(stream) => {
+                drop(stream);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(feature = "engine")]
 struct NativeSessionRequestWriter {
     commands: std::sync::mpsc::SyncSender<NativeSessionControlCommand>,
     worker: thread::JoinHandle<()>,
@@ -3878,6 +4040,7 @@ struct NativeSessionRequestWriter {
 fn spawn_native_session_request_writer(
     mut stream: impl Write + Send + 'static,
     mut request_frame: Zeroizing<Vec<u8>>,
+    already_sent: usize,
     nonce: String,
     commands: std::sync::mpsc::SyncSender<NativeSessionControlCommand>,
     receiver: std::sync::mpsc::Receiver<NativeSessionControlCommand>,
@@ -3889,7 +4052,7 @@ fn spawn_native_session_request_writer(
         .name("franken-node-native-request-writer".to_string())
         .spawn(move || {
             let mut result = stream
-                .write_all(&request_frame)
+                .write_all(&request_frame[already_sent..])
                 .map_err(|error| format!("failed writing native-session request: {error}"));
             // The authenticated stream remains live until worker exit. The
             // serialized per-session signing seed does not need that lifetime.
@@ -3901,39 +4064,12 @@ fn spawn_native_session_request_writer(
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     };
-                    match command {
-                        NativeSessionControlCommand::Cancel => {
-                            if let Err(error) =
-                                crate::ops::native_session_control::write_cancel_request(
-                                    &mut stream,
-                                    &nonce,
-                                )
-                            {
-                                result = Err(format!(
-                                    "failed requesting native-session cancellation: {error}"
-                                ));
-                                break;
-                            }
-                        }
-                        NativeSessionControlCommand::DurableEffectAdmitted {
-                            sequence,
-                            request_hash,
-                        } => {
-                            if let Err(error) =
-                                crate::ops::native_session_control::write_effect_admission_ack(
-                                    &mut stream,
-                                    &nonce,
-                                    sequence,
-                                    request_hash,
-                                )
-                            {
-                                result = Err(format!(
-                                    "failed acknowledging durable effect admission: {error}"
-                                ));
-                                break;
-                            }
-                        }
-                        NativeSessionControlCommand::Release => break,
+                    if matches!(command, NativeSessionControlCommand::Release) {
+                        break;
+                    }
+                    result = command.write(&mut stream, &nonce);
+                    if result.is_err() {
+                        break;
                     }
                 }
             }
@@ -14560,12 +14696,12 @@ impl EngineDispatcher {
                 }
             }
         }
-        let (control_commands, control_receiver) = mpsc::sync_channel(1);
+        let controls = Arc::new(Mutex::new(NativeSessionControlRoute::Closed));
         let (durable_failure_sender, durable_failures) = mpsc::sync_channel(1);
         let durable_output = NativeSessionDurableOutput {
             nonce: nonce.clone(),
             journal: effect_journal,
-            commands: control_commands.clone(),
+            controls: Arc::clone(&controls),
             offset: 0,
             journal_bytes: 0,
             started: false,
@@ -14666,12 +14802,11 @@ impl EngineDispatcher {
                 return Err(dispatch_error.to_actionable().into());
             }
         };
-        let request_writer = match spawn_native_session_request_writer(
+        let request_writer = match NativeSessionRequestDelivery::start(
             stdin,
             request_frame,
-            nonce.clone(),
-            control_commands,
-            control_receiver,
+            &nonce,
+            &controls,
         ) {
             Ok(writer) => writer,
             Err(error) => {
@@ -14715,7 +14850,7 @@ impl EngineDispatcher {
             {
                 let cleanup = native_session_cleanup_failure(
                     kill_and_reap_native_session(&mut child, &containment, &mut session_inventory),
-                    Some(receive_native_session_request_writer(request_writer, true)),
+                    Some(request_writer.finish(true)),
                     Some(&receive_reader(stdout_reader, "response")),
                     Some(&receive_reader(stderr_reader, "diagnostics")),
                 );
@@ -14793,10 +14928,10 @@ impl EngineDispatcher {
                             observed_control_exit = child.try_wait().ok().flatten();
                         } else if let Some(drain_deadline) =
                             native_session_control_drain_deadline(started, timeout, Instant::now())
-                            && request_writer
-                                .commands
-                                .try_send(NativeSessionControlCommand::Cancel)
-                                .is_ok()
+                            // Never wait behind a reader at the deadline.
+                            && controls.try_lock().is_ok_and(|mut route| {
+                                route.send(&nonce, NativeSessionControlCommand::Cancel).is_ok()
+                            })
                         {
                             loop {
                                 let now = Instant::now();
@@ -14863,8 +14998,7 @@ impl EngineDispatcher {
                                 &mut session_inventory,
                             )
                         };
-                    let request_writer_cleanup =
-                        receive_native_session_request_writer(request_writer, true);
+                    let request_writer_cleanup = request_writer.finish(true);
                     let response_drain = receive_reader(stdout_reader, "response");
                     let diagnostic_drain = receive_reader(stderr_reader, "diagnostics");
                     let diagnostics_complete = diagnostic_drain
@@ -14981,7 +15115,7 @@ impl EngineDispatcher {
                             &containment,
                             &mut session_inventory,
                         ),
-                        Some(receive_native_session_request_writer(request_writer, true)),
+                        Some(request_writer.finish(true)),
                         Some(&receive_reader(stdout_reader, "response")),
                         Some(&receive_reader(stderr_reader, "diagnostics")),
                     );
@@ -15000,7 +15134,7 @@ impl EngineDispatcher {
             }
         };
 
-        let request_write_result = receive_native_session_request_writer(request_writer, false);
+        let request_write_result = request_writer.finish(false);
         let mut response_result = receive_reader(stdout_reader, "response");
         let diagnostic_result = receive_reader(stderr_reader, "diagnostics");
         if !status.success() {
@@ -20818,6 +20952,106 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "engine", target_os = "linux"))]
+    #[test]
+    fn native_control_socket_preserves_every_byte_on_direct_partial_and_large_requests() {
+        use nix::sys::socket::{setsockopt, sockopt::SndBuf};
+        use sha2::{Digest, Sha256};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let nonce = "019a7f53-c180-7001-8001-000000000073";
+        // Independent SHA-256 over request, FNCTRL v1 ACK and cancel, with
+        // RFC UUID bytes and a little-endian sequence. Linux shrinks its
+        // first write below 16 KiB on the constrained send buffers.
+        let short = "96516f3c4e74303d6a81a723b8286a3d6842964b610890e30b57eb2f1314e1a4";
+        let boundary = "9685fa5c80f9c19c9391f0b777bce6f456f008d2e7d0cbdf0ef7592021be72b4";
+        let long = "bb11d0138369036460e254e179416ad77a100d82f96998562a45c9b3ee3e8e52";
+        let cancel = NativeSessionControlCommand::Cancel;
+        let admission = NativeSessionControlCommand::DurableEffectAdmitted {
+            sequence: 71,
+            request_hash: [0xab; 32],
+        };
+        for (size, buffer, direct, digest) in [
+            (6158, 0, true, short),
+            (16384, 0, true, boundary),
+            (16384, 2048, false, boundary),
+            (16384, 4096, false, boundary),
+            (16385, 0, false, long),
+        ] {
+            let (parent, mut worker) = UnixStream::pair().unwrap();
+            worker
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            parent
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            if buffer != 0 {
+                setsockopt(&parent, SndBuf, &buffer).unwrap();
+            }
+            let route = Mutex::new(NativeSessionControlRoute::Closed);
+            let payload = (0..size).map(|i| ((17 + i) % 251) as u8).collect();
+            let delivery =
+                NativeSessionRequestDelivery::start(parent, Zeroizing::new(payload), nonce, &route)
+                    .unwrap();
+            assert_eq!(
+                matches!(delivery, NativeSessionRequestDelivery::Direct(_)),
+                direct
+            );
+            route.lock().unwrap().send(nonce, admission).unwrap();
+            let mut observed = vec![0; size + 66 + 26];
+            worker.read_exact(&mut observed[..size + 66]).unwrap();
+            route.try_lock().unwrap().send(nonce, cancel).unwrap();
+            worker.read_exact(&mut observed[size + 66..]).unwrap();
+            assert_eq!(hex::encode(Sha256::digest(&observed)), digest);
+            delivery.finish(false).unwrap();
+            assert_eq!(worker.read(&mut [0]).unwrap(), 0);
+            assert!(route.lock().unwrap().send(nonce, cancel).is_err());
+        }
+    }
+
+    #[cfg(all(feature = "engine", target_os = "linux"))]
+    #[test]
+    fn native_control_socket_stalls_fail_closed_and_never_reuse_a_failed_frame() {
+        use nix::sys::socket::{setsockopt, sockopt::SndBuf};
+        use std::os::unix::net::UnixStream;
+
+        let nonce = "019a7f53-c180-7001-8001-000000000073";
+        let (parent, mut worker) = UnixStream::pair().unwrap();
+        setsockopt(&parent, SndBuf, &2048).unwrap();
+        let timeout = Some(std::time::Duration::from_secs(2));
+        parent.set_write_timeout(timeout).unwrap();
+        worker.set_read_timeout(timeout).unwrap();
+        let route = Mutex::new(NativeSessionControlRoute::Closed);
+        let delivery =
+            NativeSessionRequestDelivery::start(parent, Zeroizing::new(vec![42]), nonce, &route)
+                .unwrap();
+        let cancel = NativeSessionControlCommand::Cancel;
+        let mut sent = 0;
+        for _ in 0..4096 {
+            if route.try_lock().unwrap().send(nonce, cancel).is_err() {
+                break;
+            }
+            sent += 1;
+        }
+        assert!(sent > 0 && sent < 4096);
+        assert!(matches!(
+            *route.lock().unwrap(),
+            NativeSessionControlRoute::Closed
+        ));
+        let mut first = [0];
+        worker.read_exact(&mut first).unwrap();
+        assert_eq!(first, [42]);
+        for _ in 0..sent {
+            crate::ops::native_session_control::read_cancel_request(&mut worker, nonce).unwrap();
+        }
+        // Even with a writable socket again, never continue after an
+        // ambiguous write. The supervisor must take the kill/reap path.
+        assert!(route.try_lock().unwrap().send(nonce, cancel).is_err());
+        delivery.finish(true).unwrap();
+        assert_eq!(worker.read(&mut [0]).unwrap(), 0);
+    }
+
     #[cfg(all(feature = "engine", unix))]
     #[test]
     fn native_control_writer_keeps_parent_liveness_open_after_cancellation() {
@@ -20833,6 +21067,7 @@ mod tests {
         let writer = spawn_native_session_request_writer(
             parent,
             Zeroizing::new(b"initial-request".to_vec()),
+            0,
             nonce.to_string(),
             commands,
             receiver,
@@ -20888,6 +21123,7 @@ mod tests {
         let writer = spawn_native_session_request_writer(
             BlockedWriter { entered, release },
             Zeroizing::new(vec![1]),
+            0,
             "00000000-0000-4000-8000-000000000184".to_string(),
             commands,
             receiver,
@@ -20941,6 +21177,7 @@ mod tests {
                 resume: paused,
             },
             Zeroizing::new(vec![1]),
+            0,
             "00000000-0000-4000-8000-000000000185".to_string(),
             commands,
             receiver,
@@ -33860,7 +34097,7 @@ exec "$2" pinned-worker-image"#,
         let observer = NativeSessionDurableOutput {
             nonce: nonce.to_string(),
             journal,
-            commands,
+            controls: Arc::new(Mutex::new(NativeSessionControlRoute::Queued(commands))),
             offset: 0,
             journal_bytes: 0,
             started: false,
@@ -34312,6 +34549,66 @@ exec "$2" pinned-worker-image"#,
             }
             assert!(observer.finish(&wire).is_none(), "{fault}");
             assert!(receiver.try_recv().is_err());
+        }
+    }
+
+    #[cfg(all(feature = "engine", target_os = "linux"))]
+    #[test]
+    fn native_control_socket_sends_only_persisted_admissions_and_releases_with_a_live_reader() {
+        use crate::ops::native_session_control::{NativeSessionControlFrame, read_control_frame};
+        use std::os::unix::net::UnixStream;
+
+        for valid in [false, true] {
+            let (_dir, mut observer, _receiver, key, path) = durable_observer_fixture();
+            let (parent, mut worker) = UnixStream::pair().unwrap();
+            worker.set_nonblocking(true).unwrap();
+            let delivery = NativeSessionRequestDelivery::start(
+                parent,
+                Zeroizing::new(b"request".to_vec()),
+                &observer.nonce,
+                &observer.controls,
+            )
+            .unwrap();
+            assert!(matches!(delivery, NativeSessionRequestDelivery::Direct(_)));
+            let mut request = [0; 7];
+            worker.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"request");
+            let mut frame = durable_observer_admission(&observer.nonce, 0);
+            let header = std::fs::read(&path).unwrap();
+            observer.observe(&frame[..frame.len() - 1]).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), header);
+            assert_eq!(
+                worker.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            if valid {
+                observer.observe(&frame).unwrap();
+                let ack = read_control_frame(&mut worker, &observer.nonce).unwrap();
+                assert_eq!(
+                    ack,
+                    NativeSessionControlFrame::DurableEffectAdmitted {
+                        sequence: 0,
+                        request_hash: [0xab; 32],
+                    }
+                );
+                let saved =
+                    frankenengine_verifier_sdk::native_session::verify_native_session_effect_journal(
+                        &std::fs::read(&path).unwrap(),
+                        &key,
+                        &observer.nonce,
+                        &"ab".repeat(32),
+                    )
+                    .unwrap();
+                assert_eq!(saved.admitted_provider_calls, 1);
+                assert_eq!(saved.indeterminate_provider_calls, 1);
+            } else {
+                *frame.last_mut().unwrap() ^= 1;
+                assert!(observer.observe(&frame).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), header);
+            }
+            delivery.finish(false).unwrap();
+            assert_eq!(worker.read(&mut [0]).unwrap(), 0);
+            drop(observer);
         }
     }
 
