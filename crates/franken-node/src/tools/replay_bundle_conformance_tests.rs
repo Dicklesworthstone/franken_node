@@ -27,78 +27,80 @@ fn trusted_test_key_id() -> String {
         .to_string()
 }
 
-/// Test integer overflow scenarios in event sequence numbering
+/// Large application sequence values never become timeline offsets or parent indices.
 #[test]
 fn test_event_sequence_overflow_protection() {
-    // Create a large number of events to test overflow scenarios
-    let incident_id = "INC-OVERFLOW-001";
-    let mut events = Vec::new();
-
-    // Test with events at the edge of index limits
-    for i in (u64::MAX - 100)..=u64::MAX {
-        if i == u64::MAX {
-            break;
-        } // Avoid actual overflow in test setup
-        events.push(RawEvent::new(
-            format!("2026-02-20T10:00:00.{:06}Z", i % 1_000_000),
-            EventType::StateChange,
-            serde_json::json!({"seq": i}),
-        ));
-
-        // Limit test size to avoid excessive memory usage
-        if events.len() > 1000 {
-            break;
-        }
-    }
-
-    // Should handle large sequences gracefully
-    let result = generate_replay_bundle(incident_id, &events);
-    match result {
-        Ok(bundle) => {
-            assert!(!bundle.timeline.is_empty());
-            // Sequence numbers should be bounded
-            for event in &bundle.timeline {
-                assert!(event.sequence_number > 0);
-                assert!(event.sequence_number <= u64::MAX);
-            }
-        }
-        Err(_) => {
-            // Acceptable to fail gracefully with very large sequences
-        }
+    let events: Vec<_> = (u64::MAX - 100..=u64::MAX)
+        .rev()
+        .map(|i| {
+            RawEvent::new(
+                format!("2026-02-20T10:00:00.{:06}Z", i % 1_000_000),
+                EventType::StateChange,
+                serde_json::json!({"seq": i}),
+            )
+            .with_causal_parent(i)
+        })
+        .collect();
+    let bundle = generate_replay_bundle("INC-OVERFLOW-001", &events).unwrap();
+    assert_eq!(bundle.timeline.len(), 101);
+    for (number, event) in (1_u64..).zip(&bundle.timeline) {
+        assert_eq!(event.sequence_number, number);
+        assert_eq!(
+            event.payload["seq"].as_u64(),
+            Some(u64::MAX - (101 - number))
+        );
+        assert_eq!(event.causal_parent, None);
     }
 }
 
-/// Test path traversal validation edge cases
-// FIXME(bd-yom8c): targets module-private fn `validate_relative_evidence_ref` in
-// `replay_bundle` (not reachable from this sibling test module without changing prod
-// visibility); gated until prod re-exports it or the test moves inline.
-#[cfg(any())]
 #[test]
 fn test_evidence_ref_path_traversal_validation() {
-    // Valid relative paths should pass
-    assert!(validate_relative_evidence_ref("logs/event.json").is_ok());
-    assert!(validate_relative_evidence_ref("nested/dir/file.txt").is_ok());
-    assert!(validate_relative_evidence_ref("file.json").is_ok());
+    let mut package = negative_path_evidence_package();
+    for reference in [
+        "logs/event.json",
+        "nested/dir/file.txt",
+        "file.json",
+        ".",
+        "trust/artifact.json",
+    ] {
+        package.evidence_refs[0] = reference.to_owned();
+        package.events[0].provenance_ref = reference.to_owned();
+        let bundle = generate_replay_bundle_from_evidence(&package).unwrap();
+        assert_eq!(bundle.evidence_refs, package.evidence_refs);
+        assert!(validate_bundle_integrity(&bundle).unwrap(), "{reference}");
+    }
 
-    // Path traversal attempts should fail
-    assert!(validate_relative_evidence_ref("../../../etc/passwd").is_err());
-    assert!(validate_relative_evidence_ref("./../../secret").is_err());
-    assert!(validate_relative_evidence_ref("logs/../../../secret").is_err());
-    assert!(validate_relative_evidence_ref("logs/./../../secret").is_err());
-
-    // Absolute paths should fail
-    assert!(validate_relative_evidence_ref("/etc/passwd").is_err());
-    assert!(validate_relative_evidence_ref("/absolute/path").is_err());
-
-    // Edge cases
-    assert!(validate_relative_evidence_ref("").is_err());
-    assert!(validate_relative_evidence_ref("   ").is_err());
-    assert!(validate_relative_evidence_ref(".").is_ok()); // Current dir is OK
-    assert!(validate_relative_evidence_ref("..").is_err()); // Parent dir not OK
-
-    // Windows-style paths should be handled
-    assert!(validate_relative_evidence_ref("C:\\windows\\system32").is_err());
-    assert!(validate_relative_evidence_ref("\\\\server\\share").is_err());
+    let mut bundle = generate_replay_bundle_from_evidence(&package).unwrap();
+    for rejected in [
+        "../../../etc/passwd",
+        "./../../secret",
+        "logs/../../../secret",
+        "logs/./../../secret",
+        "/etc/passwd",
+        "/absolute/path",
+        "",
+        "   ",
+        "..",
+        r"C:\windows\system32",
+        r"\\server\share",
+        "C:/windows/system32",
+        "z:other-project",
+        "logs/\0event",
+        "logs/event\n",
+    ] {
+        package.evidence_refs[0] = rejected.to_owned();
+        package.events[0].provenance_ref = rejected.to_owned();
+        bundle.evidence_refs[0] = rejected.to_owned();
+        for error in [
+            generate_replay_bundle_from_evidence(&package).unwrap_err(),
+            validate_bundle_integrity(&bundle).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, ReplayBundleError::EvidenceRefNotRelative { reference } if reference == rejected),
+                "{rejected:?} produced {error:?}"
+            );
+        }
+    }
 }
 
 /// Test JSON canonicalization determinism
@@ -160,113 +162,145 @@ fn test_float_rejection_in_canonicalization() {
     assert!(canonicalize_value(&large_int, "$.large").is_ok());
 }
 
-/// Test chunking logic with edge cases
-// FIXME(bd-yom8c): targets module-private fn `chunk_timeline` in `replay_bundle` (not
-// reachable from this sibling test module without changing prod visibility); gated until
-// prod re-exports it or the test moves inline.
-#[cfg(any())]
-#[test]
-fn test_bundle_chunking_edge_cases() {
-    let bundle_id = uuid::Uuid::now_v7();
-
-    // Empty timeline should produce single empty chunk
-    let empty_chunks = chunk_timeline(bundle_id, &[]).unwrap();
-    assert_eq!(empty_chunks.len(), 1);
-    assert_eq!(empty_chunks[0].event_count, 0);
-    assert_eq!(empty_chunks[0].chunk_index, 0);
-    assert_eq!(empty_chunks[0].total_chunks, 1);
-
-    // Single small event should fit in one chunk
-    let small_event = TimelineEvent {
-        sequence_number: 1,
-        timestamp: "2026-02-20T10:00:00.000000Z".to_string(),
-        event_type: EventType::StateChange,
-        payload: serde_json::json!({"small": "payload"}),
-        causal_parent: None,
-    };
-
-    let single_chunks = chunk_timeline(bundle_id, &[small_event]).unwrap();
-    assert_eq!(single_chunks.len(), 1);
-    assert_eq!(single_chunks[0].event_count, 1);
-
-    // Test maximum size event (just under limit)
-    let large_payload = "x".repeat(MAX_BUNDLE_BYTES - 1000); // Leave room for JSON structure
-    let large_event = TimelineEvent {
-        sequence_number: 1,
-        timestamp: "2026-02-20T10:00:00.000000Z".to_string(),
-        event_type: EventType::StateChange,
-        payload: serde_json::json!({"large": large_payload}),
-        causal_parent: None,
-    };
-
-    // Should succeed for events just under the limit
-    let result = chunk_timeline(bundle_id, &[large_event]);
-    assert!(result.is_ok());
+// A canonical state_change with this timestamp, a one-digit sequence, null parent
+// and {"large":""} is 135 UTF-8 bytes before adding the payload characters.
+fn large_event(padding: usize) -> RawEvent {
+    RawEvent::new(
+        "2026-02-20T10:00:00Z",
+        EventType::StateChange,
+        serde_json::json!({"large": "x".repeat(padding)}),
+    )
 }
 
-/// Test oversized event rejection
-// FIXME(bd-yom8c): targets module-private fn `chunk_timeline` in `replay_bundle` (not
-// reachable from this sibling test module without changing prod visibility); gated until
-// prod re-exports it or the test moves inline.
-#[cfg(any())]
+#[test]
+fn test_bundle_chunking_edge_cases() {
+    // Independent SHA-256 vectors use replay_bundle_hash_v1: followed by the
+    // compact, sorted-key JSON array, including its brackets and commas.
+    let empty = generate_replay_bundle("INC-EMPTY", &[]).unwrap();
+    assert_eq!(empty.chunks.len(), 1);
+    let chunk = &empty.chunks[0];
+    assert_eq!(
+        (chunk.chunk_index, chunk.total_chunks, chunk.event_count),
+        (0, 1, 0)
+    );
+    assert!(chunk.events.is_empty());
+    assert_eq!(chunk.compressed_size_bytes, 0);
+    assert_eq!(
+        chunk.chunk_hash,
+        "5a93ed848ebacfd8b22d6f4f64968c161e2c3f82f329537af338d1aaa4114e11"
+    );
+
+    let mut small = RawEvent::new(
+        "2026-02-20T10:00:00Z",
+        EventType::StateChange,
+        serde_json::json!({"small": "payload"}),
+    );
+    let one = generate_replay_bundle("INC-ONE", std::slice::from_ref(&small)).unwrap();
+    assert_eq!(one.chunks.len(), 1);
+    assert_eq!(one.chunks[0].event_count, 1);
+    assert_eq!(
+        one.chunks[0].chunk_hash,
+        "e9a41fc4098ade5bc31e9e91dfa6d5fb0f21c64aa60ef52ac173c53b6427136c"
+    );
+
+    let single = generate_replay_bundle("INC-LARGE", &[large_event(10_485_622)]).unwrap();
+    assert_eq!(single.chunks.len(), 1);
+    assert_eq!(
+        single.chunks[0].chunk_hash,
+        "fb47ed20d268aa86faec192675deee4d9a5b057c54a84693c3024941406deb62"
+    );
+    drop(single);
+
+    // 135 + padding + 142 bytes of event data, two brackets and a comma.
+    small.timestamp = "2026-02-20T10:00:00.000001Z".to_owned();
+    let exact =
+        generate_replay_bundle("INC-EXACT", &[large_event(10_485_480), small.clone()]).unwrap();
+    assert_eq!(exact.chunks.len(), 1);
+    assert_eq!(exact.chunks[0].event_count, 2);
+    assert_eq!(
+        exact.chunks[0].chunk_hash,
+        "2abcf5c8ecfaa61638617455d3d409b40b6b3863ac0e94ac6bf31df1ebcc73d0"
+    );
+    drop(exact);
+
+    let split = generate_replay_bundle("INC-SPLIT", &[large_event(10_485_481), small]).unwrap();
+    assert_eq!(split.manifest.chunk_count, 2);
+    assert_eq!(split.chunks.len(), 2);
+    for (index, chunk) in split.chunks.iter().enumerate() {
+        assert_eq!(chunk.bundle_id, split.bundle_id);
+        assert_eq!(usize::try_from(chunk.chunk_index).unwrap(), index);
+        assert_eq!(chunk.total_chunks, 2);
+        assert_eq!(chunk.event_count, 1);
+        assert_eq!(chunk.events, split.timeline[index..=index]);
+    }
+    assert_eq!(
+        split.chunks[0].chunk_hash,
+        "e610080f00b523c6de2c2b8a88fc409ae1cd3cf46ccf26925c3b4a4d5ca440f7"
+    );
+    assert_eq!(
+        split.chunks[1].chunk_hash,
+        "2c3ce805da1b01702339329c7e60f7f3d69b973a04f21ab565197994157b5776"
+    );
+}
+
 #[test]
 fn test_oversized_event_rejection() {
-    let bundle_id = uuid::Uuid::now_v7();
-
-    // Create an event that's definitely too large
-    let oversized_payload = "x".repeat(MAX_BUNDLE_BYTES + 1000);
-    let oversized_event = TimelineEvent {
-        sequence_number: 1,
-        timestamp: "2026-02-20T10:00:00.000000Z".to_string(),
-        event_type: EventType::StateChange,
-        payload: serde_json::json!({"oversized": oversized_payload}),
-        causal_parent: None,
-    };
-
-    let result = chunk_timeline(bundle_id, &[oversized_event]);
-    assert!(result.is_err());
-
-    match result {
-        Err(ReplayBundleError::OversizedEvent {
-            sequence_number, ..
-        }) => {
-            assert_eq!(sequence_number, 1);
-        }
-        _ => panic!("Expected OversizedEvent error"),
+    // The per-event cutoff is exclusive even though a chunk of multiple
+    // events may fill the entire 10 MiB budget.
+    for padding in [10_485_623, 10_485_624, MAX_BUNDLE_BYTES + 1000] {
+        let error = generate_replay_bundle("INC-OVERSIZE", &[large_event(padding)]).unwrap_err();
+        assert!(matches!(
+            error,
+            ReplayBundleError::OversizedEvent {
+                sequence_number: 1,
+                size_bytes,
+                max_bytes: 10_485_758,
+            } if size_bytes == padding + 135
+        ));
     }
 }
 
-/// Test timestamp normalization edge cases
-// FIXME(bd-yom8c): targets module-private fn `normalize_timestamp` in `replay_bundle` (not
-// reachable from this sibling test module without changing prod visibility); gated until
-// prod re-exports it or the test moves inline.
-#[cfg(any())]
 #[test]
 fn test_timestamp_normalization_edge_cases() {
-    // Valid RFC3339 timestamps should work
-    assert!(normalize_timestamp("2026-02-20T10:00:00.000000Z").is_ok());
-    assert!(normalize_timestamp("2026-02-20T10:00:00Z").is_ok());
-    assert!(normalize_timestamp("2026-02-20T10:00:00+00:00").is_ok());
-    assert!(normalize_timestamp("2026-02-20T10:00:00-05:00").is_ok());
-
-    // Invalid timestamps should fail
-    assert!(normalize_timestamp("invalid").is_err());
-    assert!(normalize_timestamp("2026-13-01T10:00:00Z").is_err()); // Invalid month
-    assert!(normalize_timestamp("2026-02-30T10:00:00Z").is_err()); // Invalid day
-    assert!(normalize_timestamp("2026-02-20T25:00:00Z").is_err()); // Invalid hour
-    assert!(normalize_timestamp("").is_err());
-
-    // Edge case timestamps
-    assert!(normalize_timestamp("1970-01-01T00:00:00Z").is_ok()); // Unix epoch
-    assert!(normalize_timestamp("2262-04-11T23:47:16.854775807Z").is_ok()); // Near i64 limit
-
-    // Test microsecond precision preservation
-    let (normalized, _) = normalize_timestamp("2026-02-20T10:00:00.123456Z").unwrap();
-    assert!(normalized.contains("123456"));
-
-    // Test timezone normalization to UTC
-    let (normalized, _) = normalize_timestamp("2026-02-20T15:00:00-05:00").unwrap();
-    assert!(normalized.contains("20:00:00")); // Should be converted to UTC
+    let generate = |input: &str| {
+        generate_replay_bundle(
+            "INC-TIME",
+            &[RawEvent::new(input, EventType::StateChange, Value::Null)],
+        )
+    };
+    let utc = "2026-02-20T10:00:00.000000Z";
+    for (input, expected) in [
+        (utc, utc),
+        ("2026-02-20T10:00:00Z", utc),
+        ("2026-02-20T10:00:00+00:00", utc),
+        ("2026-02-20T10:00:00-05:00", "2026-02-20T15:00:00.000000Z"),
+        ("2026-02-20T15:00:00-05:00", "2026-02-20T20:00:00.000000Z"),
+        ("1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000000Z"),
+        (
+            "2262-04-11T23:47:16.854775807Z",
+            "2262-04-11T23:47:16.854775Z",
+        ),
+        ("2026-02-20T10:00:00.123456Z", "2026-02-20T10:00:00.123456Z"),
+        ("2026-03-01T00:00:00+01:30", "2026-02-28T22:30:00.000000Z"),
+    ] {
+        let bundle = generate(input).unwrap();
+        assert_eq!(bundle.created_at, expected, "{input}");
+        assert_eq!(bundle.timeline[0].timestamp, expected);
+        assert_eq!(bundle.manifest.first_timestamp.as_deref(), Some(expected));
+        assert_eq!(bundle.manifest.last_timestamp.as_deref(), Some(expected));
+    }
+    for input in [
+        "invalid",
+        "2026-13-01T10:00:00Z",
+        "2026-02-30T10:00:00Z",
+        "2026-02-20T25:00:00Z",
+        "",
+    ] {
+        assert!(matches!(
+            generate(input),
+            Err(ReplayBundleError::TimestampParse { timestamp, .. }) if timestamp == input
+        ));
+    }
 }
 
 /// Test causal parent validation
@@ -309,17 +343,9 @@ fn test_causal_parent_validation() {
         .with_causal_parent(2), // Invalid - references event 2 which doesn't exist yet
     ];
 
-    // Should handle invalid causal parents gracefully
-    let result = generate_replay_bundle("INC-CAUSAL-002", &invalid_events);
-    match result {
-        Ok(bundle) => {
-            // If it succeeds, causal parent should be removed
-            assert_eq!(bundle.timeline[0].causal_parent, None);
-        }
-        Err(_) => {
-            // Acceptable to fail with invalid causal relationships
-        }
-    }
+    let orphan = generate_replay_bundle("INC-CAUSAL-002", &invalid_events).unwrap();
+    assert_eq!(orphan.timeline[0].causal_parent, None);
+    assert_eq!(orphan.chunks[0].events[0].causal_parent, None);
 }
 
 /// Test incident evidence package validation edge cases
@@ -444,65 +470,62 @@ fn test_integrity_validation_edge_cases() {
 /// Test memory exhaustion protection in large bundle scenarios
 #[test]
 fn test_large_bundle_memory_protection() {
-    // Create many small events to test memory usage
-    let mut events = Vec::new();
-    let max_reasonable_events = 10000; // Reasonable limit for test
-
-    for i in 0..max_reasonable_events {
-        events.push(RawEvent::new(
-            format!(
-                "2026-02-20T10:00:{:02}.{:06}Z",
-                i / 1_000_000,
-                i % 1_000_000
-            ),
-            EventType::StateChange,
-            serde_json::json!({"sequence": i}),
-        ));
-
-        // Test incrementally to catch memory issues early
-        if i > 0 && i % 1000 == 0 {
-            let result = generate_replay_bundle("INC-MEMORY-TEST", &events[..i]);
-            if let Ok(bundle) = result {
-                assert!(bundle.timeline.len() <= i);
-                // Ensure chunks are properly bounded
-                for chunk in &bundle.chunks {
-                    assert!(chunk.events.len() <= i);
-                    assert!(chunk.compressed_size_bytes < u64::MAX);
-                }
-            }
-            // It's OK if it fails with very large inputs - that's protection working
-        }
+    let events: Vec<_> = (0..10_000)
+        .map(|i| {
+            RawEvent::new(
+                format!("2026-02-20T10:00:00.{i:06}Z"),
+                EventType::StateChange,
+                serde_json::json!({"sequence": i}),
+            )
+        })
+        .collect();
+    for count in (1000..=events.len()).step_by(1000) {
+        let bundle = generate_replay_bundle("INC-MEMORY-TEST", &events[..count]).unwrap();
+        assert_eq!(bundle.timeline.len(), count);
+        assert_eq!(bundle.manifest.event_count, count);
+        assert_eq!(bundle.chunks.len(), 1);
+        let chunk = &bundle.chunks[0];
+        assert_eq!(chunk.events, bundle.timeline);
+        assert_eq!(chunk.event_count, count);
+        assert_eq!(chunk.first_sequence_number, 1);
+        assert_eq!(chunk.last_sequence_number, u64::try_from(count).unwrap());
+        assert!(chunk.compressed_size_bytes > 0);
+        assert!(usize::try_from(chunk.compressed_size_bytes).unwrap() < MAX_BUNDLE_BYTES);
     }
 }
 
-/// Test UUID v7 generation determinism
-// FIXME(bd-yom8c): targets module-private fn `deterministic_bundle_id` in `replay_bundle`
-// (not reachable from this sibling test module without changing prod visibility); gated
-// until prod re-exports it or the test moves inline.
-#[cfg(any())]
 #[test]
 fn test_uuid_v7_determinism() {
-    let incident_id = "INC-UUID-001";
-    let created_at = "2026-02-20T10:00:00.000000Z";
-    let timeline = vec![TimelineEvent {
-        sequence_number: 1,
-        timestamp: created_at.to_string(),
-        event_type: EventType::StateChange,
-        payload: serde_json::json!({"test": "uuid"}),
-        causal_parent: None,
-    }];
-
-    // Generate UUID multiple times - should be deterministic
-    let uuid1 = deterministic_bundle_id(incident_id, created_at, &timeline).unwrap();
-    let uuid2 = deterministic_bundle_id(incident_id, created_at, &timeline).unwrap();
-    assert_eq!(uuid1, uuid2);
-
-    // Verify it's UUID v7
-    assert_eq!(uuid1.get_version_num(), 7);
-
-    // Different inputs should produce different UUIDs
-    let uuid3 = deterministic_bundle_id("INC-UUID-002", created_at, &timeline).unwrap();
-    assert_ne!(uuid1, uuid3);
+    // Independent vectors use the first 80 bits of SHA-256 over
+    // replay_bundle_seed_v1: and sorted compact JSON, with UUIDv7 version
+    // and variant bits applied after prepending the 48-bit UTC millisecond.
+    let first = "019c7a7d-f100-7167-81ff-7117e3bc3934";
+    for (incident, input, payload, expected) in [
+        ("INC-UUID-001", "2026-02-20T10:00:00.000000Z", "uuid", first),
+        ("INC-UUID-001", "2026-02-20T05:00:00-05:00", "uuid", first),
+        (
+            "INC-UUID-002",
+            "2026-02-20T10:00:00Z",
+            "uuid",
+            "019c7a7d-f100-74f2-a19f-1d5c200bf03a",
+        ),
+        (
+            "INC-UUID-001",
+            "2026-02-20T10:00:00Z",
+            "uuid\0",
+            "019c7a7d-f100-7796-9bfc-69071b604af3",
+        ),
+    ] {
+        let events = [RawEvent::new(
+            input,
+            EventType::StateChange,
+            serde_json::json!({"test": payload}),
+        )];
+        let bundle = generate_replay_bundle(incident, &events).unwrap();
+        assert_eq!(bundle.bundle_id.get_version_num(), 7);
+        assert_eq!(bundle.bundle_id.to_string(), expected);
+        assert_eq!(generate_replay_bundle(incident, &events).unwrap(), bundle);
+    }
 }
 
 /// Test atomic file write operations

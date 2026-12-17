@@ -1286,7 +1286,11 @@ pub fn validate_incident_evidence_package(
 
 fn validate_relative_evidence_ref(reference: &str) -> Result<(), ReplayBundleError> {
     let path = Path::new(reference);
+    // A drive prefix can replace the incident root on Windows even when a
+    // bundle was collected on Unix and the prefix has no following slash.
+    let drive_prefixed = matches!(reference.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]);
     if reference.trim().is_empty()
+        || drive_prefixed
         || reference.starts_with('/')
         || reference.contains('\\')
         || reference.contains('\0')
@@ -4578,6 +4582,61 @@ mod tests {
     }
 
     #[test]
+    fn replay_bundle_requires_a_trusted_signature_even_with_valid_integrity() {
+        let incident_id = "INC-KEY-ROTATION";
+        let events = fixture_events();
+        let mut bundle = generate_replay_bundle(incident_id, &events).unwrap();
+        let hash = bundle.integrity_hash.clone();
+        assert!(validate_bundle_integrity(&bundle).unwrap());
+
+        let primary = fixture_trusted_key_id();
+        let backup = ed25519_dalek::SigningKey::from_bytes(&[43_u8; 32]);
+        let backup_id = crate::supply_chain::artifact_signing::KeyId::from_verifying_key(
+            &backup.verifying_key(),
+        )
+        .to_string();
+        let rotating = [backup_id.clone(), primary.clone()];
+        for trust in [
+            ReplayBundleTrust::NoTrustAnchor,
+            ReplayBundleTrust::TrustedKey(&primary),
+            ReplayBundleTrust::TrustedKeys(&rotating),
+        ] {
+            assert!(matches!(
+                verify_replay_bundle_integrity_and_signature(&bundle, trust),
+                Err(ReplayBundleError::SignatureMissing)
+            ));
+        }
+
+        sign_fixture_bundle(&mut bundle);
+        assert!(validate_bundle_integrity(&bundle).unwrap());
+        assert_eq!(bundle.integrity_hash, hash);
+        assert!(matches!(
+            replay_bundle(&bundle),
+            Err(ReplayBundleError::SignatureTrustAnchorMissing)
+        ));
+        assert!(matches!(
+            replay_bundle_with_trusted_keys(&bundle, &[]),
+            Err(ReplayBundleError::SignatureTrustAnchorMissing)
+        ));
+        assert!(matches!(
+            replay_bundle_with_trusted_key(&bundle, &backup_id),
+            Err(ReplayBundleError::SignatureKeyUntrusted)
+        ));
+        assert!(matches!(
+            replay_bundle_with_trusted_keys(&bundle, std::slice::from_ref(&backup_id)),
+            Err(ReplayBundleError::SignatureKeyUntrusted)
+        ));
+        for outcome in [
+            replay_bundle_with_trusted_key(&bundle, &primary).unwrap(),
+            replay_bundle_with_trusted_keys(&bundle, &rotating).unwrap(),
+        ] {
+            assert!(outcome.matched);
+            assert_eq!(outcome.event_count, events.len());
+            assert_eq!(outcome.incident_id, incident_id);
+        }
+    }
+
+    #[test]
     fn replay_bundle_signature_payload_is_domain_separated() {
         let bundle = signed_fixture_bundle("INC-RPL-SIG-DOMAIN");
         let payload = replay_bundle_signature_payload(&bundle);
@@ -6640,38 +6699,6 @@ mod proptest_replay_bundle_invariants {
                 reconstructed_bundle.integrity_hash, original_hash,
                 "reconstructed bundle should have same integrity hash"
             );
-        }
-
-        // Test 10: Signature validation context
-        // FIXME(bd-yom8c): std::env::set_var/remove_var are unsafe under edition 2024 and this
-        // crate is #![forbid(unsafe_code)], so this block cannot compile here. The test mutates
-        // the live process environment; it needs an env-injection seam to rewrite. Gated off
-        // (cfg(any()) is always false) with the body preserved verbatim for that rewrite.
-        #[cfg(any())]
-        {
-            // Test that bundle validation is context-aware for different signing scenarios
-            let bundle_with_signature = original_bundle.clone();
-
-            // Verify integrity in multiple contexts
-            for context in ["primary", "backup", "audit"] {
-                std::env::set_var("REPLAY_BUNDLE_VALIDATION_CONTEXT", context);
-
-                let integrity_result = validate_bundle_integrity(&bundle_with_signature);
-                match integrity_result {
-                    Ok(is_valid) => {
-                        // Context should not affect basic integrity for unsigned bundles
-                        assert!(
-                            is_valid,
-                            "context should not affect basic integrity: {}",
-                            context
-                        );
-                    }
-                    Err(_) => {
-                        // Context-specific validation failures may be acceptable
-                    }
-                }
-            }
-            std::env::remove_var("REPLAY_BUNDLE_VALIDATION_CONTEXT");
         }
 
         // Phase 5: Performance boundary test
