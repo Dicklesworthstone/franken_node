@@ -5,6 +5,7 @@
 //! Every conflict produces a reproducible fork log entry.
 
 use sha2::Digest;
+use std::collections::BTreeSet;
 
 /// Safety tier context for a lease conflict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +150,8 @@ pub struct ForkLogEntry {
     pub overlap_end: u64,
     pub resolution_winner: String,
     pub resolution_rule: String,
+    /// Cause of a halt recorded by process_conflicts, when known.
+    pub resolution_error_code: Option<&'static str>,
     pub halted: bool,
     pub trace_id: String,
     pub action_id: String,
@@ -159,42 +162,45 @@ pub struct ForkLogEntry {
 ///
 /// INV-OLC-CLASSIFIED: each detected pair is a conflict.
 pub fn detect_conflicts(leases: &[ActiveLease], resource: &str, now: u64) -> Vec<LeaseConflict> {
-    let relevant: Vec<&ActiveLease> = leases
+    active_pairs(&active_leases(leases, resource, now))
+        .map(|(conflict, _, _)| conflict)
+        .collect()
+}
+
+fn active_leases<'a>(leases: &'a [ActiveLease], resource: &str, now: u64) -> Vec<&'a ActiveLease> {
+    leases
         .iter()
         .filter(|l| l.resource == resource && l.granted_at <= now && l.expires_at > now)
-        .collect();
+        .collect()
+}
 
-    let mut conflicts = Vec::new();
-    for i in 0..relevant.len() {
-        for j in (i + 1)..relevant.len() {
-            let a = relevant[i];
-            let b = relevant[j];
-            // Overlap window
-            let start = a.granted_at.max(b.granted_at);
-            let end = a.expires_at.min(b.expires_at);
-            if start < end {
-                // Effective tier: highest of the two
-                let tier_a = ConflictTier::parse(&a.tier);
-                let tier_b = ConflictTier::parse(&b.tier);
-                let tier = match (tier_a, tier_b) {
-                    (ConflictTier::Dangerous, _) | (_, ConflictTier::Dangerous) => {
-                        ConflictTier::Dangerous
-                    }
-                    (ConflictTier::Risky, _) | (_, ConflictTier::Risky) => ConflictTier::Risky,
-                    _ => ConflictTier::Standard,
-                };
-                conflicts.push(LeaseConflict {
-                    lease_a: a.lease_id.clone(),
-                    lease_b: b.lease_id.clone(),
-                    resource: resource.to_string(),
-                    overlap_start: start,
-                    overlap_end: end,
-                    tier,
-                });
-            }
-        }
+fn pair_tier(a: &ActiveLease, b: &ActiveLease) -> ConflictTier {
+    use ConflictTier::{Dangerous, Risky, Standard};
+    match (ConflictTier::parse(&a.tier), ConflictTier::parse(&b.tier)) {
+        (Dangerous, _) | (_, Dangerous) => Dangerous,
+        (Risky, _) | (_, Risky) => Risky,
+        _ => Standard,
     }
-    conflicts
+}
+
+// Each selected interval contains now, so every pair has a nonempty overlap.
+// Keep input order and the actual records that established that overlap.
+fn active_pairs<'a>(
+    leases: &'a [&'a ActiveLease],
+) -> impl Iterator<Item = (LeaseConflict, &'a ActiveLease, &'a ActiveLease)> {
+    leases.iter().enumerate().flat_map(move |(i, &a)| {
+        leases[i + 1..].iter().map(move |&b| {
+            let conflict = LeaseConflict {
+                lease_a: a.lease_id.clone(),
+                lease_b: b.lease_id.clone(),
+                resource: a.resource.clone(),
+                overlap_start: a.granted_at.max(b.granted_at),
+                overlap_end: a.expires_at.min(b.expires_at),
+                tier: pair_tier(a, b),
+            };
+            (conflict, a, b)
+        })
+    })
 }
 
 /// Resolve a conflict using the given policy.
@@ -205,6 +211,29 @@ pub fn resolve_conflict(
     conflict: &LeaseConflict,
     policy: &ConflictPolicy,
     leases: &[ActiveLease],
+) -> Result<ConflictResolution, ConflictError> {
+    resolve_pair(conflict, policy, || {
+        if conflict.overlap_start >= conflict.overlap_end {
+            return None;
+        }
+        let unique = |id: &str| {
+            let mut candidates = leases.iter().filter(|l| {
+                l.lease_id == id
+                    && l.resource == conflict.resource
+                    && l.granted_at <= conflict.overlap_start
+                    && l.expires_at >= conflict.overlap_end
+            });
+            let candidate = candidates.next()?;
+            candidates.next().is_none().then_some(candidate)
+        };
+        Some((unique(&conflict.lease_a)?, unique(&conflict.lease_b)?))
+    })
+}
+
+fn resolve_pair<'a>(
+    conflict: &LeaseConflict,
+    policy: &ConflictPolicy,
+    lookup: impl FnOnce() -> Option<(&'a ActiveLease, &'a ActiveLease)>,
 ) -> Result<ConflictResolution, ConflictError> {
     if conflict.lease_a == conflict.lease_b {
         return Err(ConflictError::BothActive {
@@ -220,18 +249,16 @@ pub fn resolve_conflict(
         });
     }
 
-    let lease_a = leases.iter().find(|l| l.lease_id == conflict.lease_a);
-    let lease_b = leases.iter().find(|l| l.lease_id == conflict.lease_b);
-
-    let (a, b) = match (lease_a, lease_b) {
-        (Some(a), Some(b)) => (a, b),
-        _ => {
-            return Err(ConflictError::NoWinner {
-                lease_a: conflict.lease_a.clone(),
-                lease_b: conflict.lease_b.clone(),
-            });
-        }
-    };
+    let (a, b) = lookup().ok_or_else(|| ConflictError::NoWinner {
+        lease_a: conflict.lease_a.clone(),
+        lease_b: conflict.lease_b.clone(),
+    })?;
+    // A caller may present a previously detected conflict after a tier change.
+    if policy.halt_on_dangerous && pair_tier(a, b) == ConflictTier::Dangerous {
+        return Err(ConflictError::DangerousHalt {
+            resource: conflict.resource.clone(),
+        });
+    }
 
     // Deterministic resolution: purpose priority first, then earliest grant
     let priority_a = LeasePurposePriority::parse(&a.purpose) as u8;
@@ -254,12 +281,12 @@ pub fn resolve_conflict(
         let mut ha = sha2::Sha256::new();
         sha2::Digest::update(&mut ha, b"lease_conflict_v1:");
         sha2::Digest::update(&mut ha, a.lease_id.as_bytes());
-        let score_a = hex::encode(sha2::Digest::finalize(ha));
+        let score_a = ha.finalize();
 
         let mut hb = sha2::Sha256::new();
         sha2::Digest::update(&mut hb, b"lease_conflict_v1:");
         sha2::Digest::update(&mut hb, b.lease_id.as_bytes());
-        let score_b = hex::encode(sha2::Digest::finalize(hb));
+        let score_b = hb.finalize();
 
         if score_a >= score_b {
             (&a.lease_id, &b.lease_id, "hash_tiebreak")
@@ -340,8 +367,13 @@ pub fn fork_log_entry(
         (u64::try_from(action_id.len()).unwrap_or(u64::MAX)).to_le_bytes(),
     );
     sha2::Digest::update(&mut hasher, action_id.as_bytes());
-    let hash_hex = hex::encode(sha2::Digest::finalize(hasher));
-    let entry_id = format!("fork-{}", &hash_hex[..16]);
+    let mut entry_id = String::with_capacity(21);
+    entry_id.push_str("fork-");
+    for byte in &hasher.finalize()[..8] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        entry_id.push(HEX[usize::from(byte >> 4)] as char);
+        entry_id.push(HEX[usize::from(byte & 15)] as char);
+    }
 
     let (winner, rule, halted) = match resolution {
         Some(r) => (r.winner.clone(), r.rule_applied.clone(), r.halted),
@@ -357,6 +389,7 @@ pub fn fork_log_entry(
         overlap_end: conflict.overlap_end,
         resolution_winner: winner,
         resolution_rule: rule,
+        resolution_error_code: None,
         halted,
         trace_id: trace_id.to_string(),
         action_id: action_id.to_string(),
@@ -378,23 +411,41 @@ pub fn process_conflicts(
     Vec<ForkLogEntry>,
     Vec<ConflictError>,
 ) {
-    let conflicts = detect_conflicts(leases, resource, now);
+    let active = active_leases(leases, resource, now);
+    let mut ambiguous = BTreeSet::new();
+    if active.len() > 2 {
+        // A duplicate also makes any pair with a third lease ambiguous.
+        // For two identical IDs resolve_pair already reports BothActive.
+        let mut seen = BTreeSet::new();
+        for lease in &active {
+            if !seen.insert(lease.lease_id.as_str()) {
+                ambiguous.insert(lease.lease_id.as_str());
+            }
+        }
+    }
     let mut resolutions = Vec::new();
     let mut logs = Vec::new();
     let mut errors = Vec::new();
 
-    for conflict in &conflicts {
-        match resolve_conflict(conflict, policy, leases) {
+    for (conflict, a, b) in active_pairs(&active) {
+        let decision = resolve_pair(&conflict, policy, || {
+            (!ambiguous.contains(a.lease_id.as_str()) && !ambiguous.contains(b.lease_id.as_str()))
+                .then_some((a, b))
+        });
+        match decision {
             Ok(res) => {
-                match fork_log_entry(conflict, Some(&res), trace_id, action_id, timestamp) {
+                match fork_log_entry(&conflict, Some(&res), trace_id, action_id, timestamp) {
                     Ok(entry) => logs.push(entry),
                     Err(e) => errors.push(e),
                 }
                 resolutions.push(res);
             }
             Err(e) => {
-                match fork_log_entry(conflict, None, trace_id, action_id, timestamp) {
-                    Ok(entry) => logs.push(entry),
+                match fork_log_entry(&conflict, None, trace_id, action_id, timestamp) {
+                    Ok(mut entry) => {
+                        entry.resolution_error_code = Some(e.code());
+                        logs.push(entry);
+                    }
                     Err(log_err) => errors.push(log_err),
                 }
                 errors.push(e);
@@ -668,6 +719,114 @@ mod tests {
         let r2 = resolve_conflict(conflict, &policy(), &leases).unwrap();
         assert_eq!(r1.winner, r2.winner);
         assert_eq!(r1.rule_applied, r2.rule_applied);
+    }
+
+    #[test]
+    fn resolution_ignores_stale_and_unrelated_lease_ids() {
+        let mut leases = [
+            lease("A", "other", "MigrationHandoff", 10, 300, "Dangerous"),
+            lease("B", "r", "Operation", 10, 90, "Standard"),
+            lease("A", "r", "MigrationHandoff", 180, 90, "Standard"),
+            lease("A", "r", "Operation", 100, 100, "Standard"),
+            lease("B", "r", "StateWrite", 110, 50, "Standard"),
+        ];
+        let conflicts = detect_conflicts(&leases, "r", 120);
+        assert_eq!(conflicts.len(), 1);
+        let conflict = &conflicts[0];
+        let no_winner = resolve_conflict(conflict, &policy(), &leases[..4]).unwrap_err();
+        assert_eq!(no_winner.code(), "OLC_NO_WINNER");
+        for _ in 0..2 {
+            let result = resolve_conflict(conflict, &policy(), &leases).unwrap();
+            assert_eq!(result.winner, "B");
+            let (resolved, logs, errors) =
+                process_conflicts(&leases, "r", 120, &policy(), "tr", "act", "ts");
+            assert!(errors.is_empty());
+            assert_eq!(resolved.len(), 1);
+            assert_eq!(resolved[0].winner, "B");
+            assert_eq!(resolved[0].loser, "A");
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].resolution_winner, "B");
+            assert_eq!(logs[0].resolution_error_code, None);
+            assert_eq!((logs[0].overlap_start, logs[0].overlap_end), (110, 160));
+            leases.reverse();
+        }
+        leases[4].tier = "Dangerous".into();
+        assert_eq!(
+            resolve_conflict(conflict, &policy(), &leases).unwrap_err(),
+            ConflictError::DangerousHalt {
+                resource: "r".into()
+            }
+        );
+    }
+
+    #[test]
+    fn ambiguous_active_identity_cannot_win_against_a_third_lease() {
+        let leases = [
+            lease("a", "r", "Operation", 100, 60, "Standard"),
+            lease("a", "r", "MigrationHandoff", 100, 60, "Standard"),
+            lease("b", "r", "StateWrite", 110, 40, "Standard"),
+        ];
+        let conflict = &detect_conflicts(&leases, "r", 120)[1];
+        assert_eq!(
+            resolve_conflict(conflict, &policy(), &leases)
+                .unwrap_err()
+                .code(),
+            "OLC_NO_WINNER"
+        );
+        let (resolved, logs, errors) =
+            process_conflicts(&leases, "r", 120, &policy(), "tr", "act", "ts");
+        assert!(resolved.is_empty());
+        let expected = ["OLC_BOTH_ACTIVE", "OLC_NO_WINNER", "OLC_NO_WINNER"];
+        assert_eq!(errors.len(), expected.len());
+        assert_eq!(logs.len(), expected.len());
+        for ((log, error), code) in logs.iter().zip(&errors).zip(expected) {
+            assert_eq!(error.code(), code);
+            assert_eq!(log.resolution_error_code, Some(code));
+            assert!(log.halted);
+            assert_eq!(log.resolution_winner, "none");
+        }
+    }
+
+    #[test]
+    fn batch_order_and_hash_ties_match_independent_scores() {
+        // SHA-256("lease_conflict_v1:" || id) starts 7d63, 6d91, 2129 for A,B,C.
+        let leases = [
+            lease("C", "r", "Operation", 100, 60, "Standard"),
+            lease("expired", "r", "Operation", 10, 110, "Dangerous"),
+            lease("A", "r", "Operation", 100, 60, "Standard"),
+            lease("D", "r", "Operation", 100, 60, "Dangerous"),
+            lease("B", "r", "Operation", 100, 60, "Standard"),
+        ];
+        let (resolved, logs, errors) =
+            process_conflicts(&leases, "r", 120, &policy(), "tr", "act", "ts");
+        let pairs = logs
+            .iter()
+            .map(|l| (l.conflict_lease_a.as_str(), l.conflict_lease_b.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pairs,
+            [
+                ("C", "A"),
+                ("C", "D"),
+                ("C", "B"),
+                ("A", "D"),
+                ("A", "B"),
+                ("D", "B")
+            ]
+        );
+        assert_eq!(errors.len(), 3);
+        for index in [1, 3, 5] {
+            assert_eq!(
+                logs[index].resolution_error_code,
+                Some("OLC_DANGEROUS_HALT")
+            );
+        }
+        let winners = resolved
+            .iter()
+            .map(|r| (r.winner.as_str(), r.loser.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(winners, [("A", "C"), ("B", "C"), ("A", "B")]);
+        assert!(resolved.iter().all(|r| r.rule_applied == "hash_tiebreak"));
     }
 
     #[test]
@@ -1311,209 +1470,144 @@ mod tests {
         );
     }
 
-    // Saturating arithmetic tests for bd-8e9kv (commit a59141d5)
-    // Tests for 5 u64::try_from().unwrap_or(u64::MAX) sites in conflict resolution hash computation
-    //
-    // FIXME(bd-yom8c): the 5 `conflict_hash_*` tests below target the removed standalone helper
-    // `super::compute_conflict_resolution_hash`, which was inlined into `fork_log_entry` (its
-    // `entry_id` is the `fork-<16hex>` digest built from the 5 length-prefixed saturating sites).
-    // The helper no longer exists as a callable symbol anywhere in the crate, and the current
-    // hashing path is reachable only via `fork_log_entry`, which additionally enforces non-empty
-    // trace_id/action_id (INV-OLC-FORK-LOG) — so the empty-input case in
-    // `conflict_hash_all_five_saturation_sites` can no longer be exercised through prod. Gated
-    // (source preserved verbatim) until rewritten against the current `fork_log_entry` API.
+    // The vectors below come from Python hashlib.sha256 and struct.pack("<Q", n)
+    // over UTF-8 byte lengths and little-endian timestamps. Each vector must hold
+    // for both input orders, while the log retains the order it received.
+    fn assert_fork_id(mut conflict: LeaseConflict, trace: &str, action: &str, expected: &str) {
+        for timestamp in ["first", "second"] {
+            let entry = fork_log_entry(&conflict, None, trace, action, timestamp).unwrap();
+            assert_eq!(entry.entry_id, expected);
+            assert_eq!(entry.conflict_lease_a, conflict.lease_a);
+            assert_eq!(entry.conflict_lease_b, conflict.lease_b);
+            assert_eq!(entry.trace_id, trace);
+            assert_eq!(entry.action_id, action);
+            assert_eq!(entry.timestamp, timestamp);
+            std::mem::swap(&mut conflict.lease_a, &mut conflict.lease_b);
+        }
+    }
 
-    #[cfg(any())] // FIXME(bd-yom8c): removed helper compute_conflict_resolution_hash
+    fn fork_case(a: &str, b: &str, resource: &str, start: u64, end: u64) -> LeaseConflict {
+        LeaseConflict {
+            lease_a: a.into(),
+            lease_b: b.into(),
+            resource: resource.into(),
+            overlap_start: start,
+            overlap_end: end,
+            tier: ConflictTier::Standard,
+        }
+    }
+
     #[test]
     fn conflict_hash_normal_inputs() {
-        // Test normal case: small lease identifiers and conflict data hash correctly
-        // This verifies basic functionality after the saturating arithmetic fix
-
-        let conflict = LeaseConflict {
-            lease_a: "lease-a".into(),
-            lease_b: "lease-b".into(),
-            resource: "test-resource".to_string(),
-            overlap_start: 1640995200,
-            overlap_end: 1640998800,
-            tier: ConflictTier::Standard,
-        };
-
-        let hash1 = super::compute_conflict_resolution_hash(
+        let conflict = fork_case(
             "lease-a",
             "lease-b",
-            &conflict,
-            "trace-123",
-            "action-456",
+            "test-resource",
+            1640995200,
+            1640998800,
         );
-
-        // Should produce a valid hash
-        assert!(hash1.starts_with("fork-"), "Hash should have fork- prefix");
-        let hash_part = &hash1[5..]; // Remove "fork-" prefix
-        assert_eq!(hash_part.len(), 16, "Hash part should be 16 hex characters");
-        assert!(
-            hash_part.chars().all(|c| c.is_ascii_hexdigit()),
-            "Hash should be hex"
-        );
-
-        // Deterministic: same inputs should produce same hash
-        let hash2 = super::compute_conflict_resolution_hash(
-            "lease-a",
-            "lease-b",
-            &conflict,
-            "trace-123",
-            "action-456",
-        );
-        assert_eq!(hash1, hash2, "Same inputs should produce same hash");
+        assert_fork_id(conflict, "trace-123", "action-456", "fork-c4466ea4729ba3f6");
     }
 
-    #[cfg(any())] // FIXME(bd-yom8c): removed helper compute_conflict_resolution_hash
     #[test]
     fn conflict_hash_large_input_saturation() {
-        // Test boundary case: oversized string inputs trigger saturation (u64::MAX)
-        // This verifies the fix prevents integer truncation on large lease identifiers
-
-        let conflict = LeaseConflict {
-            lease_a: "lease-a".into(),
-            lease_b: "lease-b".into(),
-            resource: "r".repeat(std::usize::MAX / 16), // Large resource name
-            overlap_start: 1640995200,
-            overlap_end: 1640998800,
-            tier: ConflictTier::Standard,
-        };
-
-        let large_lease_lo = "lease_lo_".repeat(std::usize::MAX / 32);
-        let large_lease_hi = "lease_hi_".repeat(std::usize::MAX / 32);
-        let large_trace_id = "trace_".repeat(std::usize::MAX / 64);
-        let large_action_id = "action_".repeat(std::usize::MAX / 64);
-
-        // Should succeed without panicking (saturation prevents overflow)
-        let hash = super::compute_conflict_resolution_hash(
-            &large_lease_lo,
-            &large_lease_hi,
-            &conflict,
-            &large_trace_id,
-            &large_action_id,
-        );
-
-        // Should produce valid hash despite large inputs
-        assert!(
-            hash.starts_with("fork-"),
-            "Hash should have fork- prefix with large inputs"
-        );
-        let hash_part = &hash[5..];
-        assert_eq!(
-            hash_part.len(),
-            16,
-            "Hash should be valid length with large inputs"
-        );
-        assert!(
-            hash_part.chars().all(|c| c.is_ascii_hexdigit()),
-            "Hash should be hex"
-        );
+        // An allocated string cannot exceed u64::MAX on supported targets.
+        // Cross a real byte-length boundary in all fields, including UTF-8.
+        for (n, expected) in [
+            (32_767, "fork-89b6762fe8a73ef8"),
+            (32_768, "fork-2047efc231ee47dd"),
+            (32_769, "fork-182021e2ef3a8b16"),
+        ] {
+            let conflict = fork_case(
+                &"a".repeat(65_536),
+                &"ß".repeat(n),
+                &"語".repeat(23_000),
+                1640995200,
+                1640998800,
+            );
+            assert_fork_id(
+                conflict,
+                &"t".repeat(65_537),
+                &"💡".repeat(20_000),
+                expected,
+            );
+        }
     }
 
-    #[cfg(any())] // FIXME(bd-yom8c): removed helper compute_conflict_resolution_hash
     #[test]
     fn conflict_hash_saturation_vs_normal() {
-        // Test that saturated vs normal inputs produce different hashes
-        // This verifies hash collision resistance is maintained after the fix
-
-        let conflict = LeaseConflict {
-            lease_a: "lease-a".into(),
-            lease_b: "lease-b".into(),
-            resource: "resource-1".to_string(),
-            overlap_start: 1000,
-            overlap_end: 2000,
-            tier: ConflictTier::Standard,
-        };
-
-        // Normal inputs
-        let normal_hash = super::compute_conflict_resolution_hash(
-            "normal-lease-a",
-            "normal-lease-b",
-            &conflict,
+        let normal = fork_case("normal-lease-a", "normal-lease-b", "resource-1", 1000, 2000);
+        assert_fork_id(
+            normal,
             "trace-normal",
             "action-normal",
+            "fork-4c44d7f3e2319e5f",
         );
-
-        // Large inputs that would trigger saturation
-        let large_conflict = LeaseConflict {
-            lease_a: "lease-a".into(),
-            lease_b: "lease-b".into(),
-            resource: "x".repeat(1000000), // 1MB resource name
-            overlap_start: 1000,
-            overlap_end: 2000,
-            tier: ConflictTier::Standard,
-        };
-
-        let large_hash = super::compute_conflict_resolution_hash(
-            &"lease-a-".repeat(100000), // 700KB lease ID
-            &"lease-b-".repeat(100000), // 700KB lease ID
-            &large_conflict,
-            &"trace-".repeat(50000),  // 300KB trace ID
-            &"action-".repeat(50000), // 350KB action ID
+        let large = fork_case(
+            &"lease-a-".repeat(100_000),
+            &"lease-b-".repeat(100_000),
+            &"x".repeat(1_000_000),
+            1000,
+            2000,
         );
-
-        // Should produce different hashes
-        assert_ne!(
-            normal_hash, large_hash,
-            "Normal vs large inputs should produce different hashes"
+        assert_fork_id(
+            large,
+            &"trace-".repeat(50_000),
+            &"action-".repeat(50_000),
+            "fork-db6a25c94cd030cc",
         );
     }
 
-    #[cfg(any())] // FIXME(bd-yom8c): removed helper compute_conflict_resolution_hash
     #[test]
     fn conflict_hash_length_prefixing_collision_resistance() {
-        // Test that length prefixing prevents hash collisions from string concatenation
-        // This verifies the security properties of the saturation fix
-
-        let conflict = LeaseConflict {
-            lease_a: "lease-a".into(),
-            lease_b: "lease-b".into(),
-            resource: "shared-resource".to_string(),
-            overlap_start: 5000,
-            overlap_end: 6000,
-            tier: ConflictTier::Standard,
-        };
-
-        // Test case: different field boundaries that could collide without length prefixes
-        let hash1 = super::compute_conflict_resolution_hash(
-            "ab", // lease_lo
-            "cd", // lease_hi
-            &conflict, "ef", // trace_id
-            "gh", // action_id
-        );
-
-        let hash2 = super::compute_conflict_resolution_hash(
-            "a",   // Different boundary
-            "bcd", // Shifted content
-            &conflict, "e",   // Different boundary
-            "fgh", // Shifted content
-        );
-
-        // Should produce different hashes due to proper length prefixing
-        assert_ne!(
-            hash1, hash2,
-            "Different field boundaries should produce different hashes"
-        );
+        // Every row would have the same unframed bytes on each side of the window.
+        for (a, b, resource, first, shifted) in [
+            (
+                "ab",
+                "cd",
+                "shared-resource",
+                "fork-16c881a19614af86",
+                "fork-4cb3d59fdc21c467",
+            ),
+            (
+                "a",
+                "bcd",
+                "shared-resource",
+                "fork-168cdaa00fe61265",
+                "fork-3901c7546670c36d",
+            ),
+            (
+                "ab",
+                "c",
+                "dshared-resource",
+                "fork-af5cf4da7eb6065c",
+                "fork-b78c072edc80b0df",
+            ),
+        ] {
+            let conflict = fork_case(a, b, resource, 5000, 6000);
+            assert_fork_id(conflict.clone(), "ef", "gh", first);
+            assert_fork_id(conflict, "e", "fgh", shifted);
+        }
     }
 
-    #[cfg(any())] // FIXME(bd-yom8c): removed helper compute_conflict_resolution_hash
     #[test]
     fn conflict_hash_all_five_saturation_sites() {
-        // Test all 5 saturating arithmetic sites with comprehensive inputs
-        // This ensures complete coverage of the fix
-
-        // Test with varied string lengths to exercise all 5 try_from sites
-        let test_cases = vec![
-            // (lease_lo, lease_hi, resource, trace_id, action_id)
-            ("short", "short", "short", "short", "short"),
+        for (a, b, resource, trace, action, expected) in [
+            (
+                "short",
+                "short",
+                "short",
+                "short",
+                "short",
+                "fork-96bdefec23af8134",
+            ),
             (
                 "medium_length_lease",
                 "another_medium",
                 "medium_resource",
                 "medium_trace",
                 "medium_action",
+                "fork-f5d16a9a59ed5131",
             ),
             (
                 &"long".repeat(1000),
@@ -1521,48 +1615,31 @@ mod tests {
                 &"extremely".repeat(1000),
                 &"incredibly".repeat(1000),
                 &"massively".repeat(1000),
+                "fork-f011e09e013f6fd6",
             ),
-            ("", "", "", "", ""),                // Empty strings edge case
-            ("a", "bb", "ccc", "dddd", "eeeee"), // Incrementally increasing lengths
-        ];
-
-        let mut hashes = Vec::new();
-
-        for (lease_lo, lease_hi, resource, trace_id, action_id) in test_cases {
-            let conflict = LeaseConflict {
-                lease_a: lease_lo.into(),
-                lease_b: lease_hi.into(),
-                resource: resource.to_string(),
-                overlap_start: 1234,
-                overlap_end: 5678,
-                tier: ConflictTier::Standard,
-            };
-
-            let hash = super::compute_conflict_resolution_hash(
-                lease_lo, lease_hi, &conflict, trace_id, action_id,
+            ("a", "bb", "ccc", "dddd", "eeeee", "fork-f8ddfa181ad27cf3"),
+            ("", "", "", "t", "a", "fork-8f16ab0937ac5f62"),
+        ] {
+            assert_fork_id(
+                fork_case(a, b, resource, 1234, 5678),
+                trace,
+                action,
+                expected,
             );
-
-            // Verify hash format
-            assert!(hash.starts_with("fork-"), "Hash should have fork- prefix");
-            let hash_part = &hash[5..];
-            assert_eq!(hash_part.len(), 16, "Hash should be 16 chars");
-            assert!(
-                hash_part.chars().all(|c| c.is_ascii_hexdigit()),
-                "Should be hex"
-            );
-
-            hashes.push(hash);
         }
 
-        // All hashes should be unique (different inputs produce different outputs)
-        for i in 0..hashes.len() {
-            for j in (i + 1)..hashes.len() {
-                assert_ne!(
-                    hashes[i], hashes[j],
-                    "Different inputs should produce different hashes: case {} vs {}",
-                    i, j
-                );
-            }
+        let empty = fork_case("", "", "", 1234, 5678);
+        for (trace, action, timestamp, missing) in [
+            ("", "", "", "trace_id"),
+            ("t", "", "", "action_id"),
+            ("t", "a", "", "timestamp"),
+        ] {
+            assert_eq!(
+                fork_log_entry(&empty, None, trace, action, timestamp).unwrap_err(),
+                ConflictError::ForkLogIncomplete {
+                    field: missing.into()
+                }
+            );
         }
     }
 }
