@@ -268,8 +268,9 @@ fn test_ac_1_shadow_evaluation_required() -> TestResult {
     let _decision = gate.submit(proposal);
 
     // Verify shadow evaluation event was emitted
-    let shadow_events: Vec<_> = gate.audit_trail()[initial_audit_count..]
-        .iter()
+    let shadow_events: Vec<_> = gate
+        .audit_trail()
+        .range(initial_audit_count..)
         .filter(|entry| entry.event_code == event_codes::GOVERNOR_SHADOW_EVAL_START)
         .collect();
 
@@ -282,13 +283,12 @@ fn test_ac_1_shadow_evaluation_required() -> TestResult {
     }
 
     // Verify shadow evaluation occurs before any policy application
-    let all_new_events = &gate.audit_trail()[initial_audit_count..];
+    let mut all_new_events = gate.audit_trail().range(initial_audit_count..);
     let shadow_index = all_new_events
-        .iter()
+        .clone()
         .position(|entry| entry.event_code == event_codes::GOVERNOR_SHADOW_EVAL_START);
-    let applied_index = all_new_events
-        .iter()
-        .position(|entry| entry.event_code == event_codes::GOVERNOR_POLICY_APPLIED);
+    let applied_index =
+        all_new_events.position(|entry| entry.event_code == event_codes::GOVERNOR_POLICY_APPLIED);
 
     if let (Some(shadow_idx), Some(applied_idx)) = (shadow_index, applied_index)
         && shadow_idx >= applied_idx
@@ -329,8 +329,9 @@ fn test_ac_2_auto_reject_with_evidence() -> TestResult {
     // Check for rejection with evidence in audit trail
     match decision {
         GovernorDecision::Rejected(_reason) => {
-            let error_events: Vec<_> = gate.audit_trail()[initial_audit_count..]
-                .iter()
+            let error_events: Vec<_> = gate
+                .audit_trail()
+                .range(initial_audit_count..)
                 .filter(|entry| entry.event_code.starts_with("ERR_"))
                 .collect();
 
@@ -352,7 +353,7 @@ fn test_ac_2_auto_reject_with_evidence() -> TestResult {
         }
         _ => {
             // Even if not rejected, should still have audit evidence of evaluation
-            let has_audit_evidence = !gate.audit_trail()[initial_audit_count..].is_empty();
+            let has_audit_evidence = gate.audit_trail().len() > initial_audit_count;
             if !has_audit_evidence {
                 return TestResult::Fail {
                     reason: "No audit evidence recorded for proposal evaluation".to_string(),
@@ -427,8 +428,9 @@ fn test_inv_shadow_required() -> TestResult {
     let _decision = gate.submit(proposal);
 
     // Must have shadow evaluation event
-    let has_shadow = gate.audit_trail()[initial_audit_count..]
-        .iter()
+    let has_shadow = gate
+        .audit_trail()
+        .range(initial_audit_count..)
         .any(|entry| entry.event_code == event_codes::GOVERNOR_SHADOW_EVAL_START);
 
     if !has_shadow {
@@ -489,7 +491,7 @@ fn test_inv_safety_envelope() -> TestResult {
         let initial_count = gate.audit_trail().len();
         let _decision = gate.submit(proposal);
 
-        for entry in &gate.audit_trail()[initial_count..] {
+        for entry in gate.audit_trail().range(initial_count..) {
             if entry.event_code == event_codes::GOVERNOR_SAFETY_CHECK_PASS {
                 safety_check_events += 1;
             }
@@ -527,8 +529,9 @@ fn test_inv_auto_revert() -> TestResult {
 
     // Check that live_check functionality exists and produces audit events
     let new_audit_count = gate.audit_trail().len();
-    let revert_events = gate.audit_trail()[initial_audit_count..]
-        .iter()
+    let revert_events = gate
+        .audit_trail()
+        .range(initial_audit_count..)
         .filter(|entry| entry.event_code == event_codes::GOVERNOR_POLICY_REVERTED)
         .count();
 
@@ -597,8 +600,9 @@ fn test_event_candidate_proposed() -> TestResult {
     let initial_count = gate.audit_trail().len();
     let _decision = gate.submit(proposal);
 
-    let proposed_events: Vec<_> = gate.audit_trail()[initial_count..]
-        .iter()
+    let proposed_events: Vec<_> = gate
+        .audit_trail()
+        .range(initial_count..)
         .filter(|entry| entry.event_code == event_codes::GOVERNOR_CANDIDATE_PROPOSED)
         .collect();
 
@@ -642,8 +646,9 @@ fn test_event_shadow_eval_start() -> TestResult {
     let initial_count = gate.audit_trail().len();
     let _decision = gate.submit(proposal);
 
-    let shadow_events: Vec<_> = gate.audit_trail()[initial_count..]
-        .iter()
+    let shadow_events: Vec<_> = gate
+        .audit_trail()
+        .range(initial_count..)
         .filter(|entry| entry.event_code == event_codes::GOVERNOR_SHADOW_EVAL_START)
         .collect();
 
@@ -681,8 +686,9 @@ fn test_event_safety_check_pass() -> TestResult {
     let decision = gate.submit(proposal);
 
     if let GovernorDecision::Approved = decision {
-        let safety_events: Vec<_> = gate.audit_trail()[initial_count..]
-            .iter()
+        let safety_events: Vec<_> = gate
+            .audit_trail()
+            .range(initial_count..)
             .filter(|entry| entry.event_code == event_codes::GOVERNOR_SAFETY_CHECK_PASS)
             .collect();
 
@@ -721,8 +727,9 @@ fn test_event_policy_applied() -> TestResult {
     let decision = gate.submit(proposal);
 
     if let GovernorDecision::Approved = decision {
-        let applied_events: Vec<_> = gate.audit_trail()[initial_count..]
-            .iter()
+        let applied_events: Vec<_> = gate
+            .audit_trail()
+            .range(initial_count..)
             .filter(|entry| entry.event_code == event_codes::GOVERNOR_POLICY_APPLIED)
             .collect();
 
@@ -751,8 +758,9 @@ fn test_event_policy_reverted() -> TestResult {
     let initial_count = gate.audit_trail().len();
     let reverted = gate.live_check(&metrics);
 
-    let revert_events: Vec<_> = gate.audit_trail()[initial_count..]
-        .iter()
+    let revert_events: Vec<_> = gate
+        .audit_trail()
+        .range(initial_count..)
         .filter(|entry| entry.event_code == event_codes::GOVERNOR_POLICY_REVERTED)
         .collect();
 
@@ -797,8 +805,9 @@ fn test_error_unsafe_candidate() -> TestResult {
     let decision = gate.submit(unsafe_proposal);
 
     if let GovernorDecision::Rejected(RejectionReason::EnvelopeViolation(_)) = decision {
-        let unsafe_events: Vec<_> = gate.audit_trail()[initial_count..]
-            .iter()
+        let unsafe_events: Vec<_> = gate
+            .audit_trail()
+            .range(initial_count..)
             .filter(|entry| entry.event_code == error_codes::ERR_GOVERNOR_UNSAFE_CANDIDATE)
             .collect();
 
@@ -844,8 +853,9 @@ fn test_error_benefit_below_threshold() -> TestResult {
     let decision = gate.submit(no_benefit_proposal);
 
     if let GovernorDecision::Rejected(RejectionReason::NonBeneficial) = decision {
-        let benefit_events: Vec<_> = gate.audit_trail()[initial_count..]
-            .iter()
+        let benefit_events: Vec<_> = gate
+            .audit_trail()
+            .range(initial_count..)
             .filter(|entry| entry.event_code == error_codes::ERR_GOVERNOR_BENEFIT_BELOW_THRESHOLD)
             .collect();
 
@@ -873,8 +883,9 @@ fn test_error_engine_boundary_violation() -> TestResult {
         };
     }
 
-    let boundary_events: Vec<_> = gate.audit_trail()[initial_count..]
-        .iter()
+    let boundary_events: Vec<_> = gate
+        .audit_trail()
+        .range(initial_count..)
         .filter(|entry| entry.event_code == error_codes::ERR_GOVERNOR_ENGINE_BOUNDARY_VIOLATION)
         .collect();
 

@@ -86,7 +86,7 @@ mod tests {
         assert_eq!(
             governor
                 .decision_log()
-                .last()
+                .back()
                 .map(|entry| entry.event_code.as_str()),
             Some(event_codes::GOV_004)
         );
@@ -108,7 +108,7 @@ mod tests {
         assert!(
             governor
                 .decision_log()
-                .last()
+                .back()
                 .and_then(|entry| entry.evidence.as_deref())
                 .is_some_and(|evidence| evidence.contains(error_codes::ERR_GOV_INVALID_PROPOSAL))
         );
@@ -2248,7 +2248,7 @@ mod perf_module_extreme_adversarial_negative_tests {
 
     #[test]
     fn extreme_adversarial_nested_metric_field_overflow_via_json_manipulation() {
-        use serde_json::{Value, json};
+        use serde_json::json;
 
         // Create JSON with extremely large nested metric values
         let overflow_scenarios = vec![
@@ -2379,7 +2379,7 @@ mod perf_module_extreme_adversarial_negative_tests {
     #[test]
     fn extreme_adversarial_concurrent_audit_trail_corruption_via_interleaved_mutations() {
         use super::optimization_governor::{
-            GovernorGate, OptimizationGovernor, OptimizationProposal, PredictedMetrics, RuntimeKnob,
+            GovernorDecision, GovernorGate, OptimizationProposal, PredictedMetrics, RuntimeKnob,
         };
         use std::sync::{Arc, Mutex};
         use std::thread;
@@ -2545,7 +2545,8 @@ mod perf_module_extreme_adversarial_negative_tests {
         }
 
         // Verify final state integrity after concurrent corruption attempts
-        if let Ok(final_gate) = gate.lock() {
+        {
+            let mut final_gate = gate.lock().expect("workers must leave a usable governor");
             let audit_trail = final_gate.audit_trail();
 
             // Audit trail should maintain structural integrity
@@ -2608,9 +2609,11 @@ mod perf_module_extreme_adversarial_negative_tests {
                 trace_id: "trace-post-corruption".to_string(),
             };
 
-            // Gate should remain functional after corruption attempts
-            // Note: This test assumes we can get a mutable reference;
-            // actual implementation may require different approach
+            let (decision, payload) = final_gate.submit_and_dispatch(post_corruption_proposal);
+            assert_eq!(decision, GovernorDecision::Approved);
+            let dispatched = payload.expect("valid proposal after concurrent rejections");
+            assert_eq!(dispatched.env_vars["FRANKEN_GOV_CONCURRENCY_LIMIT"], "128");
+            assert_eq!(dispatched.applied_count, 1);
         }
     }
 
@@ -3014,6 +3017,11 @@ mod perf_module_extreme_adversarial_negative_tests {
             };
 
             let apply_decision = gate.submit(apply_proposal);
+            assert_eq!(apply_decision, GovernorDecision::Approved);
+            assert_eq!(
+                gate.inner().knob_value(&RuntimeKnob::ConcurrencyLimit),
+                Some(128)
+            );
 
             // Immediately trigger revert with unsafe metrics
             let unsafe_metrics = PredictedMetrics {
@@ -3023,7 +3031,14 @@ mod perf_module_extreme_adversarial_negative_tests {
                 memory_mb: 10000,
             };
 
-            let _reverted = gate.live_check(&unsafe_metrics);
+            assert_eq!(
+                gate.live_check(&unsafe_metrics),
+                [format!("cycle_apply_{cycle}")]
+            );
+            assert_eq!(
+                gate.inner().knob_value(&RuntimeKnob::ConcurrencyLimit),
+                Some(64)
+            );
 
             // Verify state consistency after each cycle
             {

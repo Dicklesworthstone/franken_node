@@ -38,10 +38,23 @@
 //! - `ERR_GOV_INVALID_PROPOSAL` -- Invalid or inconsistent proposal fields
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 const MAX_DECISION_LOG_ENTRIES: usize = 4096;
+
+/// Keep the newest records in chronological order, including when restoring
+/// a history written with a larger retention limit.
+pub(crate) fn push_history<T>(history: &mut VecDeque<T>, entry: T, limit: usize) {
+    if limit == 0 {
+        history.clear();
+        return;
+    }
+    if history.len() >= limit {
+        history.drain(..=history.len() - limit);
+    }
+    history.push_back(entry);
+}
 
 fn push_bounded<T>(items: &mut Vec<T>, item: T, cap: usize) {
     if items.len() >= cap {
@@ -516,10 +529,11 @@ impl VilleMartingaleMonitor {
         let lr_ppm = if !envelope.contains(metrics) {
             25_000_000
         } else {
-            let near_latency =
-                metrics.latency_ms.saturating_mul(10) > envelope.max_latency_ms.saturating_mul(8);
-            let near_memory =
-                metrics.memory_mb.saturating_mul(10) > envelope.max_memory_mb.saturating_mul(8);
+            // Compare against 4/5 exactly. Saturating both products can
+            // turn sustained pressure near a large cap into a tie.
+            let near_cap = |value: u64, cap: u64| u128::from(value) * 5 > u128::from(cap) * 4;
+            let near_latency = near_cap(metrics.latency_ms, envelope.max_latency_ms);
+            let near_memory = near_cap(metrics.memory_mb, envelope.max_memory_mb);
             let near_error = metrics.error_rate_pct > envelope.max_error_rate_pct * 0.80;
             if near_latency || near_memory || near_error {
                 1_600_000
@@ -547,7 +561,7 @@ pub struct OptimizationGovernor {
     /// Current knob states keyed by knob (BTreeMap for deterministic ordering).
     knob_states: BTreeMap<RuntimeKnob, KnobState>,
     /// Decision log, totally ordered by seq.
-    decision_log: Vec<DecisionRecord>,
+    decision_log: VecDeque<DecisionRecord>,
     /// Currently applied proposals keyed by proposal_id, holding the old
     /// value so we can revert.
     applied: BTreeMap<String, AppliedProposal>,
@@ -577,7 +591,7 @@ impl OptimizationGovernor {
         Self {
             envelope,
             knob_states,
-            decision_log: Vec::new(),
+            decision_log: VecDeque::new(),
             applied: BTreeMap::new(),
             next_seq: 1,
             schema_version: SCHEMA_VERSION.to_string(),
@@ -636,7 +650,7 @@ impl OptimizationGovernor {
     }
 
     /// Read the decision log.
-    pub fn decision_log(&self) -> &[DecisionRecord] {
+    pub fn decision_log(&self) -> &VecDeque<DecisionRecord> {
         &self.decision_log
     }
 
@@ -647,7 +661,11 @@ impl OptimizationGovernor {
 
     /// Return the current value of a knob, if tracked.
     pub fn knob_value(&self, knob: &RuntimeKnob) -> Option<u64> {
-        self.knob_states.get(knob).map(|s| s.value)
+        self.knob_states().get(knob).map(|s| s.value)
+    }
+
+    pub(crate) fn knob_states(&self) -> &BTreeMap<RuntimeKnob, KnobState> {
+        &self.knob_states
     }
 
     /// Lock a knob so no proposals can change it.
@@ -874,40 +892,7 @@ impl OptimizationGovernor {
             return Vec::new();
         }
 
-        // All currently applied proposals are suspect; revert them all.
-        // Sort by sequence number descending so last-applied proposals revert first.
-        let mut to_revert: Vec<AppliedProposal> = self.applied.values().cloned().collect();
-        to_revert.sort_by_key(|ap| std::cmp::Reverse(ap.seq));
-        let mut reverted_ids = Vec::new();
-
-        for ap in &to_revert {
-            // Revert knob to old value
-            if let Some(state) = self.knob_states.get_mut(&ap.knob) {
-                state.value = ap.old_value;
-            }
-            let decision = GovernorDecision::Reverted(format!(
-                "Live metrics breached envelope; reverted {} from {} to {}",
-                ap.knob, ap.new_value, ap.old_value
-            ));
-            self.record(
-                &ap.proposal_id,
-                ap.knob,
-                &decision,
-                event_codes::GOV_005,
-                &ap.trace_id,
-            );
-            push_bounded(
-                &mut reverted_ids,
-                ap.proposal_id.clone(),
-                MAX_DECISION_LOG_ENTRIES,
-            );
-        }
-
-        for id in &reverted_ids {
-            self.applied.remove(id);
-        }
-
-        reverted_ids
+        self.revert_applied("Live metrics breached envelope")
     }
 
     /// Update the anytime-valid [`VilleMartingaleMonitor`] from `live_metrics` and
@@ -925,15 +910,24 @@ impl OptimizationGovernor {
             return Vec::new();
         }
 
-        let mut to_revert: Vec<AppliedProposal> = self.applied.values().cloned().collect();
+        self.revert_applied(&format!(
+            "Ville-martingale/envelope breach (e_value_ppm={e_value_ppm}, threshold_ppm={threshold_ppm})"
+        ))
+    }
+
+    fn revert_applied(&mut self, reason: &str) -> Vec<String> {
+        // A knob may have changed many times. Undo the whole chain newest
+        // first, even when it outlives the bounded decision history.
+        let mut to_revert: Vec<_> = std::mem::take(&mut self.applied).into_values().collect();
         to_revert.sort_by_key(|ap| std::cmp::Reverse(ap.seq));
-        let mut reverted_ids = Vec::new();
-        for ap in &to_revert {
+        let mut reverted_ids = Vec::with_capacity(to_revert.len());
+
+        for ap in to_revert {
             if let Some(state) = self.knob_states.get_mut(&ap.knob) {
                 state.value = ap.old_value;
             }
             let decision = GovernorDecision::Reverted(format!(
-                "Ville-martingale/envelope breach (e_value_ppm={e_value_ppm}, threshold_ppm={threshold_ppm}); reverted {} from {} to {}",
+                "{reason}; reverted {} from {} to {}",
                 ap.knob, ap.new_value, ap.old_value
             ));
             self.record(
@@ -943,14 +937,7 @@ impl OptimizationGovernor {
                 event_codes::GOV_005,
                 &ap.trace_id,
             );
-            push_bounded(
-                &mut reverted_ids,
-                ap.proposal_id.clone(),
-                MAX_DECISION_LOG_ENTRIES,
-            );
-        }
-        for id in &reverted_ids {
-            self.applied.remove(id);
+            reverted_ids.push(ap.proposal_id);
         }
         reverted_ids
     }
@@ -1079,7 +1066,7 @@ impl OptimizationGovernor {
             trace_id: sanitize_log_field(trace_id),
             evidence: evidence.map(|detail| sanitize_log_field(&detail)),
         };
-        push_bounded(&mut self.decision_log, rec, MAX_DECISION_LOG_ENTRIES);
+        push_history(&mut self.decision_log, rec, MAX_DECISION_LOG_ENTRIES);
         self.next_seq = self.next_seq.saturating_add(1);
     }
 }
@@ -1689,6 +1676,66 @@ mod tests {
     }
 
     #[test]
+    fn rollback_outlives_the_decision_log_on_both_breach_paths() {
+        let mut initial = OptimizationGovernor::with_defaults();
+        let count = MAX_DECISION_LOG_ENTRIES + 1;
+        let mut ids = Vec::with_capacity(count);
+        for i in 0..count {
+            let id = format!("tune-{i}");
+            let mut change = good_proposal(&id);
+            change.old_value = 64 + (i % 2) as u64;
+            change.new_value = 65 - (i % 2) as u64;
+            assert_eq!(initial.submit(change), GovernorDecision::Approved);
+            ids.push(id);
+        }
+        ids.reverse();
+        let saved = serde_json::to_vec(&initial).unwrap();
+        for drift in [false, true] {
+            let mut gov: OptimizationGovernor = serde_json::from_slice(&saved).unwrap();
+            let knob = RuntimeKnob::ConcurrencyLimit;
+            assert_eq!(gov.applied_count(), count);
+            assert_eq!(gov.knob_value(&knob), Some(65));
+            let hard = PredictedMetrics {
+                latency_ms: 501,
+                ..safe_metrics()
+            };
+            let reverted = if drift {
+                let borderline = PredictedMetrics {
+                    latency_ms: 450,
+                    ..safe_metrics()
+                };
+                for _ in 0..6 {
+                    assert!(gov.live_check_with_ville_martingale(&borderline).is_empty());
+                }
+                assert_eq!(gov.applied_count(), count);
+                gov.live_check_with_ville_martingale(&borderline)
+            } else {
+                gov.live_check(&hard)
+            };
+            assert_eq!(reverted, ids);
+            assert_eq!(gov.applied_count(), 0);
+            assert_eq!(gov.knob_value(&knob), Some(64));
+            assert_eq!(gov.ville_monitor().crossed_ville_boundary(), drift);
+            assert_eq!(gov.decision_log().len(), MAX_DECISION_LOG_ENTRIES);
+            for (index, record) in gov.decision_log().iter().rev().enumerate() {
+                assert_eq!(record.seq, (2 * count - index) as u64);
+                assert_eq!(record.proposal_id, format!("tune-{index}"));
+                assert_eq!(record.trace_id, format!("trace-tune-{index}"));
+                assert_eq!(record.event_code, event_codes::GOV_005);
+                assert!(matches!(record.decision, GovernorDecision::Reverted(_)));
+            }
+            assert!(gov.live_check(&hard).is_empty());
+            assert_eq!(gov.knob_value(&knob), Some(64));
+            assert_eq!(gov.snapshot().next_seq, (2 * count + 1) as u64);
+            gov.reset_ville_martingale();
+            assert_eq!(
+                gov.submit(good_proposal(&ids[0])),
+                GovernorDecision::Approved
+            );
+        }
+    }
+
+    #[test]
     fn test_live_check_breach_triggers_auto_revert() {
         let mut gov = OptimizationGovernor::with_defaults();
         gov.submit(good_proposal("p1"));
@@ -2048,9 +2095,10 @@ mod tests {
             assert!(gov.decision_log().len() <= MAX_DECISION_LOG_ENTRIES);
 
             // Verify sequence numbers are monotonic
-            for window in gov.decision_log().windows(2) {
+            let log = gov.decision_log();
+            for (older, newer) in log.iter().zip(log.iter().skip(1)) {
                 assert!(
-                    window[1].seq > window[0].seq,
+                    newer.seq > older.seq,
                     "sequence numbers must be strictly increasing"
                 );
             }
@@ -2253,6 +2301,33 @@ mod tests {
         assert!(evidence.is_object());
         assert_eq!(evidence["schema_version"], SCHEMA_VERSION);
         assert_eq!(evidence["bead_id"], "bd-21fo");
+    }
+
+    #[test]
+    fn ville_pressure_uses_a_strict_four_fifths_boundary_at_full_width() {
+        let limits = SafetyEnvelope {
+            max_latency_ms: u64::MAX,
+            max_memory_mb: u64::MAX,
+            ..SafetyEnvelope::default()
+        };
+        let boundary = (u64::MAX / 5) * 4;
+        for (latency_ms, memory_mb, expected) in [
+            (boundary, boundary, 850_000),
+            (boundary + 1, 0, 1_600_000),
+            (0, boundary + 1, 1_600_000),
+            (u64::MAX, u64::MAX, 1_600_000),
+        ] {
+            let sample = PredictedMetrics {
+                latency_ms,
+                memory_mb,
+                ..safe_metrics()
+            };
+            let mut monitor = VilleMartingaleMonitor::default();
+            assert_eq!(
+                monitor.observe_metrics_against_envelope(&limits, &sample),
+                expected
+            );
+        }
     }
 
     #[test]

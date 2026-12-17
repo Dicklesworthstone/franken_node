@@ -41,10 +41,12 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 #[cfg(test)]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
 
 use crate::capacity_defaults::aliases::MAX_AUDIT_TRAIL_ENTRIES;
 use crate::push_bounded;
+use crate::runtime::optimization_governor::push_history;
 
 /// Maximum knobs to prevent memory exhaustion in knob enumeration.
 const MAX_KNOBS: usize = 64;
@@ -77,7 +79,7 @@ pub struct GateAuditEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GovernorGate {
     inner: OptimizationGovernor,
-    audit_trail: Vec<GateAuditEntry>,
+    audit_trail: VecDeque<GateAuditEntry>,
 }
 
 impl GovernorGate {
@@ -85,7 +87,7 @@ impl GovernorGate {
     pub fn new(governor: OptimizationGovernor) -> Self {
         Self {
             inner: governor,
-            audit_trail: Vec::new(),
+            audit_trail: VecDeque::new(),
         }
     }
 
@@ -100,7 +102,7 @@ impl GovernorGate {
     }
 
     /// Read the gate-level audit trail.
-    pub fn audit_trail(&self) -> &[GateAuditEntry] {
+    pub fn audit_trail(&self) -> &VecDeque<GateAuditEntry> {
         &self.audit_trail
     }
 
@@ -119,7 +121,7 @@ impl GovernorGate {
         let pid = proposal.proposal_id.clone();
 
         // GOVERNOR_CANDIDATE_PROPOSED
-        push_bounded(
+        push_history(
             &mut self.audit_trail,
             GateAuditEntry {
                 event_code: event_codes::GOVERNOR_CANDIDATE_PROPOSED.to_string(),
@@ -133,7 +135,7 @@ impl GovernorGate {
         );
 
         // GOVERNOR_SHADOW_EVAL_START
-        push_bounded(
+        push_history(
             &mut self.audit_trail,
             GateAuditEntry {
                 event_code: event_codes::GOVERNOR_SHADOW_EVAL_START.to_string(),
@@ -148,7 +150,7 @@ impl GovernorGate {
         match &decision {
             GovernorDecision::Approved => {
                 // GOVERNOR_SAFETY_CHECK_PASS
-                push_bounded(
+                push_history(
                     &mut self.audit_trail,
                     GateAuditEntry {
                         event_code: event_codes::GOVERNOR_SAFETY_CHECK_PASS.to_string(),
@@ -158,7 +160,7 @@ impl GovernorGate {
                     MAX_AUDIT_TRAIL_ENTRIES,
                 );
                 // GOVERNOR_POLICY_APPLIED
-                push_bounded(
+                push_history(
                     &mut self.audit_trail,
                     GateAuditEntry {
                         event_code: event_codes::GOVERNOR_POLICY_APPLIED.to_string(),
@@ -181,7 +183,7 @@ impl GovernorGate {
                         error_codes::ERR_GOVERNOR_SHADOW_EVAL_FAILED
                     }
                 };
-                push_bounded(
+                push_history(
                     &mut self.audit_trail,
                     GateAuditEntry {
                         event_code: err.to_string(),
@@ -192,7 +194,7 @@ impl GovernorGate {
                 );
             }
             GovernorDecision::Reverted(msg) => {
-                push_bounded(
+                push_history(
                     &mut self.audit_trail,
                     GateAuditEntry {
                         event_code: event_codes::GOVERNOR_POLICY_REVERTED.to_string(),
@@ -205,282 +207,7 @@ impl GovernorGate {
             GovernorDecision::ShadowOnly => {}
         }
 
-        return decision;
-
-        // Inline negative-path tests
-        #[cfg(test)]
-        #[allow(unreachable_code)]
-        {
-            let mut gate = Self::with_defaults();
-            let empty_id_proposal = OptimizationProposal {
-                proposal_id: "".to_string(),
-                knob: RuntimeKnob::ConcurrencyLimit,
-                old_value: 64,
-                new_value: 128,
-                predicted: PredictedMetrics {
-                    latency_ms: 100,
-                    throughput_rps: 1000,
-                    error_rate_pct: 0.1,
-                    memory_mb: 512,
-                },
-                rationale: "bd-yom8c reconciled test".to_string(),
-                trace_id: "trace-test".to_string(),
-            };
-            let decision = gate.submit(empty_id_proposal);
-            assert!(
-                matches!(
-                    decision,
-                    GovernorDecision::Approved | GovernorDecision::Rejected(_)
-                ),
-                "empty proposal ID should still be processed"
-            );
-            assert!(
-                !gate.audit_trail().is_empty(),
-                "audit trail should record event even with empty proposal ID"
-            );
-
-            // Test: submit with extremely long proposal ID
-            let mut gate = Self::with_defaults();
-            let long_id = "x".repeat(10000);
-            let long_id_proposal = OptimizationProposal {
-                proposal_id: long_id.clone(),
-                knob: RuntimeKnob::BatchSize,
-                old_value: 32,
-                new_value: 64,
-                predicted: PredictedMetrics {
-                    latency_ms: 100,
-                    throughput_rps: 1000,
-                    error_rate_pct: 0.1,
-                    memory_mb: 512,
-                },
-                rationale: "bd-yom8c reconciled test".to_string(),
-                trace_id: "trace-test".to_string(),
-            };
-            let _decision = gate.submit(long_id_proposal);
-            assert!(
-                gate.audit_trail()
-                    .iter()
-                    .any(|entry| entry.proposal_id == long_id),
-                "long proposal ID should be preserved in audit trail"
-            );
-
-            // Test: submit with same old_value and new_value (no-op change)
-            let mut gate = Self::with_defaults();
-            let no_change_proposal = OptimizationProposal {
-                proposal_id: "no-change-test".to_string(),
-                knob: RuntimeKnob::ConcurrencyLimit,
-                old_value: 64,
-                new_value: 64,
-                predicted: PredictedMetrics {
-                    latency_ms: 100,
-                    throughput_rps: 1000,
-                    error_rate_pct: 0.1,
-                    memory_mb: 512,
-                },
-                rationale: "bd-yom8c reconciled test".to_string(),
-                trace_id: "trace-test".to_string(),
-            };
-            let decision = gate.submit(no_change_proposal);
-            // Should be processed (inner governor decides whether it's beneficial)
-            assert!(
-                matches!(
-                    decision,
-                    GovernorDecision::Approved | GovernorDecision::Rejected(_)
-                ),
-                "no-op change should be processed"
-            );
-
-            // Test: submit with extreme metric values (boundary testing)
-            let mut gate = Self::with_defaults();
-            let extreme_metrics_proposal = OptimizationProposal {
-                proposal_id: "extreme-metrics".to_string(),
-                knob: RuntimeKnob::DrainTimeoutMs,
-                old_value: 1000,
-                new_value: 2000,
-                predicted: PredictedMetrics {
-                    latency_ms: u64::MAX,
-                    throughput_rps: 0,
-                    error_rate_pct: 100.0,
-                    memory_mb: u64::MAX,
-                },
-                rationale: "bd-yom8c reconciled test".to_string(),
-                trace_id: "trace-test".to_string(),
-            };
-            let _decision = gate.submit(extreme_metrics_proposal);
-            assert!(
-                gate.audit_trail()
-                    .iter()
-                    .any(|entry| entry.proposal_id == "extreme-metrics"),
-                "extreme metrics proposal should be audited"
-            );
-
-            // Test: submit multiple proposals rapidly (stress audit trail)
-            let mut gate = Self::with_defaults();
-            for i in 0..100 {
-                let rapid_proposal = OptimizationProposal {
-                    proposal_id: format!("rapid-{}", i),
-                    knob: RuntimeKnob::RetryBudget,
-                    old_value: i as u64,
-                    new_value: (i as u64).saturating_add(1),
-                    predicted: PredictedMetrics {
-                        latency_ms: 100,
-                        throughput_rps: 1000,
-                        error_rate_pct: 0.1,
-                        memory_mb: 512,
-                    },
-                    rationale: "bd-yom8c reconciled test".to_string(),
-                    trace_id: "trace-test".to_string(),
-                };
-                let _decision = gate.submit(rapid_proposal);
-            }
-            // Audit trail should be bounded to MAX_AUDIT_TRAIL_ENTRIES
-            assert!(
-                gate.audit_trail().len() <= MAX_AUDIT_TRAIL_ENTRIES,
-                "audit trail should be bounded after rapid submissions"
-            );
-
-            // Test: submit with proposal containing special characters in ID
-            let mut gate = Self::with_defaults();
-            let special_chars = "test\n\t\r\0\u{FEFF}🦀\"\\{}[]";
-            let special_id_proposal = OptimizationProposal {
-                proposal_id: special_chars.to_string(),
-                knob: RuntimeKnob::CacheCapacity,
-                old_value: 1024,
-                new_value: 2048,
-                predicted: PredictedMetrics {
-                    latency_ms: 100,
-                    throughput_rps: 1000,
-                    error_rate_pct: 0.1,
-                    memory_mb: 512,
-                },
-                rationale: "bd-yom8c reconciled test".to_string(),
-                trace_id: "trace-test".to_string(),
-            };
-            let _decision = gate.submit(special_id_proposal);
-            assert!(
-                gate.audit_trail()
-                    .iter()
-                    .any(|entry| entry.proposal_id == special_chars),
-                "special characters in proposal ID should be preserved"
-            );
-
-            // Test: submit with zero old_value and new_value
-            let mut gate = Self::with_defaults();
-            let zero_values_proposal = OptimizationProposal {
-                proposal_id: "zero-values".to_string(),
-                knob: RuntimeKnob::RetryBudget,
-                old_value: 0,
-                new_value: 0,
-                predicted: PredictedMetrics {
-                    latency_ms: 0,
-                    throughput_rps: 0,
-                    error_rate_pct: 0.0,
-                    memory_mb: 0,
-                },
-                rationale: "bd-yom8c reconciled test".to_string(),
-                trace_id: "trace-test".to_string(),
-            };
-            let _decision = gate.submit(zero_values_proposal);
-            assert!(
-                !gate.audit_trail().is_empty(),
-                "zero values proposal should still generate audit events"
-            );
-
-            // Test: submit with very large knob value changes
-            let mut gate = Self::with_defaults();
-            let large_change_proposal = OptimizationProposal {
-                proposal_id: "large-change".to_string(),
-                knob: RuntimeKnob::ConcurrencyLimit,
-                old_value: 1,
-                new_value: u64::MAX,
-                predicted: PredictedMetrics {
-                    latency_ms: 100,
-                    throughput_rps: 1000,
-                    error_rate_pct: 0.1,
-                    memory_mb: 512,
-                },
-                rationale: "bd-yom8c reconciled test".to_string(),
-                trace_id: "trace-test".to_string(),
-            };
-            let decision = gate.submit(large_change_proposal);
-            assert!(
-                matches!(
-                    decision,
-                    GovernorDecision::Approved | GovernorDecision::Rejected(_)
-                ),
-                "large value changes should be processed"
-            );
-
-            // Test: audit trail event ordering consistency
-            let mut gate = Self::with_defaults();
-            let ordering_proposal = OptimizationProposal {
-                proposal_id: "ordering-test".to_string(),
-                knob: RuntimeKnob::BatchSize,
-                old_value: 64,
-                new_value: 128,
-                predicted: PredictedMetrics {
-                    latency_ms: 100,
-                    throughput_rps: 1000,
-                    error_rate_pct: 0.1,
-                    memory_mb: 512,
-                },
-                rationale: "bd-yom8c reconciled test".to_string(),
-                trace_id: "trace-test".to_string(),
-            };
-            let initial_count = gate.audit_trail().len();
-            let _decision = gate.submit(ordering_proposal);
-            let new_entries = &gate.audit_trail()[initial_count..];
-
-            // Should have at least GOVERNOR_CANDIDATE_PROPOSED and GOVERNOR_SHADOW_EVAL_START
-            assert!(
-                new_entries.len() >= 2,
-                "should have at least candidate and shadow eval events"
-            );
-            if new_entries.len() >= 2 {
-                assert_eq!(
-                    new_entries[0].event_code,
-                    event_codes::GOVERNOR_CANDIDATE_PROPOSED,
-                    "first event should be candidate proposed"
-                );
-                assert_eq!(
-                    new_entries[1].event_code,
-                    event_codes::GOVERNOR_SHADOW_EVAL_START,
-                    "second event should be shadow eval start"
-                );
-            }
-
-            // Test: submit preserves all proposal fields in audit detail
-            let mut gate = Self::with_defaults();
-            let detail_proposal = OptimizationProposal {
-                proposal_id: "detail-test".to_string(),
-                knob: RuntimeKnob::DrainTimeoutMs,
-                old_value: 12345,
-                new_value: 54321,
-                predicted: PredictedMetrics {
-                    latency_ms: 100,
-                    throughput_rps: 1000,
-                    error_rate_pct: 0.1,
-                    memory_mb: 512,
-                },
-                rationale: "bd-yom8c reconciled test".to_string(),
-                trace_id: "trace-test".to_string(),
-            };
-            let _decision = gate.submit(detail_proposal);
-            let candidate_event = gate
-                .audit_trail()
-                .iter()
-                .find(|entry| entry.event_code == event_codes::GOVERNOR_CANDIDATE_PROPOSED)
-                .unwrap();
-            assert!(
-                candidate_event.detail.contains("12345"),
-                "audit detail should contain old value"
-            );
-            assert!(
-                candidate_event.detail.contains("54321"),
-                "audit detail should contain new value"
-            );
-            unreachable!()
-        }
+        decision
     }
 
     /// Perform a live safety-envelope check and auto-revert breaching policies.
@@ -491,7 +218,7 @@ impl GovernorGate {
         let reverted = self.inner.live_check(live_metrics);
         for pid in &reverted {
             // GOVERNOR_POLICY_REVERTED
-            push_bounded(
+            push_history(
                 &mut self.audit_trail,
                 GateAuditEntry {
                     event_code: event_codes::GOVERNOR_POLICY_REVERTED.to_string(),
@@ -501,232 +228,7 @@ impl GovernorGate {
                 MAX_AUDIT_TRAIL_ENTRIES,
             );
         }
-        return reverted;
-
-        // Inline negative-path tests
-        #[cfg(test)]
-        #[allow(unreachable_code)]
-        {
-            // Test: live_check with extreme metric values
-            let mut gate = Self::with_defaults();
-            let extreme_metrics = PredictedMetrics {
-                latency_ms: u64::MAX,
-                throughput_rps: 0,
-                error_rate_pct: 100.0,
-                memory_mb: u64::MAX,
-            };
-            let reverted = gate.live_check(&extreme_metrics);
-            // Should handle extreme values without panicking
-            // Function should complete without panicking - the call itself is the test
-
-            // Test: live_check with all-zero metrics
-            let mut gate = Self::with_defaults();
-            let zero_metrics = PredictedMetrics {
-                latency_ms: 0,
-                throughput_rps: 0,
-                error_rate_pct: 0.0,
-                memory_mb: 0,
-            };
-            let reverted = gate.live_check(&zero_metrics);
-            // Function should complete without panicking - the call itself is the test
-
-            // Test: live_check generates audit events for each reversion
-            let mut gate = Self::with_defaults();
-            // Simulate a scenario where inner governor has policies to revert
-            // (This test assumes the inner governor can be set up to return reverts)
-            let test_metrics = PredictedMetrics {
-                latency_ms: 1000,
-                throughput_rps: 100,
-                error_rate_pct: 0.1,
-                memory_mb: 8192,
-            };
-            let initial_audit_count = gate.audit_trail().len();
-            let reverted = gate.live_check(&test_metrics);
-
-            // For each reverted policy, should have one audit event
-            let new_audit_count = gate.audit_trail().len();
-            let revert_events = gate.audit_trail()[initial_audit_count..]
-                .iter()
-                .filter(|entry| entry.event_code == event_codes::GOVERNOR_POLICY_REVERTED)
-                .count();
-            assert_eq!(
-                revert_events,
-                reverted.len(),
-                "should have one audit event per reverted policy"
-            );
-
-            // Test: live_check with repeated calls should be consistent
-            let mut gate = Self::with_defaults();
-            let stable_metrics = PredictedMetrics {
-                latency_ms: 100,
-                throughput_rps: 1000,
-                error_rate_pct: 0.1,
-                memory_mb: 512,
-            };
-            let reverted1 = gate.live_check(&stable_metrics);
-            let reverted2 = gate.live_check(&stable_metrics);
-            // If no new policies were applied between calls, results should be the same
-            assert_eq!(
-                reverted1, reverted2,
-                "repeated live_check calls with same metrics should be consistent"
-            );
-
-            // Test: live_check doesn't affect audit trail ordering
-            let mut gate = Self::with_defaults();
-            let metrics = PredictedMetrics {
-                latency_ms: 200,
-                throughput_rps: 500,
-                error_rate_pct: 0.1,
-                memory_mb: 1024,
-            };
-            let initial_count = gate.audit_trail().len();
-            let _reverted = gate.live_check(&metrics);
-            // New audit entries should be appended, not inserted
-            let final_count = gate.audit_trail().len();
-            if final_count > initial_count {
-                let new_entries = &gate.audit_trail()[initial_count..];
-                for entry in new_entries {
-                    assert_eq!(
-                        entry.event_code,
-                        event_codes::GOVERNOR_POLICY_REVERTED,
-                        "all new entries should be revert events"
-                    );
-                }
-            }
-
-            // Test: live_check audit events contain policy IDs
-            let mut gate = Self::with_defaults();
-            let test_metrics = PredictedMetrics {
-                latency_ms: 500,
-                throughput_rps: 200,
-                error_rate_pct: 0.1,
-                memory_mb: 2048,
-            };
-            let initial_count = gate.audit_trail().len();
-            let reverted = gate.live_check(&test_metrics);
-
-            if !reverted.is_empty() {
-                let revert_entries = &gate.audit_trail()[initial_count..];
-                for (i, entry) in revert_entries.iter().enumerate() {
-                    assert!(
-                        !entry.proposal_id.is_empty() || reverted.is_empty(),
-                        "revert audit entries should have proposal IDs"
-                    );
-                    if i < reverted.len() {
-                        assert_eq!(
-                            entry.proposal_id, reverted[i],
-                            "audit entry proposal ID should match reverted policy ID"
-                        );
-                    }
-                }
-            }
-
-            // Test: live_check with boundary metric values
-            let mut gate = Self::with_defaults();
-            let boundary_test_cases = [
-                PredictedMetrics {
-                    latency_ms: 1,
-                    throughput_rps: u64::MAX,
-                    error_rate_pct: 0.0,
-                    memory_mb: 1,
-                },
-                PredictedMetrics {
-                    latency_ms: u64::MAX - 1,
-                    throughput_rps: 1,
-                    error_rate_pct: 100.0,
-                    memory_mb: u64::MAX - 1,
-                },
-                PredictedMetrics {
-                    latency_ms: u32::MAX as u64,
-                    throughput_rps: u32::MAX as u64,
-                    error_rate_pct: 0.1,
-                    memory_mb: u32::MAX as u64,
-                },
-            ];
-
-            for (i, metrics) in boundary_test_cases.iter().enumerate() {
-                let reverted = gate.live_check(metrics);
-                // Function should complete without panicking for boundary test case - the call itself is the test
-            }
-
-            // Test: live_check audit detail contains expected message
-            let mut gate = Self::with_defaults();
-            let trigger_metrics = PredictedMetrics {
-                latency_ms: 10000,
-                throughput_rps: 1,
-                error_rate_pct: 0.1,
-                memory_mb: 100000,
-            };
-            let initial_count = gate.audit_trail().len();
-            let _reverted = gate.live_check(&trigger_metrics);
-
-            let revert_entries: Vec<_> = gate.audit_trail()[initial_count..]
-                .iter()
-                .filter(|entry| entry.event_code == event_codes::GOVERNOR_POLICY_REVERTED)
-                .collect();
-
-            for entry in revert_entries {
-                assert!(
-                    entry.detail.contains("auto-reverted"),
-                    "revert audit detail should indicate auto-revert"
-                );
-                assert!(
-                    entry.detail.contains("safety envelope"),
-                    "revert audit detail should mention safety envelope"
-                );
-            }
-
-            // Test: live_check handles audit trail overflow gracefully
-            let mut gate = Self::with_defaults();
-            // Pre-fill audit trail close to capacity
-            for i in 0..MAX_AUDIT_TRAIL_ENTRIES.saturating_sub(5) {
-                push_bounded(
-                    &mut gate.audit_trail,
-                    GateAuditEntry {
-                        event_code: "TEST".to_string(),
-                        proposal_id: format!("fill-{}", i),
-                        detail: "filling".to_string(),
-                    },
-                    MAX_AUDIT_TRAIL_ENTRIES,
-                );
-            }
-
-            let overflow_metrics = PredictedMetrics {
-                latency_ms: 1000,
-                throughput_rps: 100,
-                error_rate_pct: 0.1,
-                memory_mb: 4096,
-            };
-            let _reverted = gate.live_check(&overflow_metrics);
-
-            // Should maintain audit trail capacity bounds
-            assert!(
-                gate.audit_trail().len() <= MAX_AUDIT_TRAIL_ENTRIES,
-                "live_check should respect audit trail capacity limits"
-            );
-
-            // Test: live_check return value consistency with audit events
-            let mut gate = Self::with_defaults();
-            let check_metrics = PredictedMetrics {
-                latency_ms: 2000,
-                throughput_rps: 50,
-                error_rate_pct: 0.1,
-                memory_mb: 8192,
-            };
-            let initial_count = gate.audit_trail().len();
-            let reverted = gate.live_check(&check_metrics);
-
-            let new_revert_events = gate.audit_trail()[initial_count..]
-                .iter()
-                .filter(|entry| entry.event_code == event_codes::GOVERNOR_POLICY_REVERTED)
-                .count();
-            assert_eq!(
-                reverted.len(),
-                new_revert_events,
-                "number of returned reverted policies should match number of audit events"
-            );
-            unreachable!()
-        }
+        reverted
     }
 
     /// Attempt to set an engine-core internal knob, which must fail.
@@ -734,7 +236,7 @@ impl GovernorGate {
     /// INV-GOVERNOR-ENGINE-BOUNDARY: the governor cannot adjust
     /// engine-core internals.  This method always returns an error.
     pub fn reject_engine_internal_adjustment(&mut self, internal_name: &str) -> Result<(), String> {
-        push_bounded(
+        push_history(
             &mut self.audit_trail,
             GateAuditEntry {
                 event_code: error_codes::ERR_GOVERNOR_ENGINE_BOUNDARY_VIOLATION.to_string(),
@@ -743,251 +245,11 @@ impl GovernorGate {
             },
             MAX_AUDIT_TRAIL_ENTRIES,
         );
-        return Err(format!(
+        Err(format!(
             "{}: cannot adjust engine-core internal '{}'",
             error_codes::ERR_GOVERNOR_ENGINE_BOUNDARY_VIOLATION,
             internal_name,
-        ));
-
-        // Inline negative-path tests
-        #[cfg(test)]
-        #[allow(unreachable_code)]
-        {
-            // Test: reject with empty internal name
-            let mut gate = Self::with_defaults();
-            let result = gate.reject_engine_internal_adjustment("");
-            assert!(result.is_err(), "empty internal name should be rejected");
-            assert!(
-                result.unwrap_err().contains(""),
-                "error should contain the empty internal name"
-            );
-            assert!(
-                !gate.audit_trail().is_empty(),
-                "audit trail should record rejection"
-            );
-
-            // Test: reject with extremely long internal name
-            let mut gate = Self::with_defaults();
-            let long_name = "very_long_engine_internal_name_".repeat(100);
-            let result = gate.reject_engine_internal_adjustment(&long_name);
-            assert!(result.is_err(), "long internal name should be rejected");
-            assert!(
-                result.unwrap_err().contains(&long_name),
-                "error should contain the long internal name"
-            );
-
-            // Test: reject with special characters in internal name
-            let mut gate = Self::with_defaults();
-            let special_chars = "internal\n\t\r\0\u{FEFF}🦀\"\\{}[]";
-            let result = gate.reject_engine_internal_adjustment(special_chars);
-            assert!(
-                result.is_err(),
-                "special characters in internal name should be rejected"
-            );
-            let audit_entry = gate
-                .audit_trail()
-                .iter()
-                .find(|entry| {
-                    entry.event_code == error_codes::ERR_GOVERNOR_ENGINE_BOUNDARY_VIOLATION
-                })
-                .expect("should have boundary violation audit entry");
-            assert!(
-                audit_entry.detail.contains(special_chars),
-                "audit detail should contain special characters"
-            );
-
-            // Test: reject with common engine-internal-like names
-            let mut gate = Self::with_defaults();
-            let internal_names = [
-                "heap_allocator",
-                "gc_trigger",
-                "thread_pool_core",
-                "vm_bytecode",
-                "scheduler_quantum",
-                "memory_manager",
-                "instruction_cache",
-                "register_allocator",
-            ];
-
-            for &name in &internal_names {
-                let result = gate.reject_engine_internal_adjustment(name);
-                assert!(
-                    result.is_err(),
-                    "engine internal name '{}' should be rejected",
-                    name
-                );
-                assert!(
-                    result.unwrap_err().contains(name),
-                    "error should contain internal name '{}'",
-                    name
-                );
-            }
-
-            // Verify all rejections were audited
-            let boundary_violations = gate
-                .audit_trail()
-                .iter()
-                .filter(|entry| {
-                    entry.event_code == error_codes::ERR_GOVERNOR_ENGINE_BOUNDARY_VIOLATION
-                })
-                .count();
-            assert_eq!(
-                boundary_violations,
-                internal_names.len(),
-                "all boundary violations should be audited"
-            );
-
-            // Test: reject always uses empty proposal_id
-            let mut gate = Self::with_defaults();
-            let _result = gate.reject_engine_internal_adjustment("test_internal");
-            let audit_entry = gate
-                .audit_trail()
-                .iter()
-                .find(|entry| {
-                    entry.event_code == error_codes::ERR_GOVERNOR_ENGINE_BOUNDARY_VIOLATION
-                })
-                .expect("should have boundary violation audit entry");
-            assert_eq!(
-                audit_entry.proposal_id, "",
-                "boundary violation audit should use empty proposal ID"
-            );
-
-            // Test: reject error message format consistency
-            let mut gate = Self::with_defaults();
-            let test_internal = "consistency_test_internal";
-            let result = gate.reject_engine_internal_adjustment(test_internal);
-            let error_msg = result.unwrap_err();
-            assert!(
-                error_msg.starts_with(error_codes::ERR_GOVERNOR_ENGINE_BOUNDARY_VIOLATION),
-                "error should start with error code"
-            );
-            assert!(
-                error_msg.contains("cannot adjust"),
-                "error should contain rejection reason"
-            );
-            assert!(
-                error_msg.contains(test_internal),
-                "error should contain internal name"
-            );
-
-            // Test: reject with unicode internal names
-            let mut gate = Self::with_defaults();
-            let unicode_names = ["内部引擎", "двигатель", "محرك", "エンジン", "🔧⚙️"];
-
-            for &name in &unicode_names {
-                let result = gate.reject_engine_internal_adjustment(name);
-                assert!(
-                    result.is_err(),
-                    "unicode internal name '{}' should be rejected",
-                    name
-                );
-                let error_msg = result.unwrap_err();
-                assert!(
-                    error_msg.contains(name),
-                    "error should contain unicode name '{}'",
-                    name
-                );
-            }
-
-            // Test: reject with names that look like RuntimeKnob variants
-            let mut gate = Self::with_defaults();
-            let knob_like_names = [
-                "ConcurrencyLimit",
-                "BatchSize",
-                "CacheCapacity",
-                "DrainTimeoutMs",
-                "RetryBudget",
-            ];
-
-            for &name in &knob_like_names {
-                let result = gate.reject_engine_internal_adjustment(name);
-                assert!(
-                    result.is_err(),
-                    "knob-like name '{}' should be rejected as engine internal",
-                    name
-                );
-            }
-
-            // Test: reject multiple times with same name (idempotency)
-            let mut gate = Self::with_defaults();
-            let repeated_name = "repeated_internal";
-
-            for i in 0..3 {
-                let result = gate.reject_engine_internal_adjustment(repeated_name);
-                assert!(result.is_err(), "rejection {} should fail", i + 1);
-            }
-
-            let violations = gate
-                .audit_trail()
-                .iter()
-                .filter(|entry| {
-                    entry.event_code == error_codes::ERR_GOVERNOR_ENGINE_BOUNDARY_VIOLATION
-                        && entry.detail.contains(repeated_name)
-                })
-                .count();
-            assert_eq!(
-                violations, 3,
-                "should have 3 separate audit entries for repeated rejections"
-            );
-
-            // Test: reject with null bytes in internal name
-            let mut gate = Self::with_defaults();
-            let null_name = "internal\0with\0nulls";
-            let result = gate.reject_engine_internal_adjustment(null_name);
-            assert!(
-                result.is_err(),
-                "internal name with null bytes should be rejected"
-            );
-            let error_msg = result.unwrap_err();
-            assert!(
-                error_msg.contains("internal"),
-                "error should contain part of name before null"
-            );
-
-            // Test: reject audit trail respects capacity bounds
-            let mut gate = Self::with_defaults();
-            // Pre-fill audit trail to near capacity
-            for i in 0..(MAX_AUDIT_TRAIL_ENTRIES - 2) {
-                push_bounded(
-                    &mut gate.audit_trail,
-                    GateAuditEntry {
-                        event_code: "TEST".to_string(),
-                        proposal_id: format!("pre-fill-{}", i),
-                        detail: "pre-filling".to_string(),
-                    },
-                    MAX_AUDIT_TRAIL_ENTRIES,
-                );
-            }
-
-            let _result = gate.reject_engine_internal_adjustment("overflow_test");
-            assert!(
-                gate.audit_trail().len() <= MAX_AUDIT_TRAIL_ENTRIES,
-                "reject should respect audit trail capacity"
-            );
-
-            // Test: reject audit detail format consistency
-            let mut gate = Self::with_defaults();
-            let format_test_name = "format_test_internal";
-            let _result = gate.reject_engine_internal_adjustment(format_test_name);
-            let audit_entry = gate
-                .audit_trail()
-                .iter()
-                .find(|entry| {
-                    entry.event_code == error_codes::ERR_GOVERNOR_ENGINE_BOUNDARY_VIOLATION
-                })
-                .expect("should have boundary violation audit entry");
-            assert!(
-                audit_entry
-                    .detail
-                    .starts_with("rejected engine-core internal:"),
-                "audit detail should have consistent format"
-            );
-            assert!(
-                audit_entry.detail.contains(format_test_name),
-                "audit detail should contain internal name"
-            );
-            unreachable!()
-        }
+        ))
     }
 }
 
@@ -1029,862 +291,33 @@ pub struct KnobEnumeration {
 impl KnobEnumeration {
     /// How many knobs are enumerated.
     pub fn count(&self) -> usize {
-        return self.knobs.len();
-
-        // Inline negative-path tests
-        #[cfg(test)]
-        #[allow(unreachable_code)]
-        {
-            // Test: empty enumeration has count 0
-            let empty_enum = KnobEnumeration {
-                knobs: vec![],
-                schema_version: "test".to_string(),
-            };
-            assert_eq!(
-                empty_enum.count(),
-                0,
-                "empty enumeration should have count 0"
-            );
-
-            // Test: single knob enumeration has count 1
-            let single_enum = KnobEnumeration {
-                knobs: vec![KnobDescriptor {
-                    knob: RuntimeKnob::ConcurrencyLimit,
-                    label: "single".to_string(),
-                    current_value: 64,
-                    locked: false,
-                    min_value: 1,
-                    max_value: 4096,
-                }],
-                schema_version: "test".to_string(),
-            };
-            assert_eq!(
-                single_enum.count(),
-                1,
-                "single knob enumeration should have count 1"
-            );
-
-            // Test: count matches actual vector length
-            let multi_enum = KnobEnumeration {
-                knobs: vec![
-                    KnobDescriptor {
-                        knob: RuntimeKnob::ConcurrencyLimit,
-                        label: "first".to_string(),
-                        current_value: 64,
-                        locked: false,
-                        min_value: 1,
-                        max_value: 4096,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::BatchSize,
-                        label: "second".to_string(),
-                        current_value: 128,
-                        locked: false,
-                        min_value: 1,
-                        max_value: 8192,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::CacheCapacity,
-                        label: "third".to_string(),
-                        current_value: 1024,
-                        locked: true,
-                        min_value: 64,
-                        max_value: 65536,
-                    },
-                ],
-                schema_version: "test".to_string(),
-            };
-            assert_eq!(
-                multi_enum.count(),
-                3,
-                "multi knob enumeration should have count 3"
-            );
-            assert_eq!(
-                multi_enum.count(),
-                multi_enum.knobs.len(),
-                "count should match knobs vector length"
-            );
-
-            // Test: count doesn't change based on knob state (locked vs unlocked)
-            let mixed_lock_enum = KnobEnumeration {
-                knobs: vec![
-                    KnobDescriptor {
-                        knob: RuntimeKnob::ConcurrencyLimit,
-                        label: "unlocked".to_string(),
-                        current_value: 64,
-                        locked: false,
-                        min_value: 1,
-                        max_value: 4096,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::BatchSize,
-                        label: "locked".to_string(),
-                        current_value: 128,
-                        locked: true,
-                        min_value: 1,
-                        max_value: 8192,
-                    },
-                ],
-                schema_version: "test".to_string(),
-            };
-            assert_eq!(
-                mixed_lock_enum.count(),
-                2,
-                "count should include both locked and unlocked knobs"
-            );
-
-            // Test: count is consistent with other methods
-            let consistent_enum = KnobEnumeration {
-                knobs: vec![
-                    KnobDescriptor {
-                        knob: RuntimeKnob::DrainTimeoutMs,
-                        label: "timeout".to_string(),
-                        current_value: 5000,
-                        locked: false,
-                        min_value: 1000,
-                        max_value: 300_000,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::RetryBudget,
-                        label: "retry".to_string(),
-                        current_value: 3,
-                        locked: true,
-                        min_value: 0,
-                        max_value: 20,
-                    },
-                ],
-                schema_version: "test".to_string(),
-            };
-            assert_eq!(
-                consistent_enum.count(),
-                consistent_enum.unlocked().len() + consistent_enum.locked().len(),
-                "count should equal sum of locked + unlocked"
-            );
-            unreachable!()
-        }
+        self.knobs.len()
     }
 
-    /// Look up a knob by its variant.
+    /// Look up the first descriptor for this knob.
     pub fn get(&self, knob: &RuntimeKnob) -> Option<&KnobDescriptor> {
-        return self.knobs.iter().find(|d| &d.knob == knob);
-
-        // Inline negative-path tests
-        #[cfg(test)]
-        #[allow(unreachable_code)]
-        {
-            // Test: lookup on empty enumeration returns None
-            let empty_enum = KnobEnumeration {
-                knobs: vec![],
-                schema_version: "test".to_string(),
-            };
-            assert_eq!(
-                empty_enum.get(&RuntimeKnob::ConcurrencyLimit),
-                None,
-                "empty enumeration should return None"
-            );
-
-            // Test: lookup with duplicate knobs returns first match
-            let duplicate_desc = KnobDescriptor {
-                knob: RuntimeKnob::BatchSize,
-                label: "duplicate".to_string(),
-                current_value: 999,
-                locked: true,
-                min_value: 0,
-                max_value: 1,
-            };
-            let dup_enum = KnobEnumeration {
-                knobs: vec![
-                    KnobDescriptor {
-                        knob: RuntimeKnob::BatchSize,
-                        label: "first".to_string(),
-                        current_value: 100,
-                        locked: false,
-                        min_value: 1,
-                        max_value: 1000,
-                    },
-                    duplicate_desc,
-                ],
-                schema_version: "test".to_string(),
-            };
-            let found = dup_enum.get(&RuntimeKnob::BatchSize).unwrap();
-            assert_eq!(
-                found.label, "first",
-                "should return first match for duplicates"
-            );
-
-            // Test: lookup with all knobs present should find each one
-            let full_enum = KnobEnumeration {
-                knobs: vec![
-                    KnobDescriptor {
-                        knob: RuntimeKnob::ConcurrencyLimit,
-                        label: "concurrency".to_string(),
-                        current_value: 64,
-                        locked: false,
-                        min_value: 1,
-                        max_value: 4096,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::BatchSize,
-                        label: "batch".to_string(),
-                        current_value: 128,
-                        locked: false,
-                        min_value: 1,
-                        max_value: 8192,
-                    },
-                ],
-                schema_version: "test".to_string(),
-            };
-            assert!(
-                full_enum.get(&RuntimeKnob::ConcurrencyLimit).is_some(),
-                "should find ConcurrencyLimit"
-            );
-            assert!(
-                full_enum.get(&RuntimeKnob::BatchSize).is_some(),
-                "should find BatchSize"
-            );
-            assert!(
-                full_enum.get(&RuntimeKnob::CacheCapacity).is_none(),
-                "should not find CacheCapacity"
-            );
-
-            // Test: lookup preserves reference correctness
-            let ref_test_enum = KnobEnumeration {
-                knobs: vec![KnobDescriptor {
-                    knob: RuntimeKnob::RetryBudget,
-                    label: "retry".to_string(),
-                    current_value: 3,
-                    locked: true,
-                    min_value: 0,
-                    max_value: 20,
-                }],
-                schema_version: "test".to_string(),
-            };
-            let found_ref = ref_test_enum.get(&RuntimeKnob::RetryBudget).unwrap();
-            assert_eq!(
-                found_ref.current_value, 3,
-                "returned reference should point to correct descriptor"
-            );
-            assert_eq!(
-                found_ref.locked, true,
-                "returned reference should preserve locked state"
-            );
-            unreachable!()
-        }
+        self.knobs.iter().find(|d| &d.knob == knob)
     }
 
     /// All unlocked knobs (available for optimization).
     pub fn unlocked(&self) -> Vec<&KnobDescriptor> {
-        return self.knobs.iter().filter(|d| !d.locked).collect();
-
-        // Inline negative-path tests
-        #[cfg(test)]
-        #[allow(unreachable_code)]
-        {
-            // Test: empty enumeration returns empty unlocked list
-            let empty_enum = KnobEnumeration {
-                knobs: vec![],
-                schema_version: "test".to_string(),
-            };
-            assert!(
-                empty_enum.unlocked().is_empty(),
-                "empty enumeration should have no unlocked knobs"
-            );
-
-            // Test: all locked knobs returns empty unlocked list
-            let all_locked_enum = KnobEnumeration {
-                knobs: vec![
-                    KnobDescriptor {
-                        knob: RuntimeKnob::ConcurrencyLimit,
-                        label: "locked1".to_string(),
-                        current_value: 64,
-                        locked: true,
-                        min_value: 1,
-                        max_value: 4096,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::BatchSize,
-                        label: "locked2".to_string(),
-                        current_value: 128,
-                        locked: true,
-                        min_value: 1,
-                        max_value: 8192,
-                    },
-                ],
-                schema_version: "test".to_string(),
-            };
-            assert!(
-                all_locked_enum.unlocked().is_empty(),
-                "all locked knobs should return empty unlocked list"
-            );
-
-            // Test: mixed locked/unlocked returns correct unlocked subset
-            let mixed_enum = KnobEnumeration {
-                knobs: vec![
-                    KnobDescriptor {
-                        knob: RuntimeKnob::ConcurrencyLimit,
-                        label: "unlocked1".to_string(),
-                        current_value: 64,
-                        locked: false,
-                        min_value: 1,
-                        max_value: 4096,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::BatchSize,
-                        label: "locked1".to_string(),
-                        current_value: 128,
-                        locked: true,
-                        min_value: 1,
-                        max_value: 8192,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::CacheCapacity,
-                        label: "unlocked2".to_string(),
-                        current_value: 1024,
-                        locked: false,
-                        min_value: 64,
-                        max_value: 65536,
-                    },
-                ],
-                schema_version: "test".to_string(),
-            };
-            let unlocked = mixed_enum.unlocked();
-            assert_eq!(unlocked.len(), 2, "should return 2 unlocked knobs");
-            assert!(
-                unlocked.iter().any(|d| d.label == "unlocked1"),
-                "should include first unlocked knob"
-            );
-            assert!(
-                unlocked.iter().any(|d| d.label == "unlocked2"),
-                "should include second unlocked knob"
-            );
-            assert!(
-                !unlocked.iter().any(|d| d.label == "locked1"),
-                "should not include locked knob"
-            );
-
-            // Test: unlocked + locked = total count
-            assert_eq!(
-                mixed_enum.unlocked().len() + mixed_enum.locked().len(),
-                mixed_enum.count(),
-                "unlocked + locked should equal total count"
-            );
-
-            // Test: all unlocked knobs returns all knobs
-            let all_unlocked_enum = KnobEnumeration {
-                knobs: vec![
-                    KnobDescriptor {
-                        knob: RuntimeKnob::DrainTimeoutMs,
-                        label: "unlocked_timeout".to_string(),
-                        current_value: 5000,
-                        locked: false,
-                        min_value: 1000,
-                        max_value: 300_000,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::RetryBudget,
-                        label: "unlocked_retry".to_string(),
-                        current_value: 3,
-                        locked: false,
-                        min_value: 0,
-                        max_value: 20,
-                    },
-                ],
-                schema_version: "test".to_string(),
-            };
-            assert_eq!(
-                all_unlocked_enum.unlocked().len(),
-                all_unlocked_enum.count(),
-                "all unlocked should return all knobs"
-            );
-            unreachable!()
-        }
+        self.knobs.iter().filter(|d| !d.locked).collect()
     }
 
     /// All locked knobs.
     pub fn locked(&self) -> Vec<&KnobDescriptor> {
-        return self.knobs.iter().filter(|d| d.locked).collect();
-
-        // Inline negative-path tests
-        #[cfg(test)]
-        #[allow(unreachable_code)]
-        {
-            // Test: empty enumeration returns empty locked list
-            let empty_enum = KnobEnumeration {
-                knobs: vec![],
-                schema_version: "test".to_string(),
-            };
-            assert!(
-                empty_enum.locked().is_empty(),
-                "empty enumeration should have no locked knobs"
-            );
-
-            // Test: all unlocked knobs returns empty locked list
-            let all_unlocked_enum = KnobEnumeration {
-                knobs: vec![
-                    KnobDescriptor {
-                        knob: RuntimeKnob::ConcurrencyLimit,
-                        label: "unlocked1".to_string(),
-                        current_value: 64,
-                        locked: false,
-                        min_value: 1,
-                        max_value: 4096,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::BatchSize,
-                        label: "unlocked2".to_string(),
-                        current_value: 128,
-                        locked: false,
-                        min_value: 1,
-                        max_value: 8192,
-                    },
-                ],
-                schema_version: "test".to_string(),
-            };
-            assert!(
-                all_unlocked_enum.locked().is_empty(),
-                "all unlocked knobs should return empty locked list"
-            );
-
-            // Test: mixed locked/unlocked returns correct locked subset
-            let mixed_enum = KnobEnumeration {
-                knobs: vec![
-                    KnobDescriptor {
-                        knob: RuntimeKnob::ConcurrencyLimit,
-                        label: "unlocked1".to_string(),
-                        current_value: 64,
-                        locked: false,
-                        min_value: 1,
-                        max_value: 4096,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::BatchSize,
-                        label: "locked1".to_string(),
-                        current_value: 128,
-                        locked: true,
-                        min_value: 1,
-                        max_value: 8192,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::CacheCapacity,
-                        label: "locked2".to_string(),
-                        current_value: 1024,
-                        locked: true,
-                        min_value: 64,
-                        max_value: 65536,
-                    },
-                ],
-                schema_version: "test".to_string(),
-            };
-            let locked = mixed_enum.locked();
-            assert_eq!(locked.len(), 2, "should return 2 locked knobs");
-            assert!(
-                locked.iter().any(|d| d.label == "locked1"),
-                "should include first locked knob"
-            );
-            assert!(
-                locked.iter().any(|d| d.label == "locked2"),
-                "should include second locked knob"
-            );
-            assert!(
-                !locked.iter().any(|d| d.label == "unlocked1"),
-                "should not include unlocked knob"
-            );
-
-            // Test: all locked knobs returns all knobs
-            let all_locked_enum = KnobEnumeration {
-                knobs: vec![
-                    KnobDescriptor {
-                        knob: RuntimeKnob::DrainTimeoutMs,
-                        label: "locked_timeout".to_string(),
-                        current_value: 5000,
-                        locked: true,
-                        min_value: 1000,
-                        max_value: 300_000,
-                    },
-                    KnobDescriptor {
-                        knob: RuntimeKnob::RetryBudget,
-                        label: "locked_retry".to_string(),
-                        current_value: 3,
-                        locked: true,
-                        min_value: 0,
-                        max_value: 20,
-                    },
-                ],
-                schema_version: "test".to_string(),
-            };
-            assert_eq!(
-                all_locked_enum.locked().len(),
-                all_locked_enum.count(),
-                "all locked should return all knobs"
-            );
-
-            // Test: locked filter preserves reference correctness
-            let ref_test_enum = KnobEnumeration {
-                knobs: vec![KnobDescriptor {
-                    knob: RuntimeKnob::RetryBudget,
-                    label: "ref_test".to_string(),
-                    current_value: 999,
-                    locked: true,
-                    min_value: 0,
-                    max_value: 20,
-                }],
-                schema_version: "test".to_string(),
-            };
-            let locked_refs = ref_test_enum.locked();
-            assert_eq!(locked_refs.len(), 1, "should find one locked knob");
-            assert_eq!(
-                locked_refs[0].current_value, 999,
-                "reference should point to correct descriptor"
-            );
-            unreachable!()
-        }
+        self.knobs.iter().filter(|d| d.locked).collect()
     }
 }
 
 /// Advisory ranges for each knob (used during enumeration).
 fn knob_range(knob: &RuntimeKnob) -> (u64, u64) {
-    return match knob {
+    match knob {
         RuntimeKnob::ConcurrencyLimit => (1, 4096),
         RuntimeKnob::BatchSize => (1, 8192),
         RuntimeKnob::CacheCapacity => (64, 65536),
         RuntimeKnob::DrainTimeoutMs => (1000, 300_000),
         RuntimeKnob::RetryBudget => (0, 20),
-    };
-
-    // Inline negative-path tests
-    #[cfg(test)]
-    {
-        // Test: all knob ranges should have min < max
-        for knob in [
-            RuntimeKnob::ConcurrencyLimit,
-            RuntimeKnob::BatchSize,
-            RuntimeKnob::CacheCapacity,
-            RuntimeKnob::DrainTimeoutMs,
-            RuntimeKnob::RetryBudget,
-        ] {
-            let (min, max) = knob_range(&knob);
-            assert!(
-                min < max,
-                "min {} should be < max {} for {:?}",
-                min,
-                max,
-                knob
-            );
-        }
-
-        // Test: ranges should be reasonable (no zero maximums except retry budget minimum)
-        let (concur_min, concur_max) = knob_range(&RuntimeKnob::ConcurrencyLimit);
-        assert!(concur_min > 0, "concurrency limit min should be positive");
-
-        // Test: ConcurrencyLimit range boundaries
-        let (min, max) = knob_range(&RuntimeKnob::ConcurrencyLimit);
-        assert_eq!(min, 1, "ConcurrencyLimit min should be 1");
-        assert_eq!(max, 4096, "ConcurrencyLimit max should be 4096");
-        assert!(min < max, "ConcurrencyLimit min should be less than max");
-
-        // Test: BatchSize range boundaries
-        let (min, max) = knob_range(&RuntimeKnob::BatchSize);
-        assert_eq!(min, 1, "BatchSize min should be 1");
-        assert_eq!(max, 8192, "BatchSize max should be 8192");
-        assert!(min < max, "BatchSize min should be less than max");
-
-        // Test: CacheCapacity range boundaries
-        let (min, max) = knob_range(&RuntimeKnob::CacheCapacity);
-        assert_eq!(min, 64, "CacheCapacity min should be 64");
-        assert_eq!(max, 65536, "CacheCapacity max should be 65536");
-        assert!(min < max, "CacheCapacity min should be less than max");
-
-        // Test: DrainTimeoutMs range boundaries
-        let (min, max) = knob_range(&RuntimeKnob::DrainTimeoutMs);
-        assert_eq!(min, 1000, "DrainTimeoutMs min should be 1000");
-        assert_eq!(max, 300_000, "DrainTimeoutMs max should be 300_000");
-        assert!(min < max, "DrainTimeoutMs min should be less than max");
-
-        // Test: RetryBudget range boundaries (special case with zero minimum)
-        let (min, max) = knob_range(&RuntimeKnob::RetryBudget);
-        assert_eq!(min, 0, "RetryBudget min should be 0");
-        assert_eq!(max, 20, "RetryBudget max should be 20");
-        assert!(min < max, "RetryBudget min should be less than max");
-
-        // Test: range consistency across multiple calls
-        for _ in 0..10 {
-            let range1 = knob_range(&RuntimeKnob::ConcurrencyLimit);
-            let range2 = knob_range(&RuntimeKnob::ConcurrencyLimit);
-            assert_eq!(range1, range2, "knob_range should be deterministic");
-        }
-
-        // Test: ranges fit in u64 without overflow
-        for knob in [
-            RuntimeKnob::ConcurrencyLimit,
-            RuntimeKnob::BatchSize,
-            RuntimeKnob::CacheCapacity,
-            RuntimeKnob::DrainTimeoutMs,
-            RuntimeKnob::RetryBudget,
-        ] {
-            let (min, max) = knob_range(&knob);
-            assert!(min <= u64::MAX, "min should fit in u64 for {:?}", knob);
-            assert!(max <= u64::MAX, "max should fit in u64 for {:?}", knob);
-            assert!(
-                max.saturating_sub(min) <= u64::MAX,
-                "range span should not overflow for {:?}",
-                knob
-            );
-        }
-
-        // Test: ranges are power-of-two friendly where appropriate
-        let (concur_min, concur_max) = knob_range(&RuntimeKnob::ConcurrencyLimit);
-        assert!(
-            concur_max.is_power_of_two(),
-            "ConcurrencyLimit max should be power of two"
-        );
-
-        let (batch_min, batch_max) = knob_range(&RuntimeKnob::BatchSize);
-        assert!(
-            batch_max.is_power_of_two(),
-            "BatchSize max should be power of two"
-        );
-
-        let (cache_min, cache_max) = knob_range(&RuntimeKnob::CacheCapacity);
-        assert!(
-            cache_min.is_power_of_two(),
-            "CacheCapacity min should be power of two"
-        );
-        assert!(
-            cache_max.is_power_of_two(),
-            "CacheCapacity max should be power of two"
-        );
-
-        // Test: timeout and retry ranges are sensible
-        let (timeout_min, timeout_max) = knob_range(&RuntimeKnob::DrainTimeoutMs);
-        assert!(
-            timeout_min >= 1000,
-            "drain timeout should be at least 1 second"
-        );
-        assert!(
-            timeout_max <= 5 * 60 * 1000,
-            "drain timeout should be at most 5 minutes"
-        );
-
-        let (retry_min, retry_max) = knob_range(&RuntimeKnob::RetryBudget);
-        assert!(retry_min == 0, "retry budget should allow no retries");
-        assert!(
-            retry_max <= 50,
-            "retry budget should have reasonable upper bound"
-        );
-
-        // Test: ranges allow meaningful optimization space
-        for knob in [
-            RuntimeKnob::ConcurrencyLimit,
-            RuntimeKnob::BatchSize,
-            RuntimeKnob::CacheCapacity,
-        ] {
-            let (min, max) = knob_range(&knob);
-            let ratio = max / min.max(1);
-            assert!(
-                ratio >= 4,
-                "optimization space should allow at least 4x range for {:?}",
-                knob
-            );
-        }
-
-        // Test: specific range relationships
-        let (concur_min, concur_max) = knob_range(&RuntimeKnob::ConcurrencyLimit);
-        let (batch_min, batch_max) = knob_range(&RuntimeKnob::BatchSize);
-
-        // BatchSize max should be larger than ConcurrencyLimit max (more granular batching)
-        assert!(
-            batch_max >= concur_max,
-            "BatchSize should allow finer granularity than ConcurrencyLimit"
-        );
-
-        // Test: cache capacity should be larger than batch sizes
-        let (cache_min, cache_max) = knob_range(&RuntimeKnob::CacheCapacity);
-        assert!(
-            cache_min >= batch_min,
-            "CacheCapacity min should accommodate batch processing"
-        );
-
-        // Test: range midpoints are reasonable
-        for knob in [
-            RuntimeKnob::ConcurrencyLimit,
-            RuntimeKnob::BatchSize,
-            RuntimeKnob::CacheCapacity,
-            RuntimeKnob::DrainTimeoutMs,
-            RuntimeKnob::RetryBudget,
-        ] {
-            let (min, max) = knob_range(&knob);
-            let midpoint = min.saturating_add(max.saturating_sub(min) / 2);
-            assert!(
-                midpoint > min && midpoint < max,
-                "midpoint should be within range for {:?}",
-                knob
-            );
-        }
-
-        // Test: ranges are suitable for binary search optimization
-        for knob in [
-            RuntimeKnob::ConcurrencyLimit,
-            RuntimeKnob::BatchSize,
-            RuntimeKnob::CacheCapacity,
-        ] {
-            let (min, max) = knob_range(&knob);
-            let search_steps = (max / min).ilog2();
-            assert!(
-                search_steps >= 4,
-                "should allow sufficient binary search steps for {:?}",
-                knob
-            );
-        }
-
-        // Test: edge case values within ranges
-        for knob in [
-            RuntimeKnob::ConcurrencyLimit,
-            RuntimeKnob::BatchSize,
-            RuntimeKnob::CacheCapacity,
-            RuntimeKnob::DrainTimeoutMs,
-            RuntimeKnob::RetryBudget,
-        ] {
-            let (min, max) = knob_range(&knob);
-
-            // Test min boundary
-            assert!(min <= max, "min should be <= max for {:?}", knob);
-
-            // Test max boundary doesn't overflow when used in calculations
-            assert!(max / 2 < max, "max/2 should not overflow for {:?}", knob);
-            assert!(
-                max.saturating_add(1) >= max,
-                "max+1 should saturate correctly for {:?}",
-                knob
-            );
-        }
-
-        // Test: ranges support common optimization patterns
-        let (concur_min, concur_max) = knob_range(&RuntimeKnob::ConcurrencyLimit);
-
-        // Should support doubling/halving
-        assert!(
-            concur_min * 2 <= concur_max,
-            "should support doubling from min"
-        );
-        assert!(
-            concur_max / 2 >= concur_min,
-            "should support halving from max"
-        );
-
-        // Should support 1.5x scaling
-        assert!(
-            concur_min * 3 / 2 <= concur_max,
-            "should support 1.5x scaling"
-        );
-
-        // Test: timeout range covers real-world scenarios
-        let (timeout_min, timeout_max) = knob_range(&RuntimeKnob::DrainTimeoutMs);
-
-        // Should cover fast operations (1 second)
-        assert!(timeout_min <= 1_000, "should support fast drain timeouts");
-
-        // Should cover slow operations (up to 5 minutes)
-        assert!(
-            timeout_max >= 5 * 60 * 1_000,
-            "should support slow drain timeouts"
-        );
-
-        // Test: retry budget covers standard patterns
-        let (retry_min, retry_max) = knob_range(&RuntimeKnob::RetryBudget);
-
-        // Should support no retries
-        assert!(retry_min == 0, "should support no-retry strategy");
-
-        // Should support exponential backoff (at least 3 retries)
-        assert!(
-            retry_max >= 3,
-            "should support exponential backoff patterns"
-        );
-
-        // Should not be excessive
-        assert!(retry_max <= 100, "retry budget should not be excessive");
-
-        // Test: all ranges avoid common problematic values
-        for knob in [
-            RuntimeKnob::ConcurrencyLimit,
-            RuntimeKnob::BatchSize,
-            RuntimeKnob::CacheCapacity,
-            RuntimeKnob::DrainTimeoutMs,
-            RuntimeKnob::RetryBudget,
-        ] {
-            let (min, max) = knob_range(&knob);
-
-            // Should avoid u64::MAX (leaves room for sentinel values)
-            assert!(max < u64::MAX, "max should not be u64::MAX for {:?}", knob);
-
-            // Should avoid extremely small ranges
-            assert!(
-                max >= min + 2,
-                "should have meaningful range for {:?}",
-                knob
-            );
-        }
-        assert!(
-            concur_max >= 1000,
-            "concurrency limit max should allow reasonable parallelism"
-        );
-
-        let (batch_min, batch_max) = knob_range(&RuntimeKnob::BatchSize);
-        assert!(batch_min > 0, "batch size min should be positive");
-        assert!(
-            batch_max >= 1000,
-            "batch size max should allow reasonable batching"
-        );
-
-        let (cache_min, cache_max) = knob_range(&RuntimeKnob::CacheCapacity);
-        assert!(cache_min > 0, "cache capacity min should be positive");
-        assert!(
-            cache_max >= 1000,
-            "cache capacity max should allow reasonable caching"
-        );
-
-        let (timeout_min, timeout_max) = knob_range(&RuntimeKnob::DrainTimeoutMs);
-        assert!(
-            timeout_min >= 100,
-            "drain timeout min should allow reasonable responsiveness"
-        );
-        assert!(
-            timeout_max <= 1_000_000,
-            "drain timeout max should not be excessive"
-        );
-
-        let (retry_min, retry_max) = knob_range(&RuntimeKnob::RetryBudget);
-        assert_eq!(retry_min, 0, "retry budget should allow zero retries");
-        assert!(retry_max <= 100, "retry budget max should be reasonable");
-
-        // Test: ranges should not overflow when used in arithmetic
-        for knob in [
-            RuntimeKnob::ConcurrencyLimit,
-            RuntimeKnob::BatchSize,
-            RuntimeKnob::CacheCapacity,
-            RuntimeKnob::DrainTimeoutMs,
-            RuntimeKnob::RetryBudget,
-        ] {
-            let (min, max) = knob_range(&knob);
-            assert!(
-                max < u64::MAX,
-                "max value should not be at u64::MAX boundary for {:?}",
-                knob
-            );
-            assert!(
-                max.saturating_sub(min) < u64::MAX,
-                "range span should not overflow for {:?}",
-                knob
-            );
-        }
-
-        // Test: specific boundary value checks
-        assert_eq!(knob_range(&RuntimeKnob::RetryBudget), (0, 20));
-        assert_eq!(knob_range(&RuntimeKnob::ConcurrencyLimit), (1, 4096));
-        assert_eq!(knob_range(&RuntimeKnob::BatchSize), (1, 8192));
-        assert_eq!(knob_range(&RuntimeKnob::CacheCapacity), (64, 65536));
-        assert_eq!(knob_range(&RuntimeKnob::DrainTimeoutMs), (1000, 300_000));
-        unreachable!()
     }
 }
 
@@ -1906,147 +339,9 @@ pub struct DispatchHookPayload {
 impl DispatchHookPayload {
     /// Convert knob state to an env var name.
     fn env_key(knob: &RuntimeKnob) -> String {
-        return format!("FRANKEN_GOV_{}", knob.as_str().to_uppercase());
-
-        // Inline negative-path tests
-        #[cfg(test)]
-        #[allow(unreachable_code)]
-        {
-            // Test: all knobs produce valid environment variable names
-            for knob in [
-                RuntimeKnob::ConcurrencyLimit,
-                RuntimeKnob::BatchSize,
-                RuntimeKnob::CacheCapacity,
-                RuntimeKnob::DrainTimeoutMs,
-                RuntimeKnob::RetryBudget,
-            ] {
-                let env_key = Self::env_key(&knob);
-
-                // Should have proper prefix
-                assert!(
-                    env_key.starts_with("FRANKEN_GOV_"),
-                    "env key should have FRANKEN_GOV_ prefix: {}",
-                    env_key
-                );
-
-                // Should be uppercase
-                assert!(
-                    env_key.chars().all(|c| c.is_ascii_uppercase() || c == '_'),
-                    "env key should be uppercase: {}",
-                    env_key
-                );
-
-                // Should not contain problematic shell characters
-                assert!(
-                    !env_key.contains(' '),
-                    "env key should not contain spaces: {}",
-                    env_key
-                );
-                assert!(
-                    !env_key.contains('\t'),
-                    "env key should not contain tabs: {}",
-                    env_key
-                );
-                assert!(
-                    !env_key.contains('\n'),
-                    "env key should not contain newlines: {}",
-                    env_key
-                );
-                assert!(
-                    !env_key.contains('$'),
-                    "env key should not contain dollar signs: {}",
-                    env_key
-                );
-                assert!(
-                    !env_key.contains('`'),
-                    "env key should not contain backticks: {}",
-                    env_key
-                );
-                assert!(
-                    !env_key.contains('\"'),
-                    "env key should not contain quotes: {}",
-                    env_key
-                );
-                assert!(
-                    !env_key.contains('\''),
-                    "env key should not contain single quotes: {}",
-                    env_key
-                );
-
-                // Should not be empty or just the prefix
-                assert!(
-                    env_key.len() > "FRANKEN_GOV_".len(),
-                    "env key should have content after prefix: {}",
-                    env_key
-                );
-
-                // Should be valid ASCII (no Unicode)
-                assert!(env_key.is_ascii(), "env key should be ASCII: {}", env_key);
-            }
-
-            // Test: specific known mappings are correct
-            assert_eq!(
-                Self::env_key(&RuntimeKnob::ConcurrencyLimit),
-                "FRANKEN_GOV_CONCURRENCY_LIMIT"
-            );
-            assert_eq!(
-                Self::env_key(&RuntimeKnob::BatchSize),
-                "FRANKEN_GOV_BATCH_SIZE"
-            );
-            assert_eq!(
-                Self::env_key(&RuntimeKnob::CacheCapacity),
-                "FRANKEN_GOV_CACHE_CAPACITY"
-            );
-            assert_eq!(
-                Self::env_key(&RuntimeKnob::DrainTimeoutMs),
-                "FRANKEN_GOV_DRAIN_TIMEOUT_MS"
-            );
-            assert_eq!(
-                Self::env_key(&RuntimeKnob::RetryBudget),
-                "FRANKEN_GOV_RETRY_BUDGET"
-            );
-
-            // Test: environment variable names are unique
-            let mut seen_names = std::collections::BTreeSet::new();
-            for knob in [
-                RuntimeKnob::ConcurrencyLimit,
-                RuntimeKnob::BatchSize,
-                RuntimeKnob::CacheCapacity,
-                RuntimeKnob::DrainTimeoutMs,
-                RuntimeKnob::RetryBudget,
-            ] {
-                let env_key = Self::env_key(&knob);
-                assert!(
-                    seen_names.insert(env_key.clone()),
-                    "duplicate env key: {}",
-                    env_key
-                );
-            }
-
-            // Test: env keys are reasonable length (not too long for shell)
-            for knob in [
-                RuntimeKnob::ConcurrencyLimit,
-                RuntimeKnob::BatchSize,
-                RuntimeKnob::CacheCapacity,
-                RuntimeKnob::DrainTimeoutMs,
-                RuntimeKnob::RetryBudget,
-            ] {
-                let env_key = Self::env_key(&knob);
-                assert!(
-                    env_key.len() <= 64,
-                    "env key should not be excessively long: {} ({})",
-                    env_key,
-                    env_key.len()
-                );
-                assert!(
-                    env_key.len() >= 10,
-                    "env key should not be too short: {} ({})",
-                    env_key,
-                    env_key.len()
-                );
-            }
-            unreachable!()
-        }
+        let mut key = format!("FRANKEN_GOV_{}", knob.as_str());
+        key.make_ascii_uppercase();
+        key
     }
 }
 
@@ -2064,33 +359,26 @@ impl GovernorGate {
     /// INV-GOV-KNOBS-ONLY: the enumeration is exhaustive over the
     /// `RuntimeKnob` enum — no engine-core internals appear.
     pub fn enumerate_knobs(&mut self) -> KnobEnumeration {
-        let inner = self.inner();
-        let mut knobs = Vec::new();
-
-        for knob in [
+        let states = self.inner.knob_states();
+        let supported = [
             RuntimeKnob::ConcurrencyLimit,
             RuntimeKnob::BatchSize,
             RuntimeKnob::CacheCapacity,
             RuntimeKnob::DrainTimeoutMs,
             RuntimeKnob::RetryBudget,
-        ] {
-            let current_value = inner.knob_value(&knob).unwrap_or(0);
+        ];
+        let mut knobs = Vec::with_capacity(supported.len());
+        for knob in supported {
+            let state = states.get(&knob);
             let (min_value, max_value) = knob_range(&knob);
-            // Infer locked status: attempt lookup via the snapshot.
-            let snap = inner.snapshot();
-            let locked = snap
-                .knob_states
-                .iter()
-                .find(|s| s.knob == knob)
-                .is_some_and(|s| s.locked);
 
             push_bounded(
                 &mut knobs,
                 KnobDescriptor {
                     knob,
                     label: knob.as_str().to_string(),
-                    current_value,
-                    locked,
+                    current_value: state.map_or(0, |s| s.value),
+                    locked: state.is_some_and(|s| s.locked),
                     min_value,
                     max_value,
                 },
@@ -2098,8 +386,8 @@ impl GovernorGate {
             );
         }
 
-        push_bounded(
-            self.audit_trail_mut(),
+        push_history(
+            &mut self.audit_trail,
             GateAuditEntry {
                 event_code: GOV_008_KNOB_ENUMERATION.to_string(),
                 proposal_id: String::new(),
@@ -2120,10 +408,10 @@ impl GovernorGate {
     /// The mapping is: `FRANKEN_GOV_<KNOB_NAME>` = `<value>`.
     pub fn build_dispatch_payload(&mut self) -> DispatchHookPayload {
         let inner = self.inner();
-        let snap = inner.snapshot();
+        let envelope = inner.envelope();
         let mut env_vars = std::collections::BTreeMap::new();
 
-        for ks in &snap.knob_states {
+        for ks in inner.knob_states().values() {
             let key = DispatchHookPayload::env_key(&ks.knob);
             env_vars.insert(key, ks.value.to_string());
         }
@@ -2131,25 +419,25 @@ impl GovernorGate {
         // Also inject the safety envelope bounds
         env_vars.insert(
             "FRANKEN_GOV_MAX_LATENCY_MS".to_string(),
-            snap.envelope.max_latency_ms.to_string(),
+            envelope.max_latency_ms.to_string(),
         );
         env_vars.insert(
             "FRANKEN_GOV_MIN_THROUGHPUT_RPS".to_string(),
-            snap.envelope.min_throughput_rps.to_string(),
+            envelope.min_throughput_rps.to_string(),
         );
         env_vars.insert(
             "FRANKEN_GOV_MAX_ERROR_RATE_PCT".to_string(),
-            format!("{:.2}", snap.envelope.max_error_rate_pct),
+            envelope.max_error_rate_pct.to_string(),
         );
         env_vars.insert(
             "FRANKEN_GOV_MAX_MEMORY_MB".to_string(),
-            snap.envelope.max_memory_mb.to_string(),
+            envelope.max_memory_mb.to_string(),
         );
 
         let applied_count = inner.applied_count();
 
-        push_bounded(
-            self.audit_trail_mut(),
+        push_history(
+            &mut self.audit_trail,
             GateAuditEntry {
                 event_code: GOV_009_DISPATCH_HOOK.to_string(),
                 proposal_id: String::new(),
@@ -2181,8 +469,8 @@ impl GovernorGate {
 
         if matches!(decision, GovernorDecision::Approved) {
             let payload = self.build_dispatch_payload();
-            push_bounded(
-                self.audit_trail_mut(),
+            push_history(
+                &mut self.audit_trail,
                 GateAuditEntry {
                     event_code: GOV_010_KNOB_DISPATCHED.to_string(),
                     proposal_id: String::new(),
@@ -2194,11 +482,6 @@ impl GovernorGate {
         } else {
             (decision, None)
         }
-    }
-
-    /// Mutable access to audit trail (internal helper for dispatch hooks).
-    fn audit_trail_mut(&mut self) -> &mut Vec<GateAuditEntry> {
-        &mut self.audit_trail
     }
 }
 
@@ -2562,20 +845,66 @@ mod tests {
     #[test]
     fn test_gate_engine_boundary_violation() {
         let mut gate = GovernorGate::with_defaults();
-        let result = gate.reject_engine_internal_adjustment("engine_core::gc_threshold");
-        assert!(result.is_err());
-        let err_msg = result.expect_err("should fail");
-        assert!(err_msg.contains(error_codes::ERR_GOVERNOR_ENGINE_BOUNDARY_VIOLATION));
+        let before = gate.inner().snapshot();
+        let long = "x".repeat(10_000);
+        let names = [
+            "engine_core::gc_threshold",
+            "engine_core::gc_threshold",
+            "concurrency_limit",
+            "jit::inline\ncache",
+            "scheduler\0hidden",
+            "optimización/🚀",
+            "",
+            long.as_str(),
+        ];
+        let code = error_codes::ERR_GOVERNOR_ENGINE_BOUNDARY_VIOLATION;
+        for name in names {
+            let err = gate.reject_engine_internal_adjustment(name).unwrap_err();
+            assert_eq!(
+                err,
+                format!("{code}: cannot adjust engine-core internal '{name}'")
+            );
+            let event = gate.audit_trail().back().unwrap();
+            assert_eq!(event.event_code, code);
+            assert!(event.proposal_id.is_empty());
+            assert_eq!(
+                event.detail,
+                format!("rejected engine-core internal: {name}")
+            );
+        }
+        assert_eq!(gate.audit_trail().len(), names.len());
+        assert_eq!(gate.inner().snapshot(), before);
     }
 
     #[test]
     fn test_gate_audit_trail_records_all_events() {
         let mut gate = GovernorGate::with_defaults();
-        gate.submit(good_proposal("p1"));
-        assert!(
-            gate.audit_trail().len() >= 4,
-            "expected >= 4 audit entries, got {}",
-            gate.audit_trail().len()
+        assert_eq!(gate.submit(good_proposal("p1")), GovernorDecision::Approved);
+        let events = gate.audit_trail();
+        assert_eq!(events[0].detail, "knob=concurrency_limit old=64 new=128");
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e.event_code.as_str())
+                .collect::<Vec<_>>(),
+            [
+                event_codes::GOVERNOR_CANDIDATE_PROPOSED,
+                event_codes::GOVERNOR_SHADOW_EVAL_START,
+                event_codes::GOVERNOR_SAFETY_CHECK_PASS,
+                event_codes::GOVERNOR_POLICY_APPLIED,
+            ]
+        );
+        assert!(gate.live_check(&safe_metrics()).is_empty());
+        let unsafe_live = unsafe_proposal("live").predicted;
+        assert_eq!(gate.live_check(&unsafe_live), ["p1"]);
+        assert!(gate.live_check(&unsafe_live).is_empty());
+        let events = gate.audit_trail();
+        assert_eq!(events.len(), 5);
+        assert!(events.iter().all(|e| e.proposal_id == "p1"));
+        assert_eq!(events[4].event_code, event_codes::GOVERNOR_POLICY_REVERTED);
+        assert_eq!(
+            events[4].detail,
+            "auto-reverted: live metrics breached safety envelope"
         );
     }
 
@@ -2707,14 +1036,98 @@ mod tests {
 
     #[test]
     fn test_enumerate_knobs_ranges_set() {
+        let expected = [
+            (
+                RuntimeKnob::ConcurrencyLimit,
+                "CONCURRENCY_LIMIT",
+                1,
+                4096,
+                64,
+            ),
+            (RuntimeKnob::BatchSize, "BATCH_SIZE", 1, 8192, 128),
+            (
+                RuntimeKnob::CacheCapacity,
+                "CACHE_CAPACITY",
+                64,
+                65536,
+                1024,
+            ),
+            (
+                RuntimeKnob::DrainTimeoutMs,
+                "DRAIN_TIMEOUT_MS",
+                1000,
+                300_000,
+                30_000,
+            ),
+            (RuntimeKnob::RetryBudget, "RETRY_BUDGET", 0, 20, 3),
+        ];
+        for mask in 0_u32..(1 << expected.len()) {
+            let mut governor = OptimizationGovernor::with_defaults();
+            for (index, (knob, ..)) in expected.iter().enumerate() {
+                if mask & (1 << index) != 0 {
+                    governor.lock_knob(*knob);
+                }
+            }
+            let mut gate = GovernorGate::new(governor);
+            let list = gate.enumerate_knobs();
+            let payload = gate.build_dispatch_payload();
+            assert_eq!(list.count(), expected.len());
+            assert_eq!(payload.env_vars.len(), 9);
+            for (i, (knob, key, min, max, value)) in expected.into_iter().enumerate() {
+                let desc = list.get(&knob).unwrap();
+                assert!(std::ptr::eq(desc, &list.knobs[i]));
+                assert_eq!((desc.min_value, desc.max_value), (min, max));
+                assert_eq!(desc.current_value, value);
+                assert_eq!(desc.locked, mask & (1 << i) != 0);
+                assert_eq!(desc.label, key.to_ascii_lowercase());
+                assert_eq!(
+                    payload.env_vars[&format!("FRANKEN_GOV_{key}")],
+                    value.to_string()
+                );
+            }
+            let locked = list.locked();
+            let unlocked = list.unlocked();
+            assert_eq!(locked.len() + unlocked.len(), list.count());
+            assert_eq!(locked.len(), mask.count_ones() as usize);
+            assert!(locked.iter().all(|item| item.locked));
+            assert!(unlocked.iter().all(|item| !item.locked));
+        }
+    }
+
+    #[test]
+    fn empty_and_duplicate_descriptors_preserve_the_first_borrowed_match() {
         let mut gate = GovernorGate::with_defaults();
-        let enumeration = gate.enumerate_knobs();
-        for desc in &enumeration.knobs {
-            assert!(
-                desc.min_value < desc.max_value,
-                "min < max for {}",
-                desc.label
-            );
+        let mut list = gate.enumerate_knobs();
+        let mut original = list.knobs[0].clone();
+        list.knobs.clear();
+        assert_eq!(list.count(), 0);
+        assert!(list.get(&original.knob).is_none());
+        assert!(list.locked().is_empty());
+        assert!(list.unlocked().is_empty());
+        list.knobs.push(original.clone());
+        assert_eq!(list.count(), 1);
+        original.locked = true;
+        original.current_value = 999;
+        list.knobs.push(original);
+        let first = list.get(&RuntimeKnob::ConcurrencyLimit).unwrap();
+        assert!(std::ptr::eq(first, list.unlocked()[0]));
+        assert!(std::ptr::eq(list.locked()[0], &list.knobs[1]));
+        assert_eq!(first.current_value, 64);
+        assert_eq!(list.locked()[0].current_value, 999);
+    }
+
+    #[test]
+    fn dispatch_preserves_fractional_error_caps() {
+        for cap in [0.0, 0.0001, 0.006, 1.0_f64.next_down(), 100.0] {
+            let mut governor = OptimizationGovernor::with_defaults();
+            governor.update_envelope(SafetyEnvelope {
+                max_error_rate_pct: cap,
+                ..SafetyEnvelope::default()
+            });
+            let mut gate = GovernorGate::new(governor);
+            let payload = gate.build_dispatch_payload();
+            let text = &payload.env_vars["FRANKEN_GOV_MAX_ERROR_RATE_PCT"];
+            assert_eq!(text.parse::<f64>().unwrap().to_bits(), cap.to_bits());
         }
     }
 
@@ -3310,11 +1723,28 @@ mod tests {
 
     #[test]
     fn negative_enumerate_knobs_returns_consistent_ranges_for_extreme_current_values() {
-        let mut gov = OptimizationGovernor::with_defaults();
-        // Modify governor to have extreme current values (if possible via API)
-        let mut gate = GovernorGate::new(gov);
+        let knob = RuntimeKnob::CacheCapacity;
+        let state = KnobState {
+            knob,
+            value: u64::MAX,
+            locked: true,
+        };
+        let mut gate = GovernorGate::new(OptimizationGovernor::new(
+            SafetyEnvelope::default(),
+            BTreeMap::from([(knob, state)]),
+        ));
 
         let enumeration = gate.enumerate_knobs();
+        let cache = enumeration.get(&knob).unwrap();
+        assert_eq!(cache.current_value, u64::MAX);
+        assert_eq!((cache.min_value, cache.max_value), (64, 65536));
+        assert!(cache.locked);
+        let payload = gate.build_dispatch_payload();
+        assert_eq!(
+            payload.env_vars["FRANKEN_GOV_CACHE_CAPACITY"],
+            u64::MAX.to_string()
+        );
+        assert!(!payload.env_vars.contains_key("FRANKEN_GOV_BATCH_SIZE"));
 
         // All knobs should have consistent min < max regardless of current value
         for desc in &enumeration.knobs {
@@ -4142,7 +2572,7 @@ mod tests {
             "\u{061C}arabic_forced\u{202C}latin",      // Arabic letter mark + pop
         ];
 
-        for (i, malicious_id) in bidi_attacks.iter().enumerate() {
+        for malicious_id in bidi_attacks {
             let proposal = OptimizationProposal {
                 proposal_id: malicious_id.to_string(),
                 knob: RuntimeKnob::ConcurrencyLimit,
@@ -4158,20 +2588,14 @@ mod tests {
                 trace_id: "trace-test".to_string(),
             };
 
-            let result = gate.submit(proposal);
-            // Should handle BiDi safely without corruption
-
-            // Verify audit trail preserves control characters without interpretation
-            if let Some(last_entry) = gate.audit_trail().last() {
-                assert_eq!(last_entry.proposal_id.len(), malicious_id.len());
-                assert!(
-                    last_entry.proposal_id.contains('\u{202E}')
-                        || last_entry.proposal_id.contains('\u{2066}')
-                        || last_entry.proposal_id.contains('\u{200F}')
-                        || last_entry.proposal_id.contains('\u{061C}'),
-                    "BiDi characters should be preserved in audit trail"
-                );
-            }
+            assert_eq!(gate.submit(proposal), GovernorDecision::Approved);
+            let last_entry = gate.audit_trail().back().unwrap();
+            assert_eq!(last_entry.proposal_id, malicious_id);
+            assert_eq!(last_entry.event_code, event_codes::GOVERNOR_POLICY_APPLIED);
+            assert_eq!(
+                gate.live_check(&unsafe_proposal("breach").predicted),
+                [malicious_id]
+            );
         }
     }
 
@@ -4206,9 +2630,14 @@ mod tests {
                 trace_id: "trace-test".to_string(),
             };
 
-            let result = gate.submit(proposal);
-
-            // Should not panic or produce invalid states from overflow
+            let (decision, payload) = gate.submit_and_dispatch(proposal);
+            assert!(matches!(
+                decision,
+                GovernorDecision::Rejected(RejectionReason::InvalidProposal(ref reason))
+                    if reason.contains("stale old_value")
+            ));
+            assert!(payload.is_none());
+            assert_eq!(gate.inner().knob_value(&RuntimeKnob::BatchSize), Some(128));
             assert!(gate.audit_trail().len() <= MAX_AUDIT_TRAIL_ENTRIES);
 
             // Verify the governor handles extreme values safely
@@ -4281,8 +2710,6 @@ mod tests {
 
     #[test]
     fn test_floating_point_precision_attacks_in_performance_metrics() {
-        let mut gate = GovernorGate::new(OptimizationGovernor::with_defaults());
-
         // Extreme: Floating-point precision manipulation attacks
         let precision_attacks = vec![
             (f64::MAX, f64::MIN, 1000),                     // Extreme range values
@@ -4296,6 +2723,7 @@ mod tests {
         ];
 
         for (throughput, latency, memory) in precision_attacks {
+            let mut gate = GovernorGate::with_defaults();
             let proposal = OptimizationProposal {
                 proposal_id: format!(
                     "precision_attack_{}_{}",
@@ -4317,16 +2745,20 @@ mod tests {
 
             let result = gate.submit(proposal);
 
-            // Should handle extreme floating-point values safely
-            // NaN and infinity should be rejected or normalized
-            if let Some(last_entry) = gate.audit_trail().last() {
-                assert!(!last_entry.event_code.is_empty());
-                // Should not store NaN or infinity in serialized state
-                if last_entry.detail.contains("throughput") {
-                    assert!(!last_entry.detail.contains("inf"));
-                    assert!(!last_entry.detail.contains("NaN"));
-                }
+            // Only the first two converted integer samples meet the floor
+            // and both caps. The rate below is the original floating input.
+            if matches!(memory, 1000 | 2000) {
+                assert_eq!(result, GovernorDecision::Approved);
+            } else {
+                assert!(matches!(
+                    result,
+                    GovernorDecision::Rejected(RejectionReason::EnvelopeViolation(_))
+                ));
             }
+            let last_entry = gate.audit_trail().back().unwrap();
+            assert!(!last_entry.event_code.is_empty());
+            assert!(!last_entry.detail.contains("inf"));
+            assert!(!last_entry.detail.contains("NaN"));
 
             // Verify live checks handle precision attacks
             let check_metrics = PredictedMetrics {
@@ -4339,7 +2771,16 @@ mod tests {
                 latency_ms: (if latency.is_finite() { latency } else { 50.0 }) as u64,
                 memory_mb: (memory) as u64,
             };
-            let _ = gate.live_check(&check_metrics);
+            assert!(gate.live_check(&check_metrics).is_empty());
+            assert_eq!(gate.inner().applied_count(), usize::from(memory <= 2000));
+            let mut candidate = good_proposal("original-rate");
+            candidate.predicted.error_rate_pct = throughput;
+            if !(0.0..=100.0).contains(&throughput) {
+                assert!(matches!(
+                    gate.submit(candidate),
+                    GovernorDecision::Rejected(RejectionReason::InvalidProposal(_))
+                ));
+            }
         }
     }
 
@@ -4375,20 +2816,18 @@ mod tests {
                 trace_id: "trace-test".to_string(),
             };
 
-            let result = gate.submit(proposal);
-
-            // Verify JSON structure integrity after injection attempts
-            if let Ok(serialized) = serde_json::to_string(&gate) {
-                assert!(
-                    serde_json::from_str::<GovernorGate>(&serialized).is_ok(),
-                    "JSON should remain valid after injection attempts"
-                );
-
-                // Should not contain unescaped injection attempts
-                assert!(!serialized.contains(r#""malicious": "injection""#));
-                assert!(!serialized.contains(r#""injected_entry": "evil""#));
-                assert!(!serialized.contains(r#""injection":true"#));
-            }
+            let id = proposal.proposal_id.clone();
+            assert!(matches!(
+                gate.submit(proposal),
+                GovernorDecision::Rejected(RejectionReason::InvalidProposal(_))
+            ));
+            let serialized = serde_json::to_string(&gate).unwrap();
+            let restored: GovernorGate = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(restored.audit_trail(), gate.audit_trail());
+            assert_eq!(restored.audit_trail().back().unwrap().proposal_id, id);
+            assert!(!serialized.contains(r#""malicious": "injection""#));
+            assert!(!serialized.contains(r#""injected_entry": "evil""#));
+            assert!(!serialized.contains(r#""injection":true"#));
 
             // Test boundary rejection for engine internal adjustments
             let rejection_result = gate.reject_engine_internal_adjustment(attack_string);
@@ -4493,7 +2932,8 @@ mod tests {
         }
 
         // Verify final state integrity after concurrent access
-        if let Ok(final_gate) = gate.lock() {
+        {
+            let mut final_gate = gate.lock().expect("governor worker panicked");
             assert!(final_gate.audit_trail().len() <= MAX_AUDIT_TRAIL_ENTRIES);
 
             // All audit entries should be structurally valid
@@ -4507,7 +2947,7 @@ mod tests {
             let test_proposal = OptimizationProposal {
                 proposal_id: "post_concurrent_test".to_string(),
                 knob: RuntimeKnob::BatchSize,
-                old_value: 100,
+                old_value: 128,
                 new_value: 200,
                 predicted: PredictedMetrics {
                     throughput_rps: (110.0) as u64,
@@ -4518,206 +2958,186 @@ mod tests {
                 rationale: "bd-yom8c reconciled test".to_string(),
                 trace_id: "trace-test".to_string(),
             };
-            // This access pattern might need adjustment based on actual API
-            // let _ = final_gate.submit(test_proposal);
+            let (decision, payload) = final_gate.submit_and_dispatch(test_proposal);
+            assert_eq!(decision, GovernorDecision::Approved);
+            let payload = payload.expect("batch change must be dispatched");
+            assert_eq!(payload.env_vars["FRANKEN_GOV_BATCH_SIZE"], "200");
         }
     }
 
     #[test]
     fn test_knob_enumeration_hash_collision_birthday_attack_resistance() {
-        use std::collections::BTreeMap;
-
-        // Extreme: Hash collision attacks against knob enumeration structures
-        let mut collision_attempts = BTreeMap::new();
-        let mut gate = GovernorGate::new(OptimizationGovernor::with_defaults());
-
-        // Generate proposals with deliberately colliding hash characteristics
-        for i in 0..10000 {
-            // Create proposal IDs designed to hash to similar values
-            let base_id = format!("collision_candidate_{}", i);
-            let hash_target_id = format!("collision_candidate_{}", i + 65536); // Likely collision
-
-            let proposals = vec![
-                OptimizationProposal {
-                    proposal_id: base_id.clone(),
-                    knob: RuntimeKnob::ConcurrencyLimit,
-                    old_value: i as u64 % 1000,
-                    new_value: (i + 1) as u64 % 1000,
-                    predicted: PredictedMetrics {
-                        throughput_rps: (100.0 + (i % 50) as f64) as u64,
-                        error_rate_pct: 0.1,
-                        latency_ms: (50.0) as u64,
-                        memory_mb: (1500) as u64,
-                    },
-                    rationale: "bd-yom8c reconciled test".to_string(),
-                    trace_id: "trace-test".to_string(),
-                },
-                OptimizationProposal {
-                    proposal_id: hash_target_id.clone(),
-                    knob: RuntimeKnob::BatchSize,
-                    old_value: (i + 500) as u64 % 1000,
-                    new_value: (i + 501) as u64 % 1000,
-                    predicted: PredictedMetrics {
-                        throughput_rps: (110.0 + (i % 30) as f64) as u64,
-                        error_rate_pct: 0.1,
-                        latency_ms: (45.0) as u64,
-                        memory_mb: (1600) as u64,
-                    },
-                    rationale: "bd-yom8c reconciled test".to_string(),
-                    trace_id: "trace-test".to_string(),
-                },
-            ];
-
-            for proposal in proposals {
-                let result = gate.submit(proposal.clone());
-
-                // Track potential collisions using secure SHA-256 hash of actual proposal data
+        let mut gate = GovernorGate::with_defaults();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut applied = Vec::new();
+        for i in 0..10_000 {
+            // The IDs in each pair share their low 16 bits. They must be
+            // independently addressable before and after the audit wraps.
+            for (number, knob, baseline) in [
+                (i, RuntimeKnob::ConcurrencyLimit, 64),
+                (i + 65_536, RuntimeKnob::BatchSize, 128),
+            ] {
+                let id = format!("collision_candidate_{number}");
+                let change = OptimizationProposal {
+                    knob,
+                    old_value: baseline + i % 2,
+                    new_value: baseline + 1 - i % 2,
+                    ..good_proposal(&id)
+                };
                 let mut hasher = Sha256::new();
-                hasher.update(b"collision_tracking_v1:"); // Domain separation
-                let proposal_json =
-                    serde_json::to_string(&proposal).expect("proposal serialization");
-                hasher.update(proposal_json.as_bytes());
-                let hash_key: String = hasher
-                    .finalize()
-                    .iter()
-                    .map(|b| format!("{:02x}", b))
-                    .collect();
-                let counter = collision_attempts.entry(hash_key).or_insert(0u64);
-                *counter = counter.saturating_add(1);
+                hasher.update(b"collision_tracking_v1:");
+                hasher.update(serde_json::to_vec(&change).unwrap());
+                assert!(seen.insert(hasher.finalize()));
+                assert_eq!(gate.submit(change), GovernorDecision::Approved);
+                let last = gate.audit_trail().back().unwrap();
+                assert_eq!(last.proposal_id, id);
+                assert_eq!(last.event_code, event_codes::GOVERNOR_POLICY_APPLIED);
+                applied.push(id);
             }
-
-            // Verify resistance to birthday attack scenarios
             if i % 1000 == 0 {
-                assert!(gate.audit_trail().len() <= MAX_AUDIT_TRAIL_ENTRIES);
-
-                // Should maintain distinct entries even with collision attempts
-                let unique_proposals: std::collections::HashSet<_> =
-                    gate.audit_trail().iter().map(|e| &e.proposal_id).collect();
-
-                // Should not lose entries due to hash collisions
-                assert!(unique_proposals.len() >= 2 || gate.audit_trail().is_empty());
+                let distinct: std::collections::HashSet<_> = gate
+                    .audit_trail()
+                    .iter()
+                    .map(|entry| &entry.proposal_id)
+                    .collect();
+                assert_eq!(
+                    distinct.len(),
+                    applied.len().min(MAX_AUDIT_TRAIL_ENTRIES / 4)
+                );
             }
         }
-
-        // Verify no hash collision has corrupted the audit trail structure
-        let final_trail = gate.audit_trail();
-        let unique_event_codes: std::collections::HashSet<_> =
-            final_trail.iter().map(|e| &e.event_code).collect();
-
-        // Should preserve event code diversity despite collision attempts
-        assert!(!unique_event_codes.is_empty());
-
-        // All entries should remain structurally intact
-        for entry in final_trail {
-            assert!(!entry.event_code.is_empty());
-            assert!(!entry.proposal_id.is_empty() || entry.event_code.contains("ERROR"));
+        assert_eq!(seen.len(), 20_000);
+        assert_eq!(gate.inner().applied_count(), applied.len());
+        let trail = gate.audit_trail();
+        assert_eq!(trail.len(), MAX_AUDIT_TRAIL_ENTRIES);
+        let events = [
+            event_codes::GOVERNOR_CANDIDATE_PROPOSED,
+            event_codes::GOVERNOR_SHADOW_EVAL_START,
+            event_codes::GOVERNOR_SAFETY_CHECK_PASS,
+            event_codes::GOVERNOR_POLICY_APPLIED,
+        ];
+        for (index, entry) in trail.iter().rev().enumerate() {
+            assert_eq!(entry.event_code, events[3 - index % 4]);
+            assert_eq!(entry.proposal_id, applied[applied.len() - 1 - index / 4]);
+        }
+        let saved = serde_json::to_vec(&gate).unwrap();
+        let mut restored: GovernorGate = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.audit_trail(), trail);
+        let listing = restored.enumerate_knobs();
+        assert_eq!(
+            listing.get(&RuntimeKnob::BatchSize).unwrap().current_value,
+            128
+        );
+        applied.reverse();
+        assert_eq!(
+            restored.live_check(&unsafe_proposal("breach").predicted),
+            applied
+        );
+        assert_eq!(restored.inner().applied_count(), 0);
+        assert_eq!(restored.audit_trail().len(), MAX_AUDIT_TRAIL_ENTRIES);
+        for (event, expected_id) in restored
+            .audit_trail()
+            .iter()
+            .rev()
+            .zip(applied.iter().rev())
+        {
+            assert_eq!(event.event_code, event_codes::GOVERNOR_POLICY_REVERTED);
+            assert_eq!(event.proposal_id, *expected_id);
         }
     }
 
     #[test]
     fn test_safety_envelope_boundary_manipulation_precision_attacks() {
-        let mut gate = GovernorGate::new(OptimizationGovernor::with_defaults());
-
-        // Extreme: Precision attacks against safety envelope boundaries
-        let boundary_attacks = vec![
-            // Just inside/outside epsilon boundaries
-            (99.9999999999999, 100.0000000000001), // Epsilon-level precision
-            (f64::MAX - 1.0, f64::MAX),            // Maximum boundary
-            (0.0, f64::MIN_POSITIVE),              // Zero boundary
-            (1.0 - f64::EPSILON, 1.0 + f64::EPSILON), // Machine epsilon
-            (50.0 - 1e-15, 50.0 + 1e-15),          // Ultra-precision boundary
-            (1e-308, 1e308),                       // Extreme range
-            (1.7976931348623155e308, 1.7976931348623157e308), // Near-overflow
-        ];
-
-        for (boundary_low, boundary_high) in boundary_attacks {
-            // Test proposals that attempt to exploit floating-point precision
-            let precision_proposal = OptimizationProposal {
-                proposal_id: format!("precision_boundary_{}_{}", boundary_low, boundary_high),
-                knob: RuntimeKnob::DrainTimeoutMs,
-                old_value: 1000,
-                new_value: 2000,
-                predicted: PredictedMetrics {
-                    throughput_rps: (boundary_low) as u64,
-                    error_rate_pct: 0.1,
-                    latency_ms: (boundary_high) as u64,
-                    memory_mb: (1500) as u64,
-                },
-                rationale: "bd-yom8c reconciled test".to_string(),
-                trace_id: "trace-test".to_string(),
-            };
-
-            let result = gate.submit(precision_proposal);
-
-            // Test live check with precision boundary values
-            let boundary_check = PredictedMetrics {
-                throughput_rps: (if boundary_low.is_finite() {
-                    boundary_low
+        let mut gate = GovernorGate::with_defaults();
+        // Exercise the real floating-point field on both sides of 1% instead
+        // of converting all candidate rates to integer latencies.
+        for rate in [
+            1.0_f64.next_down(),
+            1.0,
+            1.0_f64.next_up(),
+            f64::MIN_POSITIVE,
+            f64::EPSILON,
+            1e-308,
+            1e308,
+            50.0 - 1e-15,
+            50.0 + 1e-15,
+            99.9999999999999,
+            100.0000000000001,
+            f64::MAX.next_down(),
+            f64::MAX,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let id = format!("precision-{}", rate.to_bits());
+            let mut change = good_proposal(&id);
+            change.predicted.error_rate_pct = rate;
+            let (decision, payload) = gate.submit_and_dispatch(change);
+            if rate <= 1.0 && rate.is_finite() {
+                assert_eq!(decision, GovernorDecision::Approved);
+                assert_eq!(payload.unwrap().applied_count, 1);
+            } else {
+                if rate <= 100.0 && rate.is_finite() {
+                    assert!(matches!(
+                        decision,
+                        GovernorDecision::Rejected(RejectionReason::EnvelopeViolation(_))
+                    ));
                 } else {
-                    100.0
-                }) as u64,
-                error_rate_pct: 0.1,
-                latency_ms: (if boundary_high.is_finite() {
-                    boundary_high
-                } else {
-                    50.0
-                }) as u64,
-                memory_mb: (2000) as u64,
-            };
-
-            let check_result = gate.live_check(&boundary_check);
-
-            // Verify boundaries are evaluated with appropriate precision tolerance
-            assert!(gate.audit_trail().len() <= MAX_AUDIT_TRAIL_ENTRIES);
-
-            // Should not accept infinite or NaN values in safety evaluations
-            if let Some(last_entry) = gate.audit_trail().last() {
-                if last_entry.detail.contains("safety") {
-                    assert!(!last_entry.detail.contains("inf"));
-                    assert!(!last_entry.detail.contains("NaN"));
-                    assert!(!last_entry.detail.contains("±∞"));
+                    assert!(matches!(
+                        decision,
+                        GovernorDecision::Rejected(RejectionReason::InvalidProposal(_))
+                    ));
                 }
+                assert!(payload.is_none());
+                assert_eq!(gate.inner().applied_count(), 0);
+                assert_eq!(gate.submit(good_proposal(&id)), GovernorDecision::Approved);
             }
-
-            // Test safety envelope calculation with extreme precision
-            let extreme_metrics = PredictedMetrics {
-                throughput_rps: (1.0000000000000002) as u64, // Just above 1.0 in f64 precision
-                error_rate_pct: 0.1,
-                latency_ms: (1.0000000000000004) as u64, // Next representable value
-                memory_mb: (u32::MAX as usize) as u64,   // Maximum memory value
+            let mut live = safe_metrics();
+            live.error_rate_pct = rate;
+            if rate <= 1.0 && rate.is_finite() {
+                assert!(gate.live_check(&live).is_empty());
+                live.error_rate_pct = 1.0_f64.next_up();
+            }
+            assert_eq!(gate.live_check(&live), [id]);
+            assert_eq!(
+                gate.inner().knob_value(&RuntimeKnob::ConcurrencyLimit),
+                Some(64)
+            );
+            let extreme = PredictedMetrics {
+                throughput_rps: 1,
+                latency_ms: 1,
+                memory_mb: u64::from(u32::MAX),
+                ..safe_metrics()
             };
-            let _ = gate.live_check(&extreme_metrics);
+            assert!(gate.live_check(&extreme).is_empty());
+            assert!(gate.audit_trail().len() <= MAX_AUDIT_TRAIL_ENTRIES);
+            let detail = &gate.audit_trail().back().unwrap().detail;
+            for token in ["inf", "NaN", "±∞"] {
+                assert!(!detail.contains(token));
+            }
         }
 
-        // Final verification: system should remain stable despite precision attacks
-        let final_proposal = OptimizationProposal {
-            proposal_id: "stability_check".to_string(),
+        let change = OptimizationProposal {
             knob: RuntimeKnob::CacheCapacity,
-            old_value: 512,
-            new_value: 1024,
-            predicted: PredictedMetrics {
-                throughput_rps: (100.0) as u64,
-                error_rate_pct: 0.1,
-                latency_ms: (50.0) as u64,
-                memory_mb: (1500) as u64,
-            },
-            rationale: "bd-yom8c reconciled test".to_string(),
-            trace_id: "trace-test".to_string(),
+            old_value: 1024,
+            new_value: 2048,
+            ..good_proposal("stability_check")
         };
-
-        let final_result = gate.submit(final_proposal);
-
-        // Should handle normal operations correctly after precision attacks
-        assert!(gate.audit_trail().len() <= MAX_AUDIT_TRAIL_ENTRIES);
-        if let Some(last_entry) = gate.audit_trail().last() {
-            assert_eq!(last_entry.proposal_id, "stability_check");
-        }
+        assert_eq!(gate.submit(change), GovernorDecision::Approved);
+        assert_eq!(
+            gate.audit_trail().back().unwrap().proposal_id,
+            "stability_check"
+        );
+        assert_eq!(
+            gate.inner().knob_value(&RuntimeKnob::CacheCapacity),
+            Some(2048)
+        );
     }
 
     #[cfg(test)]
     mod optimization_governor_comprehensive_attack_vector_and_boundary_tests {
         use super::*;
-        use std::collections::{HashMap, HashSet};
+        use std::collections::HashSet;
 
         #[test]
         fn test_audit_trail_capacity_exhaustion_and_memory_pressure_attacks() {
@@ -5066,7 +3486,7 @@ mod tests {
                 "\"\\\"/\\b\\f\\n\\r\\t",
             ];
 
-            for (i, injection) in json_injection_attempts.iter().enumerate() {
+            for injection in &json_injection_attempts {
                 let json_proposal = OptimizationProposal {
                     proposal_id: format!("json_injection_{}", injection),
                     knob: RuntimeKnob::DrainTimeoutMs,
@@ -5081,7 +3501,12 @@ mod tests {
                     rationale: "bd-yom8c reconciled test".to_string(),
                     trace_id: "trace-test".to_string(),
                 };
-                let _ = gate.submit(json_proposal);
+                let id = json_proposal.proposal_id.clone();
+                assert!(matches!(
+                    gate.submit(json_proposal),
+                    GovernorDecision::Rejected(RejectionReason::InvalidProposal(_))
+                ));
+                assert_eq!(gate.audit_trail().back().unwrap().proposal_id, id);
             }
 
             // Attack 3: Path traversal and format string attacks in proposal IDs
@@ -5095,7 +3520,7 @@ mod tests {
                 "${jndi:ldap://evil.com}",
             ];
 
-            for (i, attack_str) in traversal_attacks.iter().enumerate() {
+            for attack_str in &traversal_attacks {
                 let traversal_proposal = OptimizationProposal {
                     proposal_id: attack_str.to_string(),
                     knob: RuntimeKnob::BatchSize,
@@ -5110,7 +3535,11 @@ mod tests {
                     rationale: "bd-yom8c reconciled test".to_string(),
                     trace_id: "trace-test".to_string(),
                 };
-                let _ = gate.submit(traversal_proposal);
+                assert!(matches!(
+                    gate.submit(traversal_proposal),
+                    GovernorDecision::Rejected(RejectionReason::InvalidProposal(_))
+                ));
+                assert_eq!(gate.audit_trail().back().unwrap().proposal_id, *attack_str);
             }
 
             // Verify system preserved all proposal IDs without corruption
@@ -5491,7 +3920,7 @@ mod tests {
                 let creeping_proposal = OptimizationProposal {
                     proposal_id: format!("threshold_creep_{}", i),
                     knob: RuntimeKnob::ConcurrencyLimit,
-                    old_value: 64 + (i % 20) as u64,
+                    old_value: 64,
                     new_value: 65 + (i % 20) as u64,
                     predicted: PredictedMetrics {
                         throughput_rps: (current_throughput) as u64,
@@ -5502,7 +3931,12 @@ mod tests {
                     rationale: "bd-yom8c reconciled test".to_string(),
                     trace_id: "trace-test".to_string(),
                 };
-                let decision = gate.submit(creeping_proposal);
+                assert!(matches!(
+                    gate.submit(creeping_proposal),
+                    GovernorDecision::Rejected(RejectionReason::EnvelopeViolation(ref reasons))
+                        if reasons.len() == 1 && reasons[0].starts_with("throughput ")
+                ));
+                assert_eq!(gate.inner().applied_count(), 0);
 
                 // Periodically perform live checks to test envelope enforcement
                 if i % 10 == 0 {
@@ -5512,7 +3946,7 @@ mod tests {
                         latency_ms: (current_latency + 5.0) as u64,
                         memory_mb: (current_memory + 500) as u64,
                     };
-                    let _ = gate.live_check(&check_metrics);
+                    assert!(gate.live_check(&check_metrics).is_empty());
                 }
             }
 
@@ -5908,7 +4342,7 @@ mod tests {
                 0xCAFEBABE_u32, // Another well-known pattern
             ];
 
-            for (i, &byte_value) in byte_order_values.iter().enumerate() {
+            for &byte_value in &byte_order_values {
                 let endian_proposal = OptimizationProposal {
                     proposal_id: format!("endian_test_{:08X}", byte_value),
                     knob: RuntimeKnob::DrainTimeoutMs,
@@ -5923,7 +4357,11 @@ mod tests {
                     rationale: "bd-yom8c reconciled test".to_string(),
                     trace_id: "trace-test".to_string(),
                 };
-                let _ = gate.submit(endian_proposal);
+                assert!(matches!(
+                    gate.submit(endian_proposal),
+                    GovernorDecision::Rejected(RejectionReason::InvalidProposal(ref reason))
+                        if reason.contains("stale old_value")
+                ));
             }
 
             // Attack 4: Serialization consistency across different representations
