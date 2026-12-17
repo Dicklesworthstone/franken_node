@@ -311,6 +311,7 @@ fn recorded_resolver(header: &Header, payload: &[u8]) -> Result<Resolver> {
         packages: super::super::PackageCache::default(),
         captured,
         conditions,
+        node_defaults: false,
         mappings: Vec::new(),
         symlink_policy: header.options.symlink_policy,
         sealed: true,

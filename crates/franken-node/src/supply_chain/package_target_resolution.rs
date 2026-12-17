@@ -400,6 +400,18 @@ impl PackageMap {
         specifier: &str,
         conditions: &[String],
     ) -> Result<Selection> {
+        self.select_for_resolution(kind, specifier, conditions, false)
+    }
+
+    /// Graph capture can opt into Node's built-in conditions. Standalone
+    /// selection (including migration's cross-build comparison) stays literal.
+    pub(super) fn select_for_resolution(
+        &self,
+        kind: MapKind,
+        specifier: &str,
+        conditions: &[String],
+        node_defaults: bool,
+    ) -> Result<Selection> {
         if specifier.is_empty()
             || specifier.len() > MAX_SPECIFIER_BYTES
             || specifier.chars().any(char::is_control)
@@ -419,7 +431,21 @@ impl PackageMap {
                 "conditions must be bounded nonempty strings",
             ));
         }
-        let active: BTreeSet<_> = conditions.iter().map(String::as_str).collect();
+        // Avoid allocating an index for the usual node + mode pair. Keep
+        // logarithmic lookup for large caller sets and wide condition maps.
+        let index = (conditions.len() > 4).then(|| {
+            conditions
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>()
+        });
+        let active = |name: &str| {
+            (node_defaults && matches!(name, "module-sync" | "node-addons"))
+                || match &index {
+                    Some(names) => names.contains(name),
+                    None => conditions.iter().any(|given| given == name),
+                }
+        };
         let missing = match kind {
             MapKind::Exports => "ERR_PACKAGE_PATH_NOT_EXPORTED",
             MapKind::Imports => "ERR_PACKAGE_IMPORT_NOT_DEFINED",
@@ -556,7 +582,7 @@ fn select_target(
     target: &OrderedValue,
     pattern: Option<&str>,
     kind: MapKind,
-    active: &BTreeSet<&str>,
+    active: &impl Fn(&str) -> bool,
     branch: &mut Vec<BranchStep>,
 ) -> Result<Resolved> {
     match target {
@@ -655,7 +681,7 @@ fn select_target(
                 return Err(config("numeric condition keys are not permitted"));
             }
             for (condition, value) in members {
-                if condition == "default" || active.contains(condition.as_str()) {
+                if condition == "default" || active(condition) {
                     branch.push(BranchStep::Condition(condition.clone()));
                     let result = select_target(value, pattern, kind, active, branch);
                     branch.pop();

@@ -9409,6 +9409,11 @@ one pass.
   `run` when reviewing a custom-condition graph. The development inspection
   tool calls this additive option `--additional-condition`; its existing
   `--condition` option continues to replace the complete condition set.
+  By default, both loaders honor `module-sync` and `node-addons` in manifest
+  order alongside `node` and the load's `import` or `require` condition.
+  A `node-addons` branch can select JavaScript. If it selects a native
+  `.node` file, the graph remains incomplete and the loader refuses execution.
+  Review the graph again if an earlier build selected a different branch.
   Keep that approval outside
   guest-writable source; a configured pin needs an operator-controlled TOML file.
   The native worker checks the pin before preparing or

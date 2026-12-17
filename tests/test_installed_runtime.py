@@ -433,6 +433,77 @@ def test_frozen_package_graph_binds_entry_dependency_and_selection(native_projec
             assert review() == reviewed
 
 
+@pytest.mark.parametrize("ext,external,internal", [
+    ("cjs", "node-addons", "module-sync"),
+    ("mjs", "module-sync", "node-addons"),
+])
+def test_conditional_package_capture_execution_and_replay(
+    native_project, tmp_path, ext, external, internal,
+):
+    project, _, invoke = native_project
+    package = project / "node_modules/price-book"
+    package.mkdir(parents=True)
+    entry = project / f"invoice.{ext}"
+    if ext == "cjs":
+        load = "const base = require('price-book'); const tax = require('#tax');"
+        export = "module.exports = "
+    else:
+        load = "import base from 'price-book'; import tax from '#tax';"
+        export = "export default "
+    entry.write_text(load + "\nconsole.log(base + tax);\n")
+    (project / "package.json").write_text(json.dumps({
+        "imports": {"#tax": {internal: f"./tax.{ext}", "default": f"./reduced.{ext}"}},
+    }))
+    manifest = package / "package.json"
+    manifest.write_text(json.dumps({
+        "exports": {external: f"./unit.{ext}", "default": f"./old.{ext}"},
+    }))
+    for path, value in [(package / "unit", 120), (package / "old", 10),
+                        (project / "tax", 6), (project / "reduced", 1)]:
+        path.with_suffix("." + ext).write_text(f"{export}{value};\n")
+
+    capsule = tmp_path / "invoice.capsule"
+    graph = invoke("verify", "source-graph", ".", entry.name, "--write-source-capsule", capsule)
+    assert graph.pop("capsule_closure_verified") is True
+    assert Path(graph.pop("capsule_path")) == capsule
+    raw = capsule.read_bytes()
+    digest = "sha256:" + hashlib.sha256(
+        b"franken-node/module-source-capsule/v1\0" + len(raw).to_bytes(8, "little") + raw
+    ).hexdigest()
+    assert graph.pop("capsule_digest") == digest
+    assert {
+        edge["specifier"]: (edge["target"]["path"], edge["mappings"][0]["selection"]["branch"])
+        for edge in graph["edges"]
+    } == {
+        "price-book": (f"node_modules/price-book/unit.{ext}", [{"kind": "condition", "value": external}]),
+        "#tax": (f"tax.{ext}", [{"kind": "condition", "value": internal}]),
+    }
+
+    options = ("--policy", "balanced", "--runtime", "franken-engine")
+    frozen = ("--frozen-modules", "--frozen-module-graph-hash", graph["input_hash"])
+    for mode in [(), frozen]:
+        run = invoke("run", entry.name, *options, *mode)
+        assert run["dispatch"]["used_fallback_runtime"] is False
+        assert run["dispatch"]["captured_output"]["stdout"] == "126\n"
+        if mode:
+            assert run["receipt"]["native_module_graph"]["graph_input_hash"] == graph["input_hash"]
+
+    # Moving default ahead of a built-in changes the live winner. The
+    # operator's old pin must still reproduce its original selection offline.
+    manifest.write_text(json.dumps({
+        "exports": {"default": f"./old.{ext}", external: f"./unit.{ext}"},
+    }))
+    denied = invoke("run", entry.name, *options, *frozen, expected=False)
+    assert "ERR_MODULE_REGISTRY_PIN_MISMATCH" in json.dumps(denied)
+    changed = invoke("run", entry.name, *options)
+    assert changed["dispatch"]["captured_output"]["stdout"] == "16\n"
+    replay = invoke(
+        "verify", "source-graph", "--replay-source-capsule", capsule,
+        "--expected-capsule-hash", digest,
+    )
+    assert replay == graph
+
+
 def invoice_application(project, invoke):
     package = project / "node_modules/price-book"
     package.mkdir(parents=True)

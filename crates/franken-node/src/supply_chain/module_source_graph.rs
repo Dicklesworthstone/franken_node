@@ -214,6 +214,8 @@ pub struct SourceEdge {
     pub commonjs_search: Option<CommonJsSearch>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub import_attributes: ImportAttributes,
+    /// Explicit condition names plus node and load mode when using defaults.
+    /// Built-in branches are identified by the selected mapping's witness.
     pub conditions: Vec<String>,
     pub state: EdgeState,
     pub target: Option<ModuleId>,
@@ -274,8 +276,8 @@ pub struct GraphOptions {
     /// choice participates in the graph pin and the offline capsule.
     #[serde(default, skip_serializing_if = "is_false")]
     pub script_entry: bool,
-    /// None uses node+import or node+require per load site. Some replaces the
-    /// complete active condition set for every edge, including an empty set.
+    /// None uses node+import or node+require, including the module-sync and
+    /// node-addons branches. Some replaces the entire set, even when empty.
     pub conditions: Option<Vec<String>>,
     /// Operator conditions added to each load's own node+import/require set.
     /// Omission preserves historical graph/capsule bytes and default routing.
@@ -306,9 +308,12 @@ impl GraphOptions {
             ));
         }
         self.additional_conditions = Resolver::canonical_conditions(&self.additional_conditions)?;
-        // Validate the combined envelope even for graphs without load sites.
-        self.active_conditions(ResolutionMode::Import)?;
-        self.active_conditions(ResolutionMode::Require)?;
+        // The two default names plus 62 additions always fit. A replacement
+        // set is identical for both modes and can exhaust the combined limit
+        // even in a graph without load sites.
+        if self.conditions.is_some() && !self.additional_conditions.is_empty() {
+            self.active_conditions(ResolutionMode::Import)?;
+        }
         Ok(())
     }
 
@@ -643,6 +648,12 @@ fn build(
     options: GraphOptions,
 ) -> Result<CapturedModuleGraph> {
     let (path, entry, directory_operand) = select_entrypoint(&mut resolver, entrypoint)?;
+    // Live and capsule-only builds share this decision. These built-ins do
+    // not consume operator slots or change pins for unrelated manifests.
+    resolver.node_defaults = options.conditions.is_none();
+    let import_conditions = options.active_conditions(ResolutionMode::Import)?;
+    let require_conditions = options.active_conditions(ResolutionMode::Require)?;
+    let mut previous_mode = None;
     let first = ModuleId {
         path,
         url_suffix: String::new(),
@@ -733,12 +744,13 @@ fn build(
         }
         for load in loads {
             let mode = load.kind.mode();
-            let conditions = if load.type_only {
-                Vec::new()
-            } else {
-                options.active_conditions(mode)?
-            };
-            resolver.conditions = conditions.clone();
+            if !load.type_only && previous_mode != Some(mode) {
+                resolver.conditions.clone_from(match mode {
+                    ResolutionMode::Import => &import_conditions,
+                    ResolutionMode::Require => &require_conditions,
+                });
+                previous_mode = Some(mode);
+            }
             resolver.mappings.clear();
             let commonjs_search = load.commonjs_search(&id)?;
             let from_resolved_filename = load.resolved_filename_request.is_some();
@@ -781,7 +793,11 @@ fn build(
                 resolved_filename_binding: load.resolved_filename_binding,
                 commonjs_search,
                 import_attributes: load.import_attributes,
-                conditions,
+                conditions: if load.type_only {
+                    Vec::new()
+                } else {
+                    resolver.conditions.clone()
+                },
                 state: if load.type_only {
                     EdgeState::TypeOnly
                 } else {
@@ -9884,6 +9900,136 @@ if (false) { import.meta.resolve('./unused.node'); }
     }
 
     #[test]
+    fn node_builtins_follow_manifest_order_and_replay_with_all_operator_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        put(dir, "app.mjs", "import '#rates'; import './cart.cjs';");
+        put(
+            dir,
+            "cart.cjs",
+            "require.resolve('billing'); require('billing'); require('#rates');",
+        );
+        put(
+            dir,
+            "package.json",
+            r##"{"imports":{"#rates":{"node-addons":"billing","default":"./old.cjs"}}}"##,
+        );
+        put(
+            dir,
+            "node_modules/billing/package.json",
+            r#"{"exports":{"module-sync":{"require":"./c.cjs","import":"./e.mjs"},"default":"./old.cjs"}}"#,
+        );
+        for name in ["c.cjs", "e.mjs", "old.cjs"] {
+            put(dir, &format!("node_modules/billing/{name}"), "");
+        }
+        put(dir, "old.cjs", "");
+        let mut encoded = Vec::new();
+        for count in [0, 62] {
+            let g = capture(
+                dir,
+                "app.mjs",
+                GraphOptions {
+                    additional_conditions: (0..count).map(|i| format!("test-{i}")).collect(),
+                    ..GraphOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(g.report.fully_resolved);
+            assert_eq!(
+                paths(&g),
+                [
+                    "app.mjs",
+                    "cart.cjs",
+                    "node_modules/billing/c.cjs",
+                    "node_modules/billing/e.mjs"
+                ]
+            );
+            assert_eq!(g.report.edges.len(), 5);
+            for edge in &g.report.edges {
+                assert_eq!(edge.conditions.len(), count + 2);
+                let expected = match edge.specifier.as_deref().unwrap() {
+                    "#rates" => &["node-addons", "module-sync"][..],
+                    "billing" => &["module-sync"][..],
+                    "./cart.cjs" => continue,
+                    other => panic!("unexpected dependency {other}"),
+                };
+                assert_eq!(edge.mappings.len(), expected.len());
+                for (mapping, name) in edge.mappings.iter().zip(expected) {
+                    assert_eq!(
+                        mapping.selection.branch[0],
+                        super::super::BranchStep::Condition((*name).into())
+                    );
+                }
+                assert_eq!(
+                    edge.target.as_ref().unwrap().path,
+                    if edge.importer.path == "app.mjs" {
+                        "node_modules/billing/e.mjs"
+                    } else {
+                        "node_modules/billing/c.cjs"
+                    }
+                );
+            }
+            encoded.push((capsule::encode(&g).unwrap(), g));
+        }
+        for conditions in [vec![], vec!["node".into(), "require".into()]] {
+            let explicit = capture(
+                dir,
+                "app.mjs",
+                GraphOptions {
+                    conditions: Some(conditions),
+                    ..GraphOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(explicit.report.fully_resolved);
+            assert_eq!(
+                paths(&explicit),
+                [
+                    "app.mjs",
+                    "cart.cjs",
+                    "node_modules/billing/old.cjs",
+                    "old.cjs"
+                ]
+            );
+            encoded.push((capsule::encode(&explicit).unwrap(), explicit));
+        }
+        put(
+            dir,
+            "node_modules/billing/package.json",
+            r#"{"exports":{"default":"./old.cjs","module-sync":"./e.mjs"}}"#,
+        );
+        let changed = graph(dir);
+        assert!(changed.report.fully_resolved);
+        assert_eq!(
+            paths(&changed),
+            ["app.mjs", "cart.cjs", "node_modules/billing/old.cjs"]
+        );
+        for (capsule, original) in encoded {
+            let restored = capsule::replay(capsule.bytes(), capsule.digest()).unwrap();
+            assert_eq!(original.report(), restored.report());
+            assert_ne!(original.report.input_hash, changed.report.input_hash);
+        }
+    }
+
+    #[test]
+    fn selecting_node_addons_never_admits_native_code_or_silently_uses_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        put(dir, "app.mjs", "import 'billing';");
+        put(
+            dir,
+            "node_modules/billing/package.json",
+            r#"{"exports":{"node-addons":"./addon.node","default":"./ok.mjs"}}"#,
+        );
+        put(dir, "node_modules/billing/addon.node", "module.exports=1;");
+        put(dir, "node_modules/billing/ok.mjs", "");
+        let g = graph(dir);
+        assert!(!g.report.fully_resolved);
+        assert_eq!(paths(&g), ["app.mjs", "node_modules/billing/addon.node"]);
+        assert_eq!(g.report.diagnostics[0].code, "UNSUPPORTED_MODULE_FORMAT");
+    }
+
+    #[test]
     fn additional_conditions_preserve_import_require_branches_and_offline_identity() {
         let root = tempfile::tempdir().unwrap();
         put(
@@ -9969,6 +10115,19 @@ if (false) { import.meta.resolve('./unused.node'); }
     fn additional_conditions_validate_even_without_dependency_edges() {
         let root = tempfile::tempdir().unwrap();
         put(root.path(), "app.mjs", "export const value = 1;");
+        let overflow = capture(
+            root.path(),
+            "app.mjs",
+            GraphOptions {
+                conditions: Some((0..64).map(|i| format!("c{i}")).collect()),
+                additional_conditions: vec!["another".into()],
+                ..GraphOptions::default()
+            },
+        );
+        assert_eq!(
+            overflow.err().unwrap().code,
+            "ERR_INVALID_PACKAGE_CONDITIONS"
+        );
         for additional_conditions in [
             vec![String::new()],
             vec!["bad\nname".into()],

@@ -327,6 +327,9 @@ struct Resolver {
     packages: PackageCache,
     captured: usize,
     conditions: Vec<String>,
+    // Fixed for the lifetime of a graph and its package cache. Standalone
+    // file resolution always takes a literal, caller-provided condition set.
+    node_defaults: bool,
     mappings: Vec<Mapping>,
     symlink_policy: SymlinkPolicy,
     sealed: bool,
@@ -467,6 +470,7 @@ impl Resolver {
             packages: PackageCache::default(),
             captured: 0,
             conditions,
+            node_defaults: false,
             mappings: Vec::new(),
             symlink_policy,
             sealed: false,
@@ -1192,7 +1196,12 @@ impl Resolver {
         mode: ResolutionMode,
         depth: usize,
     ) -> Result<(String, String)> {
-        let selection = manifest.maps.select(kind, request, &self.conditions)?;
+        let selection = manifest.maps.select_for_resolution(
+            kind,
+            request,
+            &self.conditions,
+            self.node_defaults,
+        )?;
         self.mappings.push(Mapping {
             manifest: join(directory, "package.json"),
             input_hash: manifest.maps.input_hash().into(),
