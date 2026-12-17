@@ -17,7 +17,7 @@
       "claim_kind": "current",
       "source": {
         "path": "README.md",
-        "line": 1164,
+        "line": 1165,
         "claim_text": "| `franken-node doctor` | Local diagnostics: config/profile, close-condition, evidence snapshot, workspace pressure, bwrap. Exits 1 when the overall verdict is `fail` (after printing the full report) and 0 for `pass`/`warn`. Workspace pressure (host load, builds, disk) is advisory in this command and never fails it; `doctor workspace-pressure` gives the full signal. `--policy-activation-input` is a snapshot JSON file (not a live guardrail probe). Flags: `--config`, `--profile`, `--policy-activation-input`, `--verbose`, `--json` (early failures `franken-node/doctor-error-cli/v1`), `--structured-logs-jsonl`, `--screen` (the operator screen: frankentui summary and checks panels, width from `COLUMNS`; excludes `--json`). |"
       },
       "command_surfaces": [
@@ -60,7 +60,7 @@
       "claim_kind": "current",
       "source": {
         "path": "README.md",
-        "line": 1409,
+        "line": 1410,
         "claim_text": "| `franken-node fleet status` | Show fleet/quarantine state from the configured store. `activated` is true only when a live coordinator answered. Flags: `--zone`, `--verbose`, `--json`, `--screen` (the operator screen: frankentui summary, node-heartbeat and pending-convergence panels drawn from the same report, width from `COLUMNS`; excludes `--json`). |"
       },
       "command_surfaces": [
@@ -95,7 +95,7 @@
       "claim_kind": "current",
       "source": {
         "path": "README.md",
-        "line": 1170,
+        "line": 1171,
         "claim_text": "| `franken-node migrate audit <path>` | Inventory migration risk. The project path is handler-required so `--json` failures emit `franken-node/migrate-error-cli/v1` instead of a human clap error. Flags: `--format` (json\\|text\\|sarif), `--json` (alias for `--format json`), `--out`. |"
       },
       "command_surfaces": [

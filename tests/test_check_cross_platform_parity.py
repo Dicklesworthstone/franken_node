@@ -23,7 +23,12 @@ class TestCheckCrossPlatformParity(unittest.TestCase):
         self.assertEqual(report["stale_spec_files"], [])
         self.assertEqual(report["count_drifts"], [])
         self.assertEqual(report["observed_file_count"], 25)
-        self.assertEqual(report["observed_total_gates"], 376)
+        self.assertEqual(report["observed_total_gates"], 389)
+        dispatcher = "crates/franken-node/src/ops/engine_dispatcher.rs"
+        self.assertEqual(
+            gate.scan_source_gates()[dispatcher],
+            {"total": 88, "linux": 78, "not_linux": 10},
+        )
 
     def test_compound_cfgs_count_negations_per_operand(self) -> None:
         cases = [
