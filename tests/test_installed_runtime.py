@@ -850,7 +850,7 @@ def test_process_module_scheduling_and_shape_permissions(native_project, ext, fr
     else:
         load = "import proc, { nextTick as tick } from 'node:process';"
 
-    def run(name, body, allow=False, expected=True):
+    def run(name, body, allow=False, denied=None):
         # A fresh package per invocation keeps the live loader distinct from
         # the automatic capture required once operator files exist in a root.
         guest = operator / name
@@ -861,7 +861,7 @@ def test_process_module_scheduling_and_shape_permissions(native_project, ext, fr
         report = invoke(
             "run", entry.relative_to(operator), "--config", "franken_node.toml",
             "--runtime", "franken-engine", "--policy", "balanced", "--", "north", "retail",
-            expected=expected,
+            expected=denied is None,
             config={
                 "FRANKEN_NODE_RUNTIME_FROZEN_MODULES": str(frozen).lower(),
                 "FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": str(allow).lower(),
@@ -873,7 +873,7 @@ def test_process_module_scheduling_and_shape_permissions(native_project, ext, fr
         assert receipt["process_shape_read_allowed"] is allow
         assert dispatch["invocation_settings"]["process_shape_read_allowed"] is allow
         assert json.loads(Path(report["receipt_path"]).read_bytes()) == receipt
-        if expected:
+        if denied is None:
             assert receipt["exit_code"] == 0
             assert bool(receipt.get("native_module_graph")) is frozen
         else:
@@ -882,8 +882,8 @@ def test_process_module_scheduling_and_shape_permissions(native_project, ext, fr
             assert receipt["exit_code"] == 1
             assert dispatch.get("engine_decision") is None
             assert receipt.get("native_module_graph") is None
-            assert "builtin:UtilProcessArgv" in report["error"]
-            assert "builtin:UtilProcessArgv" in receipt["execution_failure"]
+            assert denied in report["error"]
+            assert denied in receipt["execution_failure"]
         return dispatch["captured_output"]["stdout"]
 
     output = run("scheduling", """
@@ -896,9 +896,18 @@ def test_process_module_scheduling_and_shape_permissions(native_project, ext, fr
         console.log('sync');
     """)
     assert output == "true undefined undefined undefined\nsync\n42\nsecond\nnested\n"
-    access = "console.log(proc.argv.slice(2).join(','), proc.execArgv.length);"
-    assert run("denied", access, expected=False) == ""
-    assert run("granted", access, allow=True) == "north,retail 0\n"
+    access = """
+        const args = proc.argv.slice(2);
+        const flags = proc.execArgv;
+        console.log(args.join(','), Array.isArray(flags), flags.length, flags === proc.execArgv);
+        flags.push('--guest');
+        console.log(proc.execArgv.join(','), proc.argv.slice(2).join(','));
+    """
+    assert run("denied", access, denied="builtin:UtilProcessArgv") == ""
+    assert run(
+        "denied-flags", "console.log(proc.execArgv);", denied="builtin:UtilProcessExecArgv",
+    ) == ""
+    assert run("granted", access, allow=True) == "north,retail true 0 true\n--guest north,retail\n"
 
 
 @pytest.mark.parametrize("frozen", [False, True], ids=["disk", "frozen"])
