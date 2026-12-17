@@ -8578,6 +8578,36 @@ record sends the worker through normal compilation. Application sources,
 live exports, file contents, permission decisions and receipts stay out
 of these records.
 
+#### Reusing compiled dependencies in a fresh worker
+
+On Linux a frozen application can also reuse the compiler's work for
+imported JavaScript modules of at least 8 KiB. Each launch still admits a
+new session. The worker verifies the graph, resolves the import and checks
+the current permission before looking up a compiled module. The entry
+point still goes through the full compiler and produces fresh evidence.
+
+The supervisor derives a separate authentication key for the running
+image, project, entry and admitted graph. It sends that key to the worker
+over the private session socket. The worker checks the exact source,
+resolved identity, parsing mode and limits, lowering context and import
+bounds. It authenticates the packed bytes before decoding any instruction
+and checks the reconstructed program against the compiler's digest.
+Changing a dependency or tightening a parser limit forces fresh compilation.
+
+The worker checks the current flow ceiling, charges memory and CommonJS
+export discovery, links the module and runs its initializer in the new
+realm. When a work or memory limit might interrupt export discovery, the
+original scan determines the first failure. Reading a data file still
+reads the live file and produces a new host-effect receipt.
+
+These records can contain application literals and function source. They
+stay under `prepared-modules-v1` in the protected runtime evidence root.
+The directory requires mode `0700` and holds 16 replaceable slots of at
+most 8 MiB each, with mode `0600`. A missing, damaged or displaced entry
+causes a fresh compilation. `FRANKEN_NATIVE_CACHE=0`, publisher approval,
+child-process containment, replay capture and independent replay bypass
+this store. Other platforms compile directly.
+
 #### Rechecking a large application on launch
 
 The supervisor captures the application's dependency graph before it

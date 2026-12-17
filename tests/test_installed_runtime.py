@@ -624,6 +624,84 @@ def test_signed_rewrite_verification_and_pinned_rollback(project_cli):
     assert "applied rewrite" in verify(expected=False)["reason"]
 
 
+def test_frozen_verifier_dependency_preserves_live_effects_limits_and_replay(native_project):
+    project, owner, invoke = native_project
+    binding = ROOT / "sdk/verifier/bindings/javascript/franken_verifier.mjs"
+    shutil.copyfile(binding, project / binding.name)
+    entry = project / "admit.mjs"
+    entry.write_text("""import { verifyArtifact, VerifierError, PROTOCOL } from './franken_verifier.mjs';
+import { readFileSync } from 'node:fs';
+const envelope = readFileSync('submission.json');
+const request = JSON.parse(envelope.toString('utf8'));
+try {
+    await verifyArtifact(envelope, request.anchor, request.options);
+    throw new Error('unsigned submission accepted');
+} catch (error) {
+    if (!(error instanceof VerifierError)) throw error;
+    console.log(PROTOCOL, error.code);
+}
+""")
+    submission = project / "submission.json"
+    store = owner / "state/franken-node/runtime-evidence/prepared-modules-v1"
+    command = ("run", entry.name, "--frozen-modules", "--runtime", "franken-engine",
+               "--policy", "balanced")
+    seen = set()
+
+    def run(reason, **config):
+        report = invoke(*command, config=config)
+        dispatch = report["dispatch"]
+        receipt = json.loads(Path(report["receipt_path"]).read_bytes())
+        assert receipt == report["receipt"]
+        assert receipt["receipt_id"] not in seen
+        seen.add(receipt["receipt_id"])
+        assert receipt["runtime_used"] == "franken_engine"
+        assert dispatch["used_fallback_runtime"] is False
+        assert dispatch["captured_output"]["stdout"] == f"franken-verifier-cli/v1 {reason}\n"
+        effect, = dispatch["host_effect_ledger"]["entries"]
+        assert effect["receipt"]["effect_kind"] == "fs_read"
+        assert effect["receipt"]["policy_outcome"]["outcome"] == "allowed"
+        decision = dispatch["engine_decision"]
+        assert decision["frozen_modules"] == receipt["native_module_graph"]
+        return (decision["frozen_modules"]["graph_input_hash"], decision["instructions_executed"],
+                effect["receipt"]["result_hash"])
+
+    submission.write_text(json.dumps({"anchor": "invalid", "options": {"format": "signed-session"}}))
+    cold = run("ANCHOR_INVALID", FRANKEN_NATIVE_CACHE="0")
+    assert not store.exists()
+    assert run("ANCHOR_INVALID") == cold
+    if sys.platform == "linux":
+        slot, = store.glob("dependency-v1-*.ir3")
+        original = slot.read_bytes()
+        assert 64 < len(original) <= 8 * 1024 * 1024
+        assert slot.stat().st_mode & 0o7777 == 0o600
+        inode = slot.stat().st_ino
+    assert run("ANCHOR_INVALID") == cold
+    submission.write_text(json.dumps({
+        "anchor": "ab" * 32,
+        "options": {"format": "vef-service-proof", "expectedInputCommitment": "truncated"},
+    }))
+    code = "VEF_EXPECTED_COMMITMENT_INVALID"
+    changed = run(code)
+    assert changed[0] == cold[0] and changed[2] != cold[2]
+    if sys.platform == "linux":
+        # A miss publishes by replacement. A valid hit must reuse the
+        # original program across these independently signed workers.
+        assert slot.stat().st_ino == inode
+        damaged = original[:32] + bytes([original[32] ^ 1]) + original[33:]
+        slot.write_bytes(damaged)
+    assert run(code, FRANKEN_NATIVE_CACHE="0") == changed
+    assert run(code, FRANKEN_NODE_RUNTIME_CAPTURE_REPLAY="true") == changed
+    refused = invoke(*command, expected=False, config={"FRANKEN_NODE_RUNTIME_MAX_PARSE_TOKENS": "512"})
+    assert "token budget exceeded" in refused["error"]
+    assert refused["dispatch"]["captured_output"]["stdout"] == ""
+    if sys.platform == "linux":
+        assert slot.read_bytes() == damaged
+        assert run(code) == changed
+        assert slot.read_bytes() == original
+    else:
+        assert not store.exists()
+
+
 def test_frozen_package_graph_binds_entry_dependency_and_selection(native_project):
     project, _, invoke = native_project
     package = project / "node_modules/price-book"

@@ -305,6 +305,29 @@ struct ProvisionedRuntimeEvidenceSession {
 }
 
 #[cfg(feature = "engine")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeModulePreparation {
+    directory: PathBuf,
+    graph_hash: String,
+    key: [u8; 32],
+}
+
+#[cfg(feature = "engine")]
+impl std::fmt::Debug for NativeModulePreparation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("NativeModulePreparation([REDACTED])")
+    }
+}
+
+#[cfg(feature = "engine")]
+impl Drop for NativeModulePreparation {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+#[cfg(feature = "engine")]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NativeSessionRequest {
@@ -351,6 +374,10 @@ struct NativeSessionRequest {
     /// `[security.child_process_spawn]` policy subject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admitted_source_graph_hash: Option<String>,
+    /// Optional, private to this control socket. Never serialized as guest
+    /// configuration, attached to evidence or inherited through the environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    module_preparation: Option<NativeModulePreparation>,
     /// Optional bounded snapshot of the supervisor-captured frozen source graph
     /// and its `FNSGCAP1` commitment. Larger capsules omit source bytes
     /// from IPC. The worker verifies every recorded input
@@ -453,6 +480,16 @@ impl NativeSessionRequest {
             anyhow::ensure!(
                 crate::security::constant_time::ct_eq(snapshot.input_hash(), pin),
                 "native-session admitted source snapshot disagrees with admitted source graph pin"
+            );
+        }
+        if let Some(preparation) = &self.module_preparation {
+            anyhow::ensure!(
+                cfg!(target_os = "linux")
+                    && self.config.runtime.frozen_modules == Some(true)
+                    && self.admitted_source_graph_hash.as_ref() == Some(&preparation.graph_hash)
+                    && self.trust_requirements.registry_artifact_approval.is_none()
+                    && !self.capture_replay,
+                "native module preparation requires its admitted live source graph"
             );
         }
         validate_native_frozen_modules(&self.config)?;
@@ -1186,10 +1223,9 @@ pub(super) fn prepare_runtime_evidence_directories(
 // supervisor-validated, guest-disjoint root as the session inventory. Refuse
 // to adopt an existing permissive directory, even if we could chmod it.
 #[cfg(all(feature = "engine", target_os = "linux"))]
-fn private_native_factory_directory(protected_root: &Path) -> Option<PathBuf> {
+fn private_native_cache_directory(path: PathBuf) -> Option<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 
-    let path = protected_root.join("native-ir3-v3");
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1264,6 +1300,30 @@ impl NativeSourceGraphHint {
             "native-source-graph-v1-{:02x}.hint",
             self.key[0] % 64
         ))
+    }
+
+    fn prepare_modules(
+        &self,
+        root: &Path,
+        product_root: &ed25519_dalek::SigningKey,
+        graph_hash: &str,
+    ) -> Option<NativeModulePreparation> {
+        let directory = private_native_cache_directory(root.join("prepared-modules-v1"))?;
+        directory.to_str()?;
+        // A worker receives only a capability for this image, project,
+        // entry and exact admitted graph. Never send the product root.
+        let mut grant = NativeModulePreparation {
+            directory,
+            graph_hash: graph_hash.to_owned(),
+            key: [0; 32],
+        };
+        let kdf = hkdf::Hkdf::<sha2::Sha256>::new(
+            Some(b"franken-node.prepared-modules.v1"),
+            product_root.as_bytes(),
+        );
+        let scope = [self.key.as_slice(), graph_hash.as_bytes()].concat();
+        kdf.expand(&scope, &mut grant.key).ok()?;
+        Some(grant)
     }
 
     fn private_file(meta: &std::fs::Metadata) -> bool {
@@ -1409,7 +1469,9 @@ fn configure_native_factory_cache(
     }
     command.env_remove("FRANKEN_NATIVE_CACHE_DIR");
     #[cfg(target_os = "linux")]
-    if let Some(directory) = protected_root.and_then(private_native_factory_directory) {
+    if let Some(directory) =
+        protected_root.and_then(|root| private_native_cache_directory(root.join("native-ir3-v3")))
+    {
         // Preserve the operator's FRANKEN_NATIVE_CACHE opt-out.
         command.env("FRANKEN_NATIVE_CACHE_DIR", directory);
         return;
@@ -4001,6 +4063,7 @@ struct NativeEngineRunContext {
     app_args: Vec<String>,
     capture_replay: bool,
     admitted_source_graph_hash: Option<String>,
+    module_preparation: Option<NativeModulePreparation>,
     #[cfg(unix)]
     admitted_source_snapshot: Option<
         crate::supply_chain::module_resolution_graph::file_resolution::source_graph::capsule::AdmittedSourceGraphWire,
@@ -13584,6 +13647,7 @@ impl EngineDispatcher {
         let app_args = request.app_args;
         let capture_replay = request.capture_replay;
         let admitted_source_graph_hash = request.admitted_source_graph_hash;
+        let module_preparation = request.module_preparation;
         #[cfg(unix)]
         let admitted_source_snapshot = request.admitted_source_snapshot;
         let ifc_trust_key_hex = request.ifc_trust_key_hex;
@@ -13619,6 +13683,7 @@ impl EngineDispatcher {
                     app_args,
                     capture_replay,
                     admitted_source_graph_hash,
+                    module_preparation,
                     #[cfg(unix)]
                     admitted_source_snapshot,
                 },
@@ -14517,6 +14582,17 @@ impl EngineDispatcher {
         let source_capsule = retained_source_capsule
             .as_ref()
             .map(|retained| retained.binding().clone());
+        #[cfg(target_os = "linux")]
+        let has_large_dependency = admitted_source_graph.as_ref().is_some_and(|graph| {
+            use frankenengine_engine::module_resolver::ExecutionModuleResolver;
+
+            let report = graph.report();
+            report.modules.iter().any(|module| {
+                module.id != report.resolved_entrypoint
+                    && module.analyzed
+                    && module.content_bytes >= ExecutionModuleResolver::MIN_PREPARED_SOURCE_BYTES
+            })
+        });
         #[cfg(unix)]
         let admitted_source_snapshot = admitted_source_graph
             .filter(|_| trust_requirements.registry_artifact_approval.is_none())
@@ -14556,7 +14632,7 @@ impl EngineDispatcher {
             .to_actionable()
         })?;
         #[cfg(target_os = "linux")]
-        if let Some(hint) = source_hint {
+        let module_preparation = if let Some(hint) = source_hint {
             if let Some(key) = hint.restored_with {
                 anyhow::ensure!(
                     key == product_root_verifying_key,
@@ -14565,7 +14641,17 @@ impl EngineDispatcher {
             } else if let Some(snapshot) = admitted_source_snapshot.as_ref() {
                 let _ = hint.store(&runtime_evidence_state_root, &product_root, snapshot);
             }
-        }
+            admitted_source_graph_hash
+                .as_deref()
+                .filter(|_| has_large_dependency)
+                .and_then(|pin| {
+                    hint.prepare_modules(&runtime_evidence_state_root, &product_root, pin)
+                })
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let module_preparation = None;
         let expected_evidence_capture = runtime_evidence_grant.capture.clone();
         // Snapshot the advisory control-hint pages before inventory admission
         // so even a drain fence published between admission and monitor spawn
@@ -14651,6 +14737,7 @@ impl EngineDispatcher {
             filesystem_write_roots: config.runtime.filesystem_write_roots.clone(),
             filesystem_write_files: config.runtime.filesystem_write_files.clone(),
             admitted_source_graph_hash,
+            module_preparation,
             #[cfg(unix)]
             admitted_source_snapshot,
         };
@@ -14660,7 +14747,16 @@ impl EngineDispatcher {
                 Err(first_err) => {
                     #[cfg(unix)]
                     {
-                        if request.admitted_source_snapshot.take().is_some() {
+                        // Keep the original request limit and prioritize
+                        // graph verification over optional compilation reuse.
+                        if request.module_preparation.take().is_some()
+                            && let Ok(frame) = encode_native_session_frame(
+                                &request,
+                                NATIVE_SESSION_MAX_REQUEST_BYTES,
+                            )
+                        {
+                            Ok(frame)
+                        } else if request.admitted_source_snapshot.take().is_some() {
                             encode_native_session_frame(&request, NATIVE_SESSION_MAX_REQUEST_BYTES)
                         } else {
                             Err(first_err)
@@ -16683,6 +16779,7 @@ impl EngineDispatcher {
                 app_args: Vec::new(),
                 capture_replay: false,
                 admitted_source_graph_hash: None,
+                module_preparation: None,
                 #[cfg(unix)]
                 admitted_source_snapshot: None,
             },
@@ -16717,9 +16814,12 @@ impl EngineDispatcher {
             app_args,
             capture_replay,
             admitted_source_graph_hash,
+            module_preparation,
             #[cfg(unix)]
             admitted_source_snapshot,
         } = run_context;
+        #[cfg(not(target_os = "linux"))]
+        let _ = module_preparation;
         let mut telemetry_guard = Some(telemetry_guard);
         let mut execution_config = config.clone();
         enforce_execution_fleet_policy_with_operator(
@@ -17053,7 +17153,27 @@ impl EngineDispatcher {
                 // Resolved execution admits the record by canonical hash.
                 // Keep its only source here until dispatch returns, then
                 // transfer it into the capture package on either outcome.
-                resolved_entry = Some((modules.entry, modules.resolver));
+                let resolver = modules.resolver;
+                #[cfg(target_os = "linux")]
+                let resolver = {
+                    let mut resolver = resolver;
+                    if let Some(mut grant) = module_preparation
+                        && !capture_replay
+                        && process_spawn_admission.is_none()
+                        && trust_requirements.registry_artifact_approval.is_none()
+                        && NativeSourceGraphHint::enabled()
+                        && frozen_module_summary
+                            .as_ref()
+                            .is_some_and(|summary| summary.graph_input_hash == grant.graph_hash)
+                    {
+                        resolver.install_prepared_module_store(
+                            &grant.directory,
+                            Zeroizing::new(std::mem::take(&mut grant.key)),
+                        );
+                    }
+                    resolver
+                };
+                resolved_entry = Some((modules.entry, resolver));
                 String::new()
             }
         } else {
@@ -25808,6 +25928,21 @@ mod tests {
         assert_eq!(other.path(root), slot);
         assert!(other.restore(root, &paths, name, &options, None).is_none());
         let other_signer = ed25519_dalek::SigningKey::from_bytes(&[0x5e; 32]);
+        let grant = hint
+            .prepare_modules(root, &signer, &report.input_hash)
+            .unwrap();
+        assert_eq!(format!("{grant:?}"), "NativeModulePreparation([REDACTED])");
+        let same = hint
+            .prepare_modules(root, &signer, &report.input_hash)
+            .unwrap();
+        assert!(grant.key == same.key);
+        for different in [
+            hint.prepare_modules(root, &signer, "another graph"),
+            other.prepare_modules(root, &signer, &report.input_hash),
+            hint.prepare_modules(root, &other_signer, &report.input_hash),
+        ] {
+            assert!(grant.key != different.unwrap().key);
+        }
         hint.store(root, &other_signer, &snapshot).unwrap();
         assert!(lookup(&options, None).is_none());
         for length in [0, 64, stored.len() - 1] {
@@ -25866,15 +26001,13 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let root = tempfile::tempdir().unwrap();
-        let path = private_native_factory_directory(root.path()).expect("create private directory");
+        let cache_dir = |root: &Path| private_native_cache_directory(root.join("native-ir3-v3"));
+        let path = cache_dir(root.path()).expect("create private directory");
         let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode(), 0o700);
-        assert_eq!(
-            private_native_factory_directory(root.path()),
-            Some(path.clone())
-        );
+        assert_eq!(cache_dir(root.path()), Some(path.clone()));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(private_native_factory_directory(root.path()).is_none());
+        assert!(cache_dir(root.path()).is_none());
         assert_eq!(
             mode(),
             0o770,
@@ -25884,7 +26017,7 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let guest = tempfile::tempdir().unwrap();
         symlink(guest.path(), other.path().join("native-ir3-v3")).unwrap();
-        assert!(private_native_factory_directory(other.path()).is_none());
+        assert!(cache_dir(other.path()).is_none());
         assert_eq!(std::fs::read_dir(guest.path()).unwrap().count(), 0);
     }
 
@@ -33800,6 +33933,7 @@ exec "$2" pinned-worker-image"#,
             filesystem_write_roots: std::collections::BTreeSet::new(),
             filesystem_write_files: std::collections::BTreeSet::new(),
             admitted_source_graph_hash: None,
+            module_preparation: None,
             #[cfg(unix)]
             admitted_source_snapshot: None,
         };
@@ -33870,6 +34004,13 @@ exec "$2" pinned-worker-image"#,
         frozen_req
             .validate_module_requirements()
             .expect("admitted source graph pin validates when frozen_modules is true");
+        frozen_req.module_preparation = Some(NativeModulePreparation {
+            directory: PathBuf::from("private"),
+            graph_hash: "different".to_owned(),
+            key: [0; 32],
+        });
+        assert!(frozen_req.validate_module_requirements().is_err());
+        frozen_req.module_preparation = None;
         assert_eq!(
             frozen_req
                 .config
