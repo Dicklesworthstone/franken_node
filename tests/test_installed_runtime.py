@@ -1119,6 +1119,69 @@ def test_process_module_scheduling_and_shape_permissions(native_project, ext, fr
     assert run("granted", access, allow=True) == "north,retail true 0 true\n--guest north,retail\n"
 
 
+def test_native_cli_disconnected_input_and_argument_replay(native_project, tmp_path):
+    project, _, invoke = native_project
+    entry = project / "parse.cjs"
+    (project / "options.cjs").write_text("""
+        function parseFile(arg = process.argv[2]) {
+            return { file: arg, input: process.stdin };
+        }
+        module.exports = parseFile;
+    """)
+    entry.write_text("""
+        const options = require('./options.cjs')();
+        const input = options.input;
+        input.resume();
+        input.on('data', () => console.log('unexpected data'));
+        input.on('end', () => console.log('end', input === process.stdin, input.readableEnded));
+        console.log(options.file, input.readableObjectMode, typeof input.fd);
+    """)
+    command = ("run", entry.name, "--frozen-modules", "--runtime", "franken-engine",
+               "--policy", "balanced")
+    guest = ("--", "invoice ledger.json")
+    denied = invoke(*command, *guest, expected=False)
+    assert denied["receipt"]["process_shape_read_allowed"] is False
+    assert denied["dispatch"]["captured_output"]["stdout"] == ""
+    assert "process.shape_read" in denied["error"]
+    report = invoke(
+        *command, "--capture-replay", *guest, stdin="private operator input\n",
+        config={"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"},
+    )
+    dispatch = report["dispatch"]
+    assert dispatch["used_fallback_runtime"] is False
+    assert dispatch["captured_output"]["stdout"] == (
+        "invoice ledger.json false undefined\nend true true\n"
+    )
+    assert report["receipt"]["process_shape_read_allowed"] is True
+    assert report["receipt"] == json.loads(Path(report["receipt_path"]).read_bytes())
+    assert not dispatch["host_effect_ledger"]["entries"]
+    capture = invoke("incident", "capture", "--from-run", report["receipt"]["receipt_id"])
+    assert capture["verification"]["receipt_binding"] == "authenticated"
+    assert capture["native_replay_available"] is True
+    assert capture["effect_count"] == 0
+    exported = invoke("incident", "bundle", "--id", capture["incident_id"], "--verify")
+    recipient = tmp_path / "offline"
+    recipient.mkdir(mode=0o700)
+    runtime_key = recipient / "runtime.pub"
+    runtime_key.write_text(
+        dispatch["runtime_evidence_identity_capture"]["product_root_verification_key_hex"]
+    )
+    run_key = project / ".franken-node/keys/receipt-signing.pub"
+    bundle = recipient / "parse.fnbundle"
+    shutil.copyfile(project / exported["bundle_path"], bundle)
+    replay = invoke(
+        "incident", "replay", "--bundle", bundle, "--execute", "--require-policy-equivalence",
+        "--trusted-public-key", run_key, "--trusted-run-public-key", run_key,
+        "--trusted-runtime-public-key", runtime_key, cwd=recipient, owner=recipient,
+        stdin="unrelated replay input\n",
+    )
+    result = replay["execution_result"]
+    assert replay["replay_kind"] == "native_reexecution"
+    assert result["matched"] and result["console_match"] and result["host_effects_match"]
+    assert result["decisions_match"] and result["instruction_count_match"]
+    assert result["divergences"] == []
+
+
 @pytest.mark.parametrize("frozen", [False, True], ids=["disk", "frozen"])
 @pytest.mark.parametrize("failure", [False, True], ids=["settled", "throw"])
 def test_commonjs_jobs_wait_for_require_and_stop_on_first_failure(native_project, frozen, failure):

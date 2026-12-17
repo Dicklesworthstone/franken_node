@@ -281,7 +281,7 @@ jobs:
           mkdir -p evidence
           bash franken_node/scripts/bootstrap_source.sh \
             --workspace "$GITHUB_WORKSPACE/franken_node" \
-            --engine-ref 6465cc2a6488d2a1f5969d24f426a610fb439e73 \
+            --engine-ref 2b2e122a4f0156003200e9c21388d484a0333692 \
             --receipt "$GITHUB_WORKSPACE/evidence/source-inputs.tsv"
           for repo in franken_node franken_engine frankentui fastapi_rust sqlmodel_rust; do
             git -C "$repo" rev-parse HEAD > "evidence/$repo.revision"

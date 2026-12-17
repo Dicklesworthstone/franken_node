@@ -4720,13 +4720,11 @@ pub struct RuntimeConfig {
     /// When `None`, consumers use `timeouts::RUNTIME_DRAIN_TIMEOUT_MS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain_timeout_ms: Option<u64>,
-    /// Explicit lowering-time permission for allowlisted process metadata
-    /// reads in the native entrypoint (for example `process.argv` and
-    /// `process.platform`). This grants no environment values, filesystem,
-    /// network, or child-process authority. Imported modules still apply the
-    /// engine's independent lowering policy. `None` preserves the profile
-    /// default: denied for strict/balanced, allowed for legacy-risky.
-    /// Native replay capture cannot record this ambient process state.
+    /// Allowlisted process reads in the entrypoint and loaded source modules.
+    /// The disconnected guest stdin also requires timer authority. This grants
+    /// no host input, environment values, filesystem, network or child processes.
+    /// `None` denies reads under strict and balanced and allows them under
+    /// legacy-risky. Native replay retains the grant and supplied arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_process_shape: Option<bool>,
     /// Opt into bounded native replay capture for every run using this

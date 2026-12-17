@@ -3669,7 +3669,7 @@ convention. The most common:
 |---|---|---|
 | `FRANKEN_NODE_PROFILE` | `profile` | `strict`, `balanced`, or `legacy-risky` |
 | `FRANKEN_NODE_RUNTIME_PREFERRED` | `runtime.preferred` | `auto`, `node`, `bun`, or `franken-engine` |
-| `FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE` | `runtime.allow_process_shape` | Explicit `true`/`false` for static process metadata reads in the native entrypoint; omitted values retain the profile default; replay capture retains the bounded grant and supplied arguments |
+| `FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE` | `runtime.allow_process_shape` | Controls static process reads in native code and its dependencies. The profile supplies the default. Replay retains the grant and the supplied arguments. |
 | `FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS` | `runtime.max_instructions` | Instruction budget for one `run` (> 0); replaces the profile default |
 | `FRANKEN_NODE_RUNTIME_MAX_REGISTERS` | `runtime.max_registers` | Registers per call frame on both native lanes (1–65,536); replaces profile defaults |
 | `FRANKEN_NODE_RUNTIME_MAX_CALL_DEPTH` | `runtime.max_call_depth` | Guest call depth on both native lanes (1–10,000); replaces the profile default |
@@ -6573,7 +6573,7 @@ Profile selection changes concrete behavior. The salient differences:
 | `registry.require_provenance` | required | required | may be relaxed |
 | Compatibility mode | tightest | balanced | permissive |
 | Guest file writes (`fs.writeFileSync` and friends, confined to the project root) | denied unless scoped by `runtime.filesystem_write_files` or `runtime.filesystem_write_roots` | denied unless scoped by either list | allowed by default, confined to the declared scope when either list is nonempty |
-| Allowlisted process metadata reads in native entrypoint code (`process.argv`, `process.platform`) | denied unless `runtime.allow_process_shape=true` | denied unless `runtime.allow_process_shape=true` | allowed unless `runtime.allow_process_shape=false` |
+| Allowlisted process reads in the native entrypoint and dependencies (`process.argv`, `process.platform`, disconnected `process.stdin`) | denied unless `runtime.allow_process_shape=true` | denied unless `runtime.allow_process_shape=true` | allowed unless `runtime.allow_process_shape=false` |
 | Named `process.env` values | denied by default, select names in `runtime.environment_allowlist` | same | same |
 | Pure builtins (JSON, Error, Number, `path` string operations) | allowed | allowed | allowed |
 | Compatibility corpus pass rate (560 cases; committed `artifacts/13/compatibility_corpus_results.json` is `legacy-risky` on 2026-11-18; back-to-back 3-profile comparison was last measured 2026-09-26) | 70.71% (2026-09-26 snapshot; `http` 3/50 because `strict` denies network egress) | 78.93% (2026-09-26 snapshot, `fs` 2/50 because guest writes require explicit authority) | **97.32% (545/560, 2026-11-18 committed triad; RED because `core` is 249/254 = 98.03% < 99.0%)** (up from 86.61% on 2026-09-26) |
@@ -6796,13 +6796,20 @@ policy, set `[runtime] allow_process_shape = true` or run:
 FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE=true franken-node run app.js -- alpha beta
 ```
 
-The grant permits the engine's statically allowlisted process metadata,
-including the actual supplied argument strings. Raw or aliased `process`,
-computed property access, and environment values remain refused. It does not
-add filesystem, network, or spawn capabilities. The current engine provides
-`argv`, `platform`, and a synthetic `pid`; other allowlisted field names may
-still be unpopulated. Required/imported modules use their independent engine
-lowering policy and do not inherit this entrypoint grant.
+The grant applies to the entrypoint, nested functions and loaded source
+dependencies. They can read the actual supplied argument strings through
+`process.argv`. Keep secrets out of the arguments. The engine provides a
+fixed `platform` and `arch` and a synthetic `pid`. Other allowlisted fields
+may be unpopulated. The grant excludes raw or aliased `process`, computed
+property access, environment values, files, network access and spawning.
+
+Some command-line tools accept a filename and only use standard input when
+you omit it. In a native run, `process.stdin` is a disconnected byte stream
+shared within the guest realm. Reading it requires the process grant and
+timer permission. Calling `resume()` and listening for `data` and `end`
+delivers EOF without any input bytes. The guest has no file descriptor for
+the host terminal or the private worker pipe. Pass a filename explicitly
+and grant the required file access to process real input.
 
 The `process` and `node:process` module exports are narrower than the global
 object. Use `require('node:process').nextTick` or
