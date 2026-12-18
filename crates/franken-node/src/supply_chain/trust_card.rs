@@ -15,6 +15,7 @@ pub use execution_revocation::{ExecutionRevocation, ExecutionRevocationTarget};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 use base64::Engine as _;
@@ -24,6 +25,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::certification::{DerivationMetadata, VerifiedEvidenceRef};
+use super::module_resolution_graph::{
+    RootDependencyInputs,
+    dependency_topology::{DependencyTopology, TrustDependency},
+};
 use super::trust_card_registry_store::{
     LegacyImportOutcome, SLOT_HIGH_WATER, SLOT_SNAPSHOT, TrustCardRegistryStore,
     durable_store_authority_path, durable_store_path, read_slot, upsert_slot,
@@ -60,42 +65,82 @@ pub struct CapturedDependencyArtifact {
 /// The runtime dependency identities and artifact metadata from one bounded
 /// topology capture. The hash covers the same manifest/lockfile capture as
 /// the placements, including npm aliases, workspace links and optional peers.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CapturedDependencyTrust {
+pub struct CapturedDependencyFacts {
     pub topology_hash: Option<String>,
     pub packages: BTreeMap<String, Vec<CapturedDependencyArtifact>>,
-    // The worker must derive its own topology. This proof survives a local
-    // clone only and never participates in wire identity or equality.
-    #[serde(skip)]
-    recheck: Option<DependencyRecheck>,
 }
 
-#[derive(Debug, Clone)]
-struct DependencyRecheck {
-    inputs: super::module_resolution_graph::RootDependencyInputs,
-    // Both public expectation fields can be edited after preflight.
-    projection_sha256: [u8; 32],
+/// An immutable capture shared by the local preflight, dispatcher and live
+/// control checks. Only the facts cross the worker boundary. No authorization
+/// decision, file check or validation result can be supplied on the wire.
+#[derive(Debug, Clone, Default)]
+pub struct CapturedDependencyTrust(Arc<DependencySnapshot>);
+
+#[derive(Debug, Default)]
+struct DependencySnapshot {
+    facts: CapturedDependencyFacts,
+    inputs: Option<RootDependencyInputs>,
+    validated: OnceLock<()>,
+}
+
+impl std::ops::Deref for CapturedDependencyTrust {
+    type Target = CapturedDependencyFacts;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.facts
+    }
 }
 
 impl PartialEq for CapturedDependencyTrust {
     fn eq(&self, other: &Self) -> bool {
-        self.topology_hash == other.topology_hash && self.packages == other.packages
+        Arc::ptr_eq(&self.0, &other.0) || self.0.facts == other.0.facts
     }
 }
 
 impl Eq for CapturedDependencyTrust {}
 
+impl Serialize for CapturedDependencyTrust {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.facts.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CapturedDependencyTrust {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let facts = CapturedDependencyFacts::deserialize(deserializer)?;
+        Ok(Self::new(facts, None))
+    }
+}
+
 const MAX_CAPTURED_TRUST_PLACEMENTS: usize = 81_920;
 const MAX_CAPTURED_TRUST_BYTES: usize = 2 * 1024 * 1024;
 
 impl CapturedDependencyTrust {
+    fn new(facts: CapturedDependencyFacts, inputs: Option<RootDependencyInputs>) -> Self {
+        Self(Arc::new(DependencySnapshot {
+            facts,
+            inputs,
+            validated: OnceLock::new(),
+        }))
+    }
+
     /// Derive expectations without reopening or reparsing any project file.
-    pub fn from_topology(
-        topology: &super::module_resolution_graph::dependency_topology::DependencyTopology,
+    pub fn from_topology(topology: &DependencyTopology) -> anyhow::Result<Self> {
+        Self::from_topology_and_visit(topology, |_| {})
+    }
+
+    /// Collect reporting metadata from exactly the same runtime placements
+    /// before moving their pins into the capture. The visitor cannot substitute
+    /// a different selection or change which placements the capture commits to.
+    pub fn from_topology_and_visit(
+        topology: &DependencyTopology,
+        mut visit: impl FnMut(&TrustDependency),
     ) -> anyhow::Result<Self> {
         let mut packages: BTreeMap<String, BTreeSet<CapturedDependencyArtifact>> = BTreeMap::new();
         for dependency in topology.trust_dependencies(".", false)? {
+            visit(&dependency);
             packages
                 .entry(format!("npm:{}", dependency.package_name))
                 .or_default()
@@ -105,19 +150,15 @@ impl CapturedDependencyTrust {
                     integrity: dependency.integrity,
                 });
         }
-        let mut capture = Self {
+        let facts = CapturedDependencyFacts {
             topology_hash: Some(topology.canonical_hash().to_owned()),
             packages: packages
                 .into_iter()
                 .map(|(identity, placements)| (identity, placements.into_iter().collect()))
                 .collect(),
-            recheck: None,
         };
-        let bytes = capture.validated_bytes()?;
-        capture.recheck = topology.root_inputs().map(|inputs| DependencyRecheck {
-            inputs: inputs.clone(),
-            projection_sha256: Sha256::digest(bytes).into(),
-        });
+        let capture = Self::new(facts, topology.root_inputs().cloned());
+        capture.validate()?;
         Ok(capture)
     }
 
@@ -133,10 +174,11 @@ impl CapturedDependencyTrust {
     /// Validate imported worker-frame data before using it as an expectation.
     /// Bounds reject the whole capture; no identity or placement is evicted.
     pub fn validate(&self) -> anyhow::Result<()> {
-        self.validated_bytes().map(drop)
-    }
-
-    fn validated_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        // This is strictly structural validation of immutable data. Every
+        // project recheck and policy evaluation must still run independently.
+        if self.0.validated.get().is_some() {
+            return Ok(());
+        }
         anyhow::ensure!(
             self.topology_hash.as_deref().is_none_or(|hash| {
                 hash.strip_prefix("sha256:")
@@ -190,22 +232,21 @@ impl CapturedDependencyTrust {
                 "captured dependency trust exceeds the metadata byte limit"
             );
         }
-        let bytes = serde_json::to_vec(self)?;
         anyhow::ensure!(
-            bytes.len() <= MAX_CAPTURED_TRUST_BYTES,
+            serde_json::to_vec(self)?.len() <= MAX_CAPTURED_TRUST_BYTES,
             "captured dependency trust exceeds the serialized byte limit"
         );
-        Ok(bytes)
+        let _ = self.0.validated.set(());
+        Ok(())
     }
 
     /// Recheck at dispatch and worker admission, before loading guest source.
     /// A missing/new manifest or changed selected metadata requires a fresh
     /// preflight, even if the captured dependency set happened to be empty.
     pub fn verify_project(&self, project_root: &Path) -> anyhow::Result<()> {
-        let bytes = self.validated_bytes()?;
-        if let Some(recheck) = &self.recheck
-            && recheck.projection_sha256 == <[u8; 32]>::from(Sha256::digest(bytes))
-            && recheck.inputs.matches(project_root)?
+        self.validate()?;
+        if let Some(inputs) = &self.0.inputs
+            && inputs.matches(project_root)?
         {
             return Ok(());
         }
@@ -5740,24 +5781,37 @@ mod tests {
         .unwrap();
         let capture = CapturedDependencyTrust::capture(root.path()).unwrap();
         capture.verify_project(root.path()).unwrap();
-        let inputs = &capture.recheck.as_ref().unwrap().inputs;
+        let dispatch = capture.clone();
+        assert!(Arc::ptr_eq(&capture.0, &dispatch.0));
+        assert!(dispatch.0.validated.get().is_some());
+        let inputs = capture.0.inputs.as_ref().unwrap();
         assert!(inputs.matches(root.path()).unwrap());
-        let mut frame = serde_json::to_value(&capture).unwrap();
+        let frame = serde_json::to_value(&capture).unwrap();
         assert_eq!(frame.as_object().unwrap().len(), 2);
         let worker: CapturedDependencyTrust = serde_json::from_value(frame.clone()).unwrap();
         assert_eq!(worker, capture);
-        assert!(worker.recheck.is_none());
+        assert!(worker.0.inputs.is_none());
+        assert!(worker.0.validated.get().is_none());
         worker.verify_project(root.path()).unwrap();
-        frame["recheck"] = serde_json::json!({});
-        assert!(serde_json::from_value::<CapturedDependencyTrust>(frame).is_err());
-        let mut altered = capture.clone();
-        altered.packages.clear();
-        altered.validate().unwrap();
-        assert!(altered.verify_project(root.path()).is_err());
-        let mut altered = capture.clone();
-        altered.topology_hash = Some(format!("sha256:{}", "0".repeat(64)));
-        altered.validate().unwrap();
-        assert!(altered.verify_project(root.path()).is_err());
+        assert!(worker.0.validated.get().is_some());
+        for field in ["recheck", "inputs", "validated"] {
+            let mut forged = frame.clone();
+            forged[field] = serde_json::json!({});
+            assert!(serde_json::from_value::<CapturedDependencyTrust>(forged).is_err());
+        }
+        for (field, value) in [
+            ("packages", serde_json::json!({})),
+            (
+                "topology_hash",
+                Value::String(format!("sha256:{}", "0".repeat(64))),
+            ),
+        ] {
+            let mut forged = frame.clone();
+            forged[field] = value;
+            let altered: CapturedDependencyTrust = serde_json::from_value(forged).unwrap();
+            altered.validate().unwrap();
+            assert!(altered.verify_project(root.path()).is_err());
+        }
         assert!(!capture.packages.contains_key("npm:plugin"));
         let pin = &capture.packages["npm:@acme/plugin"][0];
         assert_eq!(pin.location.as_deref(), Some("node_modules/plugin"));
@@ -5788,12 +5842,13 @@ mod tests {
         std::fs::write(&manifest, original)?;
         assert!(
             CapturedDependencyTrust::capture(root.path())?
-                .recheck
+                .0
+                .inputs
                 .is_none()
         );
         std::fs::write(root.path().join("package-lock.json"), lock)?;
         let capture = CapturedDependencyTrust::capture(root.path())?;
-        let inputs = &capture.recheck.as_ref().expect("locked root").inputs;
+        let inputs = capture.0.inputs.as_ref().expect("locked root");
         assert!(capture.packages.is_empty());
         assert!(inputs.matches(root.path())?);
 
@@ -5819,7 +5874,7 @@ mod tests {
         std::fs::write(root.path().join("package.json"), "{}")?;
         std::fs::write(root.path().join("package-lock.json"), r#"{"packages":{}}"#)?;
         let capture = CapturedDependencyTrust::capture(root.path())?;
-        let inputs = &capture.recheck.as_ref().expect("locked root").inputs;
+        let inputs = capture.0.inputs.as_ref().expect("locked root");
         let empty = TempDir::new()?;
         assert!(!inputs.matches(empty.path())?);
         assert!(capture.verify_project(empty.path()).is_err());
@@ -5846,7 +5901,7 @@ mod tests {
         std::fs::write(&manifest, r#"{"workspaces":["packages/*"]}"#)?;
         std::fs::write(&lock, r#"{"lockfileVersion":3,"packages":{}}"#)?;
         let workspace = CapturedDependencyTrust::capture(root.path())?;
-        assert!(workspace.recheck.is_none());
+        assert!(workspace.0.inputs.is_none());
         let local = packages.join("plugin");
         std::fs::create_dir(&local)?;
         let plugin = local.join("package.json");
@@ -5866,7 +5921,7 @@ mod tests {
             }}"#,
         )?;
         let linked = CapturedDependencyTrust::capture(root.path())?;
-        assert!(linked.recheck.is_none());
+        assert!(linked.0.inputs.is_none());
         linked.verify_project(root.path())?;
         std::fs::write(&plugin, r#"{"name":"plugin","version":"2.0.0"}"#)?;
         assert!(linked.verify_project(root.path()).is_err());
@@ -5889,22 +5944,29 @@ mod tests {
 
     #[test]
     fn dependency_trust_capture_rejects_uncommitted_duplicate_and_oversized_pins() {
-        let mut capture = CapturedDependencyTrust {
+        let import = |facts: &CapturedDependencyFacts| {
+            serde_json::from_slice::<CapturedDependencyTrust>(&serde_json::to_vec(facts).unwrap())
+                .unwrap()
+        };
+        let mut capture = CapturedDependencyFacts {
             packages: BTreeMap::from([(
                 "npm:@acme/plugin".to_owned(),
                 vec![artifact_pin("1.0.0", 0xee)],
             )]),
-            ..CapturedDependencyTrust::default()
+            ..CapturedDependencyFacts::default()
         };
-        assert!(capture.validate().is_err());
+        let uncommitted = import(&capture);
+        assert!(uncommitted.validate().is_err());
+        assert!(uncommitted.0.validated.get().is_none());
+        assert!(uncommitted.clone().validate().is_err());
         capture.topology_hash = Some(format!("sha256:{}", "a".repeat(64)));
-        capture.validate().unwrap();
+        import(&capture).validate().unwrap();
         capture
             .packages
             .get_mut("npm:@acme/plugin")
             .unwrap()
             .push(artifact_pin("1.0.0", 0xee));
-        assert!(capture.validate().is_err());
+        assert!(import(&capture).validate().is_err());
         capture.packages.insert(
             "npm:@acme/plugin".to_owned(),
             (0..300)
@@ -5915,7 +5977,35 @@ mod tests {
                 })
                 .collect(),
         );
-        assert!(capture.validate().is_err());
+        assert!(
+            import(&capture)
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("metadata byte limit")
+        );
+        // JSON escaping exceeds the frame budget while all decoded strings
+        // still fit. A failed check must never mark a shared capture valid.
+        for (index, pin) in capture
+            .packages
+            .get_mut("npm:@acme/plugin")
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            pin.location = Some(format!("{index:04}/{}", "\"".repeat(4_090)));
+            pin.integrity = None;
+        }
+        let oversized = import(&capture);
+        assert!(
+            oversized
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("serialized byte limit")
+        );
+        assert!(oversized.0.validated.get().is_none());
+        assert!(oversized.clone().validate().is_err());
     }
 
     #[test]

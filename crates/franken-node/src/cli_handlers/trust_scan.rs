@@ -258,14 +258,58 @@ pub(crate) fn collect_package_dependencies(
             return Err(error).with_context(|| format!("capturing dependencies for {context}"));
         }
     };
-    let runtime_capture =
-        supply_chain::trust_card::CapturedDependencyTrust::from_topology(&topology)?;
-    let include_development = sections.contains(&"devDependencies");
-    let mut roots = vec!["."];
-    if include_development {
+    let mut dependencies: BTreeMap<String, RunPackageDependency> = BTreeMap::new();
+    let mut record = |dependency: &dependency_topology::TrustDependency| {
+        let entry = dependencies
+            .entry(dependency.package_name.clone())
+            .or_insert_with(|| {
+                let section = match dependency.dependency_kind {
+                    Some(DependencyKind::Production) => "dependencies",
+                    Some(DependencyKind::Development) => "devDependencies",
+                    Some(DependencyKind::Peer) => "peerDependencies",
+                    Some(DependencyKind::Optional) => "optionalDependencies",
+                    None => "requires",
+                };
+                let mut source = if dependency.importer == "." {
+                    section.to_owned()
+                } else {
+                    format!("{}/package.json#{section}", dependency.importer)
+                };
+                if dependency.dependency_name != dependency.package_name {
+                    source.push_str(&format!(" (installed as {})", dependency.dependency_name));
+                }
+                RunPackageDependency {
+                    extension_id: dependency_extension_id(&dependency.package_name),
+                    dependency_name: dependency.package_name.clone(),
+                    version_requirement: dependency.requested_range.clone(),
+                    section: source,
+                    lockfile_metadata: TrustScanLockfileMetadata::default(),
+                }
+            });
+        let metadata = &mut entry.lockfile_metadata;
+        // Carry pins from this exact capture and selected installation.
+        // A name-only lockfile read can pick an unrelated version.
+        metadata.has_lockfile_pin |=
+            dependency.pinned_version.is_some() || dependency.integrity.is_some();
+        if let Some(version) = &dependency.pinned_version {
+            metadata.resolved_versions.insert(version.clone());
+        } else {
+            metadata.has_unresolved_version = true;
+        }
+        if let Some(integrity) = dependency
+            .integrity
+            .as_deref()
+            .and_then(normalize_integrity_hash)
+            && !metadata.integrity_hashes.contains(&integrity)
+        {
+            metadata.integrity_hashes.push(integrity);
+        }
+    };
+    let runtime_capture = if sections.contains(&"devDependencies") {
         // `trust scan` inventories the captured workspace as well as the root;
         // `run` follows only the selected authority's executable dependency tree.
-        roots.extend(
+        let capture = supply_chain::trust_card::CapturedDependencyTrust::from_topology(&topology)?;
+        let roots = std::iter::once(".").chain(
             topology
                 .nodes()
                 .iter()
@@ -275,54 +319,17 @@ pub(crate) fn collect_package_dependencies(
                 })
                 .map(|node| node.location.as_str()),
         );
-    }
-    let mut dependencies: BTreeMap<String, RunPackageDependency> = BTreeMap::new();
-    for root in roots {
-        for dependency in topology.trust_dependencies(root, include_development)? {
-            let section = match dependency.dependency_kind {
-                Some(DependencyKind::Production) => "dependencies",
-                Some(DependencyKind::Development) => "devDependencies",
-                Some(DependencyKind::Peer) => "peerDependencies",
-                Some(DependencyKind::Optional) => "optionalDependencies",
-                None => "requires",
-            };
-            let mut source = if dependency.importer == "." {
-                section.to_owned()
-            } else {
-                format!("{}/package.json#{section}", dependency.importer)
-            };
-            if dependency.dependency_name != dependency.package_name {
-                source.push_str(&format!(" (installed as {})", dependency.dependency_name));
-            }
-            let entry = dependencies
-                .entry(dependency.package_name.clone())
-                .or_insert_with(|| RunPackageDependency {
-                    extension_id: dependency_extension_id(&dependency.package_name),
-                    dependency_name: dependency.package_name.clone(),
-                    version_requirement: dependency.requested_range.clone(),
-                    section: source,
-                    lockfile_metadata: TrustScanLockfileMetadata::default(),
-                });
-            let metadata = &mut entry.lockfile_metadata;
-            // Carry pins from this exact capture and selected installation;
-            // a name-only second lockfile read can pick an unrelated version.
-            metadata.has_lockfile_pin |=
-                dependency.pinned_version.is_some() || dependency.integrity.is_some();
-            if let Some(version) = dependency.pinned_version {
-                metadata.resolved_versions.insert(version);
-            } else {
-                metadata.has_unresolved_version = true;
-            }
-            if let Some(integrity) = dependency
-                .integrity
-                .as_deref()
-                .and_then(normalize_integrity_hash)
-                && !metadata.integrity_hashes.contains(&integrity)
-            {
-                metadata.integrity_hashes.push(integrity);
+        for root in roots {
+            for dependency in topology.trust_dependencies(root, true)? {
+                record(&dependency);
             }
         }
-    }
+        capture
+    } else {
+        supply_chain::trust_card::CapturedDependencyTrust::from_topology_and_visit(
+            &topology, record,
+        )?
+    };
 
     Ok(Some((
         dependencies.into_values().collect(),
@@ -2229,6 +2236,55 @@ pub(crate) fn run_trust_scan_with_offline_registry(
 #[cfg(test)]
 mod trust_scan_tests {
     use super::*;
+
+    #[test]
+    fn runtime_capture_keeps_both_pins_and_excludes_dev_inventory() -> anyhow::Result<()> {
+        let project = tempfile::tempdir()?;
+        let manifest = serde_json::json!({
+            "name": "parser-tools",
+            "dependencies": {"parser": "npm:acorn@8.14.1", "espree": "9.6.1"},
+            "devDependencies": {"typescript": "5.8.3"}
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+        let lockfile = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": manifest,
+                "node_modules/parser": {"name": "acorn", "version": "8.14.1"},
+                "node_modules/espree": {"version": "9.6.1", "dependencies": {"acorn": "^8.9.0"}},
+                "node_modules/espree/node_modules/acorn": {"version": "8.10.0"},
+                "node_modules/typescript": {"version": "5.8.3", "dev": true}
+            }
+        });
+        std::fs::write(
+            project.path().join("package-lock.json"),
+            serde_json::to_vec(&lockfile)?,
+        )?;
+        let (runtime, capture) = collect_run_package_dependencies(project.path())?.unwrap();
+        let (inventory, scan_capture) = collect_trust_scan_dependencies(project.path())?;
+        assert_eq!(runtime.len(), 2);
+        assert_eq!(inventory.len(), 3);
+        assert!(
+            inventory
+                .iter()
+                .any(|entry| entry.dependency_name == "typescript")
+        );
+        assert!(!capture.packages.contains_key("npm:typescript"));
+        assert!(!capture.packages.contains_key("npm:parser"));
+        assert_eq!(capture.packages["npm:acorn"].len(), 2);
+        assert_eq!(runtime[0].extension_id, "npm:acorn");
+        assert_eq!(runtime[0].section, "dependencies (installed as parser)");
+        assert!(runtime[0].lockfile_metadata.ambiguous_versions());
+        assert_eq!(
+            runtime[0].lockfile_metadata.resolved_versions,
+            std::collections::BTreeSet::from(["8.10.0".to_owned(), "8.14.1".to_owned()])
+        );
+        assert_eq!(capture, scan_capture);
+        Ok(())
+    }
 
     #[test]
     fn normalize_integrity_hash_decodes_base64_payload() {

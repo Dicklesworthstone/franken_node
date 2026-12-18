@@ -2825,12 +2825,11 @@ pub(crate) fn evaluate_run_trust_preflight(
     use supply_chain::trust_card::{DependencyArtifactMatch, match_trust_card_artifact};
 
     let project_root = project_paths.project_root();
-    let captured_dependencies = collect_run_package_dependencies(project_root)?;
-    let dependency_capture = captured_dependencies
-        .as_ref()
-        .map(|(_, capture)| capture.clone())
-        .unwrap_or_default();
-    let mut dependencies = captured_dependencies.map(|(dependencies, _)| dependencies);
+    let (mut dependencies, dependency_capture) =
+        match collect_run_package_dependencies(project_root)? {
+            Some((dependencies, capture)) => (Some(dependencies), capture),
+            None => (None, Default::default()),
+        };
     let publisher_packages = publisher_approval
         .map(PublisherSourceGraphApproval::module_packages)
         .transpose()?
