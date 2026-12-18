@@ -1,4 +1,4 @@
-"""Installed CLI observations for the public trust and migration procedures.
+"""Installed CLI observations for compatibility, trust and migration.
 
 Only generated projects are executed. Never run a command or open a project
 named by an imported report. Keep config, keys, guest output, rewrite preimages
@@ -20,12 +20,15 @@ import tempfile
 import time
 import tomllib
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+API = "api_floor_matrix"
 TRUST = "card_signature_and_revocation"
 MIGRATION = "migrated_tree_and_rollback"
 PROBES = {
+    "scripts/check_compatibility_corpus_pass_gate.py": API,
     "scripts/check_trust_card.py": TRUST,
     "scripts/check_migration_pathways.py": MIGRATION,
 }
@@ -65,6 +68,182 @@ TRANSACTION = re.compile(r"txn-[A-Za-z0-9_-]{1,128}")
 
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def inventory_digest(obj: dict) -> str:
+    return _digest(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode())
+
+
+def corpus_files(corpus: str, root: Path) -> list[str]:
+    names = subprocess.run(
+        ["git", "--literal-pathspecs", "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", corpus],
+        cwd=root, capture_output=True, check=True, timeout=15,
+    ).stdout
+    files = [os.fsdecode(n) for n in names.split(b"\0") if n]
+    if not files:
+        raise ValueError("empty compatibility inventory")
+    return files
+
+
+def _capture(claim: dict, root: Path) -> tuple[dict, dict, str]:
+    from scripts.reproduce import _local_file, strict_json
+
+    corpus = claim["corpus_root"]
+    files = {ref: _local_file(ref, root).read_bytes() for ref in corpus_files(corpus, root)}
+    cases = {}
+    for ref, raw in files.items():
+        path = Path(ref)
+        if path.name != "manifest.json" or path.parent.parent != Path(corpus):
+            continue
+        manifest = strict_json(raw)
+        for case in manifest["cases"]:
+            key = case["id"]
+            if not isinstance(key, str) or not key or key in cases:
+                raise ValueError("empty or duplicate compatibility case")
+            for name in (case["file"], *case.get("project_files", [])):
+                if str(path.parent / name) not in files:
+                    raise ValueError("untracked compatibility case input")
+            cases[key] = (manifest["api_family"], case["band"], case["risk_band"])
+    if not cases:
+        raise ValueError("no declared compatibility cases")
+    return files, cases, inventory_digest(_manifest(files))
+
+
+def _api_command(profile: str) -> list[str]:
+    return ["native", "ops", "compat-corpus-run", "--corpus-root", "corpus", "--policy", profile,
+            "--require-node-reference", "--out", "results.json", "--json"]
+
+
+def _case_digests(observation: dict, rows: list[dict]) -> dict[str, str]:
+    context = _pick(observation, "started_at", "profile", "inputs", "binaries")
+    return {row["test_id"]: inventory_digest({"run": context, "case": row}) for row in rows}
+
+
+def measure_api(claim: dict, started: str, deadline: float, root: Path, expected_digest: str) -> dict:
+    from scripts.reproduce import read_output
+
+    files, _, digest = _capture(claim, root)
+    if digest != expected_digest:
+        raise ValueError("corpus changed before execution")
+    profile = claim["campaign"]["profile"]
+    paths = _executables(API)
+    pins = _pins(paths)
+    result = {"probe": API, "profile": profile, "started_at": started, "binaries": pins,
+              "inputs": digest, "stages": []}
+    if None in pins.values():
+        return result
+    with tempfile.TemporaryDirectory(prefix="franken-triad-") as directory:
+        work = Path(directory)
+        for ref, raw in files.items():
+            path = work / "corpus" / Path(ref).relative_to(claim["corpus_root"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as handle:
+                handle.write(raw)
+        command = _api_command(profile)
+        before = time.monotonic()
+        completed = subprocess.run(
+            [paths["native"], *command[1:]], cwd=work, capture_output=True, env=_environment(work, paths),
+            timeout=max(0, deadline - before),
+        )
+        response = read_output(completed.stdout or completed.stderr)
+        stage = {"stage": API, "command": command, "exit_code": completed.returncode,
+                 "duration_us": int((time.monotonic() - before) * 1_000_000),
+                 "stdout_sha256": _digest(completed.stdout), "stderr_sha256": _digest(completed.stderr)}
+        if completed.returncode:
+            stage["error"] = _pick(response, "schema_version", "command", "ok")
+            stage["reason"] = ("unsupported_project_schema" if "compat-corpus-fixture-v2" in
+                               str(response.get("error")) else "corpus_runner_failed")
+        else:
+            stage["summary"] = response
+            data = read_output((work / "results.json").read_bytes())
+            # Failure reasons may contain guest output or absolute host paths.
+            for failure in data["failing_tests_tracking"]:
+                failure["reason_sha256"] = _digest(failure.pop("reason").encode())
+            stage["report"] = data
+            stage["case_sha256"] = _case_digests(result, data["per_test_results"])
+        result["stages"].append(stage)
+    if _pins(_executables(API)) != pins:
+        raise ValueError("compatibility executable changed during the probe")
+    return result
+
+
+def _api_results(data: dict, cases: dict, version: str) -> tuple[list[str], dict]:
+    """Keep the live oracle and the existing charter floors authoritative."""
+    from scripts import check_compatibility_corpus_pass_gate as gate
+
+    corpus = data["corpus"]
+    rows = data["per_test_results"]
+    actual = {r["test_id"]: (r["api_family"], r["band"], r["risk_band"]) for r in rows}
+    if (len(rows) != len(cases) or actual != cases or corpus["corpus_version"] != version
+            or corpus["lockstep_topology"] != "triad" or corpus["runner"] != "franken-node ops compat-corpus-run"
+            or corpus["provenance"] != gate.ONLINE_PROVENANCE):
+        raise ValueError("different compatibility inventory, reference topology or producer")
+    if (gate.compute_result_digest(rows) != corpus["result_digest"]
+            or gate.compute_runtime_observations_digest(data) != corpus["runtime_observations_digest"]):
+        raise ValueError("corpus or runtime observations digest mismatch")
+    checks = gate.check_report(data, max(gate.DEFAULT_MIN_CASES, len(cases)))
+    failed = [check["check"] for check in checks if not check["pass"]]
+    return failed, gate.evaluate_gate(data)
+
+
+def assess_api(observation: dict, claim: dict, campaign: dict, started: str, duration: float, root: Path) -> dict:
+    _, cases, digest = _capture(claim, root)
+    pins = _pins(_executables(API))
+    stages = observation["stages"]
+    if (observation["inputs"] != digest or observation["binaries"] != pins or observation["started_at"] != started
+            or observation["probe"] != API or observation["profile"] != campaign["profile"]):
+        raise ValueError("different compatibility input, invocation or executable")
+    summary = {"required": len(cases), "executed": 0, "failures": [], "pin_mismatches": [], "binaries": pins}
+    if None in pins.values() and stages == []:
+        summary["pin_mismatches"] = [k for k, v in pins.items() if not v]
+        return dict(summary, result_kind="missing_evidence")
+    stage, = stages
+    if (None in pins.values() or len(set(pins.values())) != 3 or stage["stage"] != API
+            or stage["command"] != _api_command(campaign["profile"]) or type(stage["exit_code"]) is not int
+            or type(stage["duration_us"]) is not int or not 0 <= stage["duration_us"] <= duration * 1e6 + 1
+            or not HEX.fullmatch(stage["stdout_sha256"]) or not HEX.fullmatch(stage["stderr_sha256"])):
+        raise ValueError("invalid compatibility run")
+    if stage["exit_code"] != 0:
+        if (stage["reason"] not in ("unsupported_project_schema", "corpus_runner_failed")
+                or any(k in stage for k in ("report", "summary", "case_sha256"))
+                or stage["error"].get("ok") is not False
+                or stage["error"].get("command") != "ops.compat-corpus-run"):
+            raise ValueError("contradictory compatibility runner error")
+        return dict(summary, result_kind="error", failures=[stage["reason"]])
+    data = stage["report"]
+    output = stage["summary"]
+    corpus = data["corpus"]
+    provenance = data["run_provenance"]
+    generated = datetime.fromisoformat(corpus["generated_at_utc"])
+    start = datetime.fromisoformat(started)
+    if (not start <= generated <= start + timedelta(seconds=duration)
+            or "error" in stage or "reason" in stage
+            or stage["case_sha256"] != _case_digests(observation, data["per_test_results"])
+            or output["schema_version"] != "franken-node/ops-compat-corpus-run-cli/v1"
+            or output["command"] != "ops.compat-corpus-run" or output["out"] != "results.json"
+            or any(output[k] != corpus[k] for k in ("corpus_version", "reference_runtimes", "lockstep_topology"))
+            or any(inventory_digest(output[k]) != inventory_digest(data[k]) for k in ("totals", "ci_gate"))
+            or any(type(data["totals"][k]) is not int for k in (
+                "total_test_cases", "passed_test_cases", "failed_test_cases", "errored_test_cases", "skipped_test_cases",
+            ))
+            or provenance["binary_sha256"] != "sha256:" + pins["native"]
+            or provenance["policy_mode"] != campaign["profile"] or corpus["policy_mode"] != campaign["profile"]):
+        raise ValueError("stale or contradictory compatibility report")
+    failed, gate = _api_results(data, cases, claim["corpus_version"])
+    revision = provenance.get("source_revision") or {}
+    if (not revision or revision != corpus.get("source_revision")
+            or revision.get("schema_version") != "franken-node/source-revision/v1"
+            or revision.get("franken_node_commit") != campaign["revision"]
+            or not campaign["engine_revision"] or revision.get("franken_engine_commit") != campaign["engine_revision"]
+            or provenance.get("franken_node_build_git_sha") != campaign["revision"]):
+        summary["pin_mismatches"].append("source_revision")
+    for ref in corpus["reference_runtimes"]:
+        key = ref["runtime_id"] + "_version"
+        if ref["version"] != campaign[key]:
+            summary["pin_mismatches"].append(key)
+    return dict(summary, executed=len(cases), failures=failed, totals=data["totals"],
+                low_bands=gate["low_bands"], low_families=gate["low_families"],
+                result_kind="fail" if failed else "missing_evidence" if summary["pin_mismatches"] else "pass")
 
 
 def _manifest(files: dict[str, bytes]) -> dict[str, str]:
@@ -119,7 +298,7 @@ def _executables(probe: str) -> dict[str, Path | None]:
     from scripts import bench_runtime_vs_node as bench
 
     paths = {"native": bench.resolve_binary(bench.default_binary_path())}
-    if probe == MIGRATION:
+    if probe in (MIGRATION, API):
         for role, name in (("node", shutil.which("node")), ("bun", bench.resolve_bun("bun"))):
             paths[role] = bench.resolve_binary(Path(name)) if name else None
     return paths
@@ -251,6 +430,14 @@ def _migration(stage: str, data: dict) -> dict:
     }
 
 
+def _environment(work: Path, paths: dict) -> dict:
+    return {
+        "PATH": os.pathsep.join([str(p.parent) for role, p in paths.items() if role != "native"] + [os.defpath]),
+        "HOME": str(work), "TMPDIR": str(work),
+        "XDG_STATE_HOME": str(work / "state"), "XDG_CONFIG_HOME": str(work / "config"),
+    }
+
+
 def measure(probe: str, profile: str, started: str, deadline: float) -> dict:
     """Run each command in a fresh process against the same disposable project."""
     from scripts import bench_runtime_vs_node as bench
@@ -272,11 +459,7 @@ def measure(probe: str, profile: str, started: str, deadline: float) -> dict:
         project.mkdir()
         for name, body in files.items():
             (project / name).write_bytes(body)
-        env = {
-            "PATH": os.pathsep.join([str(p.parent) for role, p in paths.items() if role != "native"] + [os.defpath]),
-            "HOME": str(work), "TMPDIR": str(work),
-            "XDG_STATE_HOME": str(work / "state"), "XDG_CONFIG_HOME": str(work / "config"),
-        }
+        env = _environment(work, paths)
         if probe == MIGRATION:
             env["FRANKEN_NODE_CHECKED_REWRITE_BUN_BIN"] = str(paths["bun"])
             result["versions"] = {}

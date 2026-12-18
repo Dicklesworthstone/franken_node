@@ -461,7 +461,10 @@ def validate_campaign(report: dict[str, Any], project_root: Path, evidence: Path
                 continue
             if row["execution_state"] != "executed" or row["result_kind"] == "error":
                 errors.append(f"{cid} did not provide a valid procedure result")
-                continue
+                # Keep the error disqualifying. Still verify the raw data when
+                # a separate installed measurement reported the failure.
+                if "runtime_probe" not in mapping or "runtime_sha256" not in row:
+                    continue
             output = reproduce._local_file(str(reproduce.ARTIFACT_DIR_REL / f"{cid}.json"), evidence)
             raw = output.read_bytes()
             if row["stdout_sha256"] != hashlib.sha256(raw).hexdigest():

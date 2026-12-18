@@ -40,7 +40,13 @@ test_reference = "scripts/check_compatibility_corpus_pass_gate.py"
 category = "compatibility"
 procedure_ref = "scripts/check_compatibility_corpus_pass_gate.py"
 evidence_kind = "recorded_corpus"
+runtime_probe = "api_floor_matrix"
+corpus_root = "crates/franken-node/tests/fixtures/compat_corpus"
+corpus_version = "compat-corpus-v3-873852e9e2a1477cb8d9fc349d4c8635"
 inputs = [
+    "scripts/lib/reproduction_runtime.py",
+    "crates/franken-node/src/ops/compat_corpus_run.rs",
+    "crates/franken-node/src/cli_handlers/ops.rs",
     ".beads/issues.jsonl",
     "artifacts/13/compatibility_corpus_results.json",
     "artifacts/compat/corpus_pass.json",

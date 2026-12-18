@@ -46,7 +46,8 @@ bash scripts/bootstrap_source.sh --workspace "$PWD" --engine-ref "$ENGINE_REF" -
 
 ## 2. Fixture download and offline checksums
 
-The checkout supplies the fixtures. Each `inputs` list in
+The checkout supplies the fixtures. HC-001 includes all tracked files under
+its `corpus_root`. Each `inputs` list in
 `docs/headline_claims.toml` names the tracked files needed by that procedure.
 The runner compares local bytes to the committed Git blobs and records
 SHA-256 digests in `inputs_sha256`, `procedure_sha256` and the campaign.
@@ -101,7 +102,7 @@ The registry supplies `procedure_ref`, `harness_kind`, `measurement_key`,
 
 | Claim | Successful procedure measurement | What it checks |
 |---|---|---|
-| HC-001 | `verdict = PASS` | Recorded compatibility corpus and floors. Current runtime coverage still needs a fresh corpus. |
+| HC-001 | `verdict = PASS` | Recorded compatibility checks plus a fresh three-runtime run of the entire project corpus. |
 | HC-002 | `verdict = PASS` | Trust-card structure plus installed admission, signature tamper rejection and revocation. |
 | HC-003 | `verdict = PASS` | Live six-workload comparison with Node.js and Bun in the same invocation. |
 | HC-004 | `overall_passed = true` | Pathway structure plus installed rewrite, restart, guest output and exact rollback. |
@@ -109,6 +110,15 @@ The registry supplies `procedure_ref`, `harness_kind`, `measurement_key`,
 | HC-006 | `verdict = PASS` | Health and rollout module checks. The 50 ms budget needs a separate timing measurement. |
 | HC-007 | `verdict = PASS` | Fencing module checks. Identical-input replay still needs an independent observation. |
 | HC-008 | `verdict = PASS` | Health and rollout module checks. The complete transition matrix still needs verification. |
+
+HC-001 copies the tracked corpus to a private directory and runs
+`ops compat-corpus-run` with `--require-node-reference`. Allow several
+minutes. Increase `--timeout-seconds` for slower hosts. Inspect
+`artifacts/tnr/HC-001.runtime.json` for the exit and observations.
+An executable that rejects multi-file fixtures produces `ERROR` and fails
+the evidence check. Keep those fixtures in the inventory. The declared
+`corpus_version` must match the captured inputs, including project files.
+The original recorded gate stays in force even if the fresh run improves.
 
 Inspect `runtime_measurement` and `artifacts/tnr/HC-002.runtime.json` or
 `artifacts/tnr/HC-004.runtime.json` for the additional checks. Both run

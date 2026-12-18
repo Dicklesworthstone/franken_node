@@ -159,11 +159,45 @@ class TestReproductionHelpers(unittest.TestCase):
 class TestInstalledMeasurements(unittest.TestCase):
     def test_registered_probe_cannot_be_removed_or_swapped(self) -> None:
         for claim in reproduce._parse_claims_toml(reproduce.CLAIMS_PATH):
-            if claim["claim_id"] not in ("HC-002", "HC-004"):
+            if claim["claim_id"] not in ("HC-001", "HC-002", "HC-004"):
                 continue
             for change in ({"runtime_probe": None}, {"runtime_probe": "unknown"}, {"inputs": ["Cargo.lock"]}):
                 with self.subTest(claim=claim["claim_id"], change=change), self.assertRaises(ValueError):
                     reproduce._claim_command({**claim, **change})
+
+    def test_api_inventory_rejects_the_smaller_historical_corpus_and_missing_binary(self) -> None:
+        claim = next(c for c in reproduce._parse_claims_toml(reproduce.CLAIMS_PATH) if c["claim_id"] == "HC-001")
+        _, cases, digest = runtime._capture(claim, reproduce.ROOT)
+        self.assertIn("tc::path::0076", cases)
+        historical = reproduce.read_output(
+            (reproduce.ROOT / "artifacts/13/compatibility_corpus_results.json").read_bytes()
+        )
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            runtime._api_results(historical, cases, claim["corpus_version"])
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"FRANKEN_NODE_BIN": root}):
+            observed = runtime.measure_api(claim, "start", time.monotonic() + 30, reproduce.ROOT, digest)
+            result = runtime.assess_api(observed, claim, claim["campaign"], "start", 30, reproduce.ROOT)
+            self.assertEqual(result["executed"], 0)
+            self.assertEqual(result["required"], len(cases))
+            self.assertEqual(result["result_kind"], "missing_evidence")
+
+    def test_api_reader_keeps_real_losses_and_rejects_case_and_leg_substitution(self) -> None:
+        data = reproduce.read_output(
+            (reproduce.ROOT / "artifacts/13/compatibility_corpus_results.json").read_bytes()
+        )
+        version = data["corpus"]["corpus_version"]
+        rows = data["per_test_results"]
+        historical = {r["test_id"]: (r["api_family"], r["band"], r["risk_band"]) for r in rows}
+        failures, decision = runtime._api_results(data, historical, version)
+        self.assertTrue(decision["release_blocked"])
+        self.assertIn("core", decision["low_bands"])
+        self.assertIn("gate: band core >= 99.0%", failures)
+        original = next(row for row in rows if row["status"] == "fail")
+        for key, value in (("test_id", "substituted"), ("status", "pass"), ("risk_band", "unknown"),
+                           ("runtime_observations", {"node": original["runtime_observations"]["node"]})):
+            changed = [{**r, key: value} if r is original else r for r in rows]
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                runtime._api_results({**data, "per_test_results": changed}, historical, version)
 
     def test_missing_executable_preserves_the_denominator_and_rejects_fabricated_runs(self) -> None:
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"FRANKEN_NODE_BIN": root}):

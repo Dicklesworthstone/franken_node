@@ -132,6 +132,12 @@ def input_hashes(claim: dict[str, Any], root: Path) -> dict[str, str]:
         if git_hash.hexdigest() != oid:
             raise ValueError(f"ERP-004 input differs from HEAD: {ref}")
         hashes[ref] = hashlib.sha256(data).hexdigest()
+    if claim.get("runtime_probe") == runtime.API:
+        # Pin the complete tracked inventory, including support modules and
+        # project files. Untracked files must never be executed by the probe.
+        corpus = claim["corpus_root"]
+        files = runtime.corpus_files(corpus, root)
+        hashes[corpus] = runtime.inventory_digest(input_hashes({"inputs": files}, root))
     return hashes
 
 
@@ -379,9 +385,14 @@ def _claim_command(claim: dict[str, Any], *, root: Path | None = None) -> tuple[
     kind = claim.get("evidence_kind")
     probe = runtime.PROBES.get(procedure_ref)
     if claim.get("runtime_probe") != probe or (probe and (
-        kind != "structural" or "scripts/lib/reproduction_runtime.py" not in claim.get("inputs", [])
+        kind is None or "scripts/lib/reproduction_runtime.py" not in claim.get("inputs", [])
     )):
         raise ValueError(f"missing or incompatible runtime probe for {procedure_ref}")
+    if probe == runtime.API and (
+        claim.get("corpus_root") != "crates/franken-node/tests/fixtures/compat_corpus"
+        or not re.fullmatch(r"compat-corpus-v3-[a-f0-9]{32}", str(claim.get("corpus_version")))
+    ):
+        raise ValueError("missing full project corpus or version")
     command = [sys.executable, str(resolved), "--json"]
     if kind is not None:
         contract = PROCEDURES.get(procedure_ref)
@@ -709,7 +720,10 @@ def assess_runtime(
     campaign = dict(claim["campaign"], revision=_revision(root),
                     engine_revision=_revision(root.parent / "franken_engine"))
     observation = read_output(raw)
-    measurement = runtime.assess(observation, claim["runtime_probe"], campaign, started, duration)
+    if claim["runtime_probe"] == runtime.API:
+        measurement = runtime.assess_api(observation, claim, campaign, started, duration, root)
+    else:
+        measurement = runtime.assess(observation, claim["runtime_probe"], campaign, started, duration)
     context = {k: v for k, v in observation.items() if k != "stages"}
     measurement["stage_sha256"] = {
         row["stage"]: hashlib.sha256(json.dumps(
@@ -718,7 +732,9 @@ def assess_runtime(
         for row in observation["stages"]
     }
     result = dict(structural, runtime_measurement=measurement, runtime_sha256=hashlib.sha256(raw).hexdigest())
-    if result["procedure_result"] == "pass":
+    if measurement["result_kind"] == "error":
+        result.update(result_kind="error", detail="runtime producer failed: " + ", ".join(measurement["failures"]))
+    elif result["procedure_result"] == "pass":
         kind = measurement["result_kind"]
         result.update(result_kind=kind, detail={
             "pass": "structural and installed checks passed on the pinned candidate",
@@ -779,9 +795,15 @@ def verify_claim(
         payload = read_output(completed.stdout)
         derived = assess_output(claim, payload, completed.returncode, result["started_at"], _utc_now_iso(), ROOT)
         if "runtime_probe" in claim:
-            observation = runtime.measure(
-                claim["runtime_probe"], result["profile"], result["started_at"], start + timeout_seconds,
-            )
+            if claim["runtime_probe"] == runtime.API:
+                observation = runtime.measure_api(
+                    claim, result["started_at"], start + timeout_seconds, ROOT,
+                    result["inputs_sha256"][claim["corpus_root"]],
+                )
+            else:
+                observation = runtime.measure(
+                    claim["runtime_probe"], result["profile"], result["started_at"], start + timeout_seconds,
+                )
             raw = (json.dumps(observation, sort_keys=True, allow_nan=False) + "\n").encode()
             if destination is not None:
                 with (destination / ARTIFACT_DIR_REL / f"{claim_id}.runtime.json").open("xb") as handle:
