@@ -60,12 +60,31 @@ pub struct CapturedDependencyArtifact {
 /// The runtime dependency identities and artifact metadata from one bounded
 /// topology capture. The hash covers the same manifest/lockfile capture as
 /// the placements, including npm aliases, workspace links and optional peers.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapturedDependencyTrust {
     pub topology_hash: Option<String>,
     pub packages: BTreeMap<String, Vec<CapturedDependencyArtifact>>,
+    // The worker must derive its own topology. This proof survives a local
+    // clone only and never participates in wire identity or equality.
+    #[serde(skip)]
+    recheck: Option<DependencyRecheck>,
 }
+
+#[derive(Debug, Clone)]
+struct DependencyRecheck {
+    inputs: super::module_resolution_graph::RootDependencyInputs,
+    // Both public expectation fields can be edited after preflight.
+    projection_sha256: [u8; 32],
+}
+
+impl PartialEq for CapturedDependencyTrust {
+    fn eq(&self, other: &Self) -> bool {
+        self.topology_hash == other.topology_hash && self.packages == other.packages
+    }
+}
+
+impl Eq for CapturedDependencyTrust {}
 
 const MAX_CAPTURED_TRUST_PLACEMENTS: usize = 81_920;
 const MAX_CAPTURED_TRUST_BYTES: usize = 2 * 1024 * 1024;
@@ -86,14 +105,19 @@ impl CapturedDependencyTrust {
                     integrity: dependency.integrity,
                 });
         }
-        let capture = Self {
+        let mut capture = Self {
             topology_hash: Some(topology.canonical_hash().to_owned()),
             packages: packages
                 .into_iter()
                 .map(|(identity, placements)| (identity, placements.into_iter().collect()))
                 .collect(),
+            recheck: None,
         };
-        capture.validate()?;
+        let bytes = capture.validated_bytes()?;
+        capture.recheck = topology.root_inputs().map(|inputs| DependencyRecheck {
+            inputs: inputs.clone(),
+            projection_sha256: Sha256::digest(bytes).into(),
+        });
         Ok(capture)
     }
 
@@ -109,6 +133,10 @@ impl CapturedDependencyTrust {
     /// Validate imported worker-frame data before using it as an expectation.
     /// Bounds reject the whole capture; no identity or placement is evicted.
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.validated_bytes().map(drop)
+    }
+
+    fn validated_bytes(&self) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(
             self.topology_hash.as_deref().is_none_or(|hash| {
                 hash.strip_prefix("sha256:")
@@ -162,18 +190,27 @@ impl CapturedDependencyTrust {
                 "captured dependency trust exceeds the metadata byte limit"
             );
         }
+        let bytes = serde_json::to_vec(self)?;
         anyhow::ensure!(
-            serde_json::to_vec(self)?.len() <= MAX_CAPTURED_TRUST_BYTES,
+            bytes.len() <= MAX_CAPTURED_TRUST_BYTES,
             "captured dependency trust exceeds the serialized byte limit"
         );
-        Ok(())
+        Ok(bytes)
     }
 
     /// Recheck at dispatch and worker admission, before loading guest source.
     /// A missing/new manifest or changed selected metadata requires a fresh
     /// preflight, even if the captured dependency set happened to be empty.
     pub fn verify_project(&self, project_root: &Path) -> anyhow::Result<()> {
-        self.validate()?;
+        let bytes = self.validated_bytes()?;
+        if let Some(recheck) = &self.recheck
+            && recheck.projection_sha256 == <[u8; 32]>::from(Sha256::digest(bytes))
+            && recheck.inputs.matches(project_root)?
+        {
+            return Ok(());
+        }
+        // A byte change can preserve the semantic topology (e.g. formatting).
+        // Resolve that case, linked projects and all wire imports in full.
         anyhow::ensure!(
             Self::capture(project_root)? == *self,
             "dependency metadata changed after trust preflight; run preflight again against the current project"
@@ -5703,6 +5740,24 @@ mod tests {
         .unwrap();
         let capture = CapturedDependencyTrust::capture(root.path()).unwrap();
         capture.verify_project(root.path()).unwrap();
+        let inputs = &capture.recheck.as_ref().unwrap().inputs;
+        assert!(inputs.matches(root.path()).unwrap());
+        let mut frame = serde_json::to_value(&capture).unwrap();
+        assert_eq!(frame.as_object().unwrap().len(), 2);
+        let worker: CapturedDependencyTrust = serde_json::from_value(frame.clone()).unwrap();
+        assert_eq!(worker, capture);
+        assert!(worker.recheck.is_none());
+        worker.verify_project(root.path()).unwrap();
+        frame["recheck"] = serde_json::json!({});
+        assert!(serde_json::from_value::<CapturedDependencyTrust>(frame).is_err());
+        let mut altered = capture.clone();
+        altered.packages.clear();
+        altered.validate().unwrap();
+        assert!(altered.verify_project(root.path()).is_err());
+        let mut altered = capture.clone();
+        altered.topology_hash = Some(format!("sha256:{}", "0".repeat(64)));
+        altered.validate().unwrap();
+        assert!(altered.verify_project(root.path()).is_err());
         assert!(!capture.packages.contains_key("npm:plugin"));
         let pin = &capture.packages["npm:@acme/plugin"][0];
         assert_eq!(pin.location.as_deref(), Some("node_modules/plugin"));
@@ -5719,7 +5774,103 @@ mod tests {
             serde_json::to_vec(&lockfile("2.0.0")).unwrap(),
         )
         .unwrap();
+        assert!(!inputs.matches(root.path()).unwrap());
         assert!(capture.verify_project(root.path()).is_err());
+        assert!(worker.verify_project(root.path()).is_err());
+    }
+
+    #[test]
+    fn dependency_trust_rechecks_raw_bytes_and_lock_selection() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let manifest = root.path().join("package.json");
+        let lock = r#"{"lockfileVersion":3,"packages":{}}"#;
+        let original = r#"{"name":"web-app","version":"1.0.0"}"#;
+        std::fs::write(&manifest, original)?;
+        assert!(
+            CapturedDependencyTrust::capture(root.path())?
+                .recheck
+                .is_none()
+        );
+        std::fs::write(root.path().join("package-lock.json"), lock)?;
+        let capture = CapturedDependencyTrust::capture(root.path())?;
+        let inputs = &capture.recheck.as_ref().expect("locked root").inputs;
+        assert!(capture.packages.is_empty());
+        assert!(inputs.matches(root.path())?);
+
+        std::fs::write(&manifest, format!("\u{feff}{original}"))?;
+        assert!(!inputs.matches(root.path())?);
+        capture.verify_project(root.path())?;
+        std::fs::write(&manifest, r#"{"name":"web-app","version":"2.0.0"}"#)?;
+        assert!(!inputs.matches(root.path())?);
+        assert!(capture.verify_project(root.path()).is_err());
+        std::fs::write(&manifest, original)?;
+        // A byte-identical preferred lock must still invalidate the shortcut.
+        std::fs::write(root.path().join("npm-shrinkwrap.json"), lock)?;
+        assert!(!inputs.matches(root.path())?);
+        capture.verify_project(root.path())?;
+        std::fs::write(root.path().join("npm-shrinkwrap.json"), "{")?;
+        assert!(capture.verify_project(root.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_trust_rechecks_missing_files_and_negative_probes() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        std::fs::write(root.path().join("package.json"), "{}")?;
+        std::fs::write(root.path().join("package-lock.json"), r#"{"packages":{}}"#)?;
+        let capture = CapturedDependencyTrust::capture(root.path())?;
+        let inputs = &capture.recheck.as_ref().expect("locked root").inputs;
+        let empty = TempDir::new()?;
+        assert!(!inputs.matches(empty.path())?);
+        assert!(capture.verify_project(empty.path()).is_err());
+        std::fs::write(empty.path().join("package-lock.json"), r#"{"packages":{}}"#)?;
+        assert!(capture.verify_project(empty.path()).is_err());
+        for added in ["yarn.lock", "bun.lockb", ".pnp.cjs", "bun.lock"] {
+            let root = TempDir::new()?;
+            std::fs::write(root.path().join("package.json"), "{}")?;
+            std::fs::write(root.path().join("package-lock.json"), r#"{"packages":{}}"#)?;
+            assert!(inputs.matches(root.path())?);
+            std::fs::write(root.path().join(added), "")?;
+            assert!(capture.verify_project(root.path()).is_err(), "{added}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_trust_rebuilds_empty_workspace_selectors_and_local_links() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let manifest = root.path().join("package.json");
+        let lock = root.path().join("package-lock.json");
+        let packages = root.path().join("packages");
+        std::fs::create_dir(&packages)?;
+        std::fs::write(&manifest, r#"{"workspaces":["packages/*"]}"#)?;
+        std::fs::write(&lock, r#"{"lockfileVersion":3,"packages":{}}"#)?;
+        let workspace = CapturedDependencyTrust::capture(root.path())?;
+        assert!(workspace.recheck.is_none());
+        let local = packages.join("plugin");
+        std::fs::create_dir(&local)?;
+        let plugin = local.join("package.json");
+        std::fs::write(&plugin, r#"{"name":"plugin","version":"1.0.0"}"#)?;
+        assert!(workspace.verify_project(root.path()).is_err());
+
+        std::fs::write(
+            &manifest,
+            r#"{"dependencies":{"plugin":"file:packages/plugin"}}"#,
+        )?;
+        std::fs::write(
+            &lock,
+            r#"{"lockfileVersion":3,"packages":{
+                "":{"dependencies":{"plugin":"file:packages/plugin"}},
+                "packages/plugin":{"name":"plugin","version":"1.0.0"},
+                "node_modules/plugin":{"resolved":"packages/plugin","link":true}
+            }}"#,
+        )?;
+        let linked = CapturedDependencyTrust::capture(root.path())?;
+        assert!(linked.recheck.is_none());
+        linked.verify_project(root.path())?;
+        std::fs::write(&plugin, r#"{"name":"plugin","version":"2.0.0"}"#)?;
+        assert!(linked.verify_project(root.path()).is_err());
+        Ok(())
     }
 
     #[test]
@@ -5739,11 +5890,11 @@ mod tests {
     #[test]
     fn dependency_trust_capture_rejects_uncommitted_duplicate_and_oversized_pins() {
         let mut capture = CapturedDependencyTrust {
-            topology_hash: None,
             packages: BTreeMap::from([(
                 "npm:@acme/plugin".to_owned(),
                 vec![artifact_pin("1.0.0", 0xee)],
             )]),
+            ..CapturedDependencyTrust::default()
         };
         assert!(capture.validate().is_err());
         capture.topology_hash = Some(format!("sha256:{}", "a".repeat(64)));

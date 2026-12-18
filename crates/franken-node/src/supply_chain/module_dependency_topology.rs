@@ -227,6 +227,8 @@ pub struct DependencyTopology {
     // Raw capture provenance does not change the semantic topology hash.
     #[serde(skip)]
     lockfile_source: Option<CapturedLockfileSource>,
+    #[serde(skip)]
+    root_inputs: Option<super::RootDependencyInputs>,
 }
 
 #[derive(Debug, Serialize)]
@@ -495,6 +497,7 @@ fn from_parts(
         #[cfg(target_os = "linux")]
         override_authority: details.overrides.clone(),
         lockfile_source: details.lockfile_source.clone(),
+        root_inputs: details.root_inputs.clone(),
         locations,
         forward: forward
             .into_iter()
@@ -534,6 +537,10 @@ fn from_parts(
 }
 
 impl DependencyTopology {
+    pub(crate) fn root_inputs(&self) -> Option<&super::RootDependencyInputs> {
+        self.root_inputs.as_ref()
+    }
+
     pub fn canonical_hash(&self) -> &str {
         &self.canonical_hash
     }

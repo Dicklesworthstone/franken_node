@@ -1816,6 +1816,30 @@ struct CapturedLockfile {
 struct CapturedManifests {
     values: BTreeMap<String, Value>,
     bytes: usize,
+    root_sha256: Option<[u8; 32]>,
+}
+
+/// All filesystem inputs to a locked, single-package topology. Only a
+/// successful local graph build can supply this evidence. No workspace glob
+/// (even one with zero matches) or file dependency may rely on these two files.
+#[derive(Debug, Clone)]
+pub(crate) struct RootDependencyInputs {
+    manifest_sha256: [u8; 32],
+    lockfile: dependency_topology::CapturedLockfileSource,
+}
+
+impl RootDependencyInputs {
+    pub(crate) fn matches(&self, project_root: &Path) -> ModuleResolutionGraphResult<bool> {
+        let directory = MetadataDirectory::open(project_root, Path::new(""))?;
+        let Some(lock) = capture_package_lock(project_root, &directory)? else {
+            return Ok(false);
+        };
+        let manifest = directory.read_manifest()?;
+        Ok(
+            self.manifest_sha256 == <[u8; 32]>::from(Sha256::digest(manifest.as_bytes()))
+                && self.lockfile == lockfile_source(&lock.path, &lock.raw)?,
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1924,6 +1948,13 @@ impl<'a> MetadataDirectory<'a> {
                 path: self.path.join(name),
                 source,
             })
+    }
+
+    fn read_manifest(self) -> ModuleResolutionGraphResult<String> {
+        refuse_unsupported_dependency_authorities(&self)?;
+        let raw = self.read("package.json", MAX_PACKAGE_JSON_BYTES)?;
+        self.verify()?;
+        Ok(raw)
     }
 
     /// Detect a renamed parent or newly introduced lock authority, even
@@ -2094,7 +2125,7 @@ fn build_graph_parts(
 
     let Lockfile {
         pins: lockfile_pins,
-        details,
+        mut details,
     } = read_package_lock(captured_lockfile, captured_manifests.as_mut())?;
     let file_links = if !bun {
         capture_npm_file_manifests(
@@ -2109,6 +2140,19 @@ fn build_graph_parts(
     } else {
         BTreeSet::new()
     };
+    if let [root] = manifests.as_slice()
+        && root.package.workspace_patterns.is_empty()
+        && file_links.is_empty()
+        && details.links.is_empty()
+        && details.local_records.is_empty()
+        && let Some(manifest_sha256) = captured_manifests.as_ref().and_then(|c| c.root_sha256)
+        && let Some(lockfile) = &details.lockfile_source
+    {
+        details.root_inputs = Some(RootDependencyInputs {
+            manifest_sha256,
+            lockfile: lockfile.clone(),
+        });
+    }
     if let Some(captured) = captured_manifests.filter(|_| bun) {
         for manifest in &mut manifests {
             let directory = manifest_directory(&manifest.relative_manifest_path);
@@ -2274,9 +2318,7 @@ fn parse_manifest(
 ) -> ModuleResolutionGraphResult<ParsedManifest> {
     let manifest = project_root.join(directory.relative).join("package.json");
     let manifest_path = manifest.as_path();
-    refuse_unsupported_dependency_authorities(&directory)?;
-    let raw = directory.read("package.json", MAX_PACKAGE_JSON_BYTES)?;
-    directory.verify()?;
+    let raw = directory.read_manifest()?;
     if let Some(captured) = captured.as_mut() {
         captured.bytes = captured.bytes.saturating_add(raw.len());
         enforce_len(
@@ -2342,6 +2384,9 @@ fn parse_manifest(
         dependencies,
     };
     if let Some(captured) = captured {
+        if !workspace && manifest.package.workspace_patterns.is_empty() {
+            captured.root_sha256 = Some(Sha256::digest(raw.as_bytes()).into());
+        }
         captured.values.insert(
             manifest_directory(&manifest.relative_manifest_path).to_owned(),
             value,
@@ -2733,6 +2778,7 @@ struct Lockfile {
 #[derive(Default)]
 struct LockfileDetails {
     lockfile_source: Option<dependency_topology::CapturedLockfileSource>,
+    root_inputs: Option<RootDependencyInputs>,
     links: BTreeMap<String, String>,
     local_records: BTreeMap<String, Value>,
     requirements: BTreeMap<String, Vec<DependencySpec>>,
@@ -3149,6 +3195,22 @@ fn capture_package_lock(
     Ok(captured)
 }
 
+fn lockfile_source(
+    path: &Path,
+    raw: &str,
+) -> ModuleResolutionGraphResult<dependency_topology::CapturedLockfileSource> {
+    Ok(dependency_topology::CapturedLockfileSource {
+        path: path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| ModuleResolutionGraphError::InvalidMetadata {
+                detail: "captured lockfile name is not UTF-8".into(),
+            })?
+            .to_owned(),
+        sha256: format!("sha256:{}", hex::encode(Sha256::digest(raw.as_bytes()))),
+    })
+}
+
 fn read_package_lock(
     captured: Option<CapturedLockfile>,
     captured_manifests: Option<&mut CapturedManifests>,
@@ -3239,16 +3301,7 @@ fn read_package_lock(
         );
     }
     let mut lockfile = Lockfile::default();
-    lockfile.details.lockfile_source = Some(dependency_topology::CapturedLockfileSource {
-        path: lockfile_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| ModuleResolutionGraphError::InvalidMetadata {
-                detail: "captured lockfile name is not UTF-8".into(),
-            })?
-            .to_owned(),
-        sha256: format!("sha256:{}", hex::encode(Sha256::digest(raw.as_bytes()))),
-    });
+    lockfile.details.lockfile_source = Some(lockfile_source(&lockfile_path, &raw)?);
     #[cfg(target_os = "linux")]
     if let Some(manifests) = captured_manifests {
         lockfile.details.overrides =
