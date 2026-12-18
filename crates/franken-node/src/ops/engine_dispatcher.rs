@@ -5375,22 +5375,31 @@ pub fn canonicalize_run_path(path: &Path) -> io::Result<PathBuf> {
 /// `.`/`..`, outside `known_root`, a trailing separator on a non-directory, or
 /// fails inspection.
 fn canonicalize_under_known_canonical_root(path: &Path, known_root: &Path) -> io::Result<PathBuf> {
+    inspect_under_known_canonical_root(path, known_root).map(|(path, _)| path)
+}
+
+/// Return the leaf observation only if this walk inspected every relative
+/// component and none was a symlink. For that case the same observation
+/// establishes both the canonical spelling and the file identity. Never
+/// transfer metadata from a partial walk to the full resolver's result.
+fn inspect_under_known_canonical_root(
+    path: &Path,
+    known_root: &Path,
+) -> io::Result<(PathBuf, Option<std::fs::Metadata>)> {
     if path == known_root {
-        return Ok(known_root.to_path_buf());
+        return Ok((known_root.to_path_buf(), None));
     }
     if let Ok(rel) = path.strip_prefix(known_root) {
         let mut cursor = known_root.to_path_buf();
-        let mut all_plain = true;
-        let mut last_is_dir = true;
+        let mut leaf = None;
         for component in rel.components() {
             let std::path::Component::Normal(segment) = component else {
-                all_plain = false;
-                break;
+                return path.canonicalize().map(|path| (path, None));
             };
             cursor.push(segment);
             match std::fs::symlink_metadata(&cursor) {
                 Ok(meta) if !meta.file_type().is_symlink() => {
-                    last_is_dir = meta.is_dir();
+                    leaf = Some(meta);
                 }
                 Err(error)
                     if matches!(
@@ -5400,17 +5409,16 @@ fn canonicalize_under_known_canonical_root(path: &Path, known_root: &Path) -> io
                 {
                     return Err(error);
                 }
-                _ => {
-                    all_plain = false;
-                    break;
-                }
+                _ => return path.canonicalize().map(|path| (path, None)),
             }
         }
-        if all_plain && (!path_requires_directory_target(path) || last_is_dir) {
-            return Ok(cursor);
+        if !path_requires_directory_target(path)
+            || leaf.as_ref().is_none_or(std::fs::Metadata::is_dir)
+        {
+            return Ok((cursor, leaf));
         }
     }
-    path.canonicalize()
+    path.canonicalize().map(|path| (path, None))
 }
 
 impl RunProjectPaths {
@@ -6355,12 +6363,12 @@ impl RunTrustRequirements {
             );
             let candidate = root.join(relative);
             let canonical_res = if root_is_canonical {
-                canonicalize_under_known_canonical_root(&candidate, root)
+                inspect_under_known_canonical_root(&candidate, root)
             } else {
-                canonicalize_run_path(&candidate)
+                canonicalize_run_path(&candidate).map(|path| (path, None))
             };
             let canonical_candidate = match canonical_res {
-                Ok(path) => Some(path),
+                Ok(observation) => Some(observation),
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -6378,7 +6386,7 @@ impl RunTrustRequirements {
                     !candidate.starts_with(protected)
                         && !canonical_candidate
                             .as_ref()
-                            .is_some_and(|path| path.starts_with(protected)),
+                            .is_some_and(|(path, _)| path.starts_with(protected)),
                     "frozen module graph selects protected operator state: {module_path}"
                 );
             }
@@ -6388,33 +6396,47 @@ impl RunTrustRequirements {
             #[cfg(unix)]
             if !protected_identities.is_empty() {
                 use std::os::unix::fs::MetadataExt;
+                let identity = |path: &Path| -> Result<Option<(u64, u64)>> {
+                    match std::fs::metadata(path) {
+                        Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            Ok(None)
+                        }
+                        Err(error) => {
+                            Err(error).context("failed inspecting captured operator ancestor")
+                        }
+                    }
+                };
                 let distinct_canonical = canonical_candidate
                     .as_ref()
+                    .map(|(path, _)| path)
                     .filter(|path| path.as_path() != candidate.as_path());
+                let plain_leaf = canonical_candidate
+                    .as_ref()
+                    .and_then(|(_, leaf)| leaf.as_ref());
                 for alias in std::iter::once(&candidate).chain(distinct_canonical) {
                     for (depth, ancestor) in alias.ancestors().enumerate() {
                         anyhow::ensure!(
                             depth < 256,
                             "captured operator alias inspection exceeds its depth bound"
                         );
-                        let source = if let Some(cached) = ancestor_metadata_cache.get(ancestor) {
+                        // Always prefer this probe's fresh nonlink identity,
+                        // even when a previous probe visited it as a parent.
+                        // Aliases and missing paths still need a following stat.
+                        let source = if depth == 0 {
+                            match plain_leaf {
+                                Some(metadata) => Some((metadata.dev(), metadata.ino())),
+                                None => identity(ancestor)?,
+                            }
+                        } else if let Some(cached) = ancestor_metadata_cache.get(ancestor) {
                             *cached
                         } else {
-                            let resolved = match std::fs::metadata(ancestor) {
-                                Ok(metadata) => Some((metadata.dev(), metadata.ino())),
-                                Err(error)
-                                    if matches!(
-                                        error.kind(),
-                                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                                    ) =>
-                                {
-                                    None
-                                }
-                                Err(error) => {
-                                    return Err(error)
-                                        .context("failed inspecting captured operator ancestor");
-                                }
-                            };
+                            let resolved = identity(ancestor)?;
                             ancestor_metadata_cache.insert(ancestor.to_path_buf(), resolved);
                             resolved
                         };
@@ -36271,6 +36293,16 @@ exec "$2" pinned-worker-image"#,
         let file = sub.join("app.js");
         std::fs::write(&file, "console.log(1);\n").unwrap();
 
+        let (_, root_observation) =
+            super::inspect_under_known_canonical_root(&root, &root).unwrap();
+        assert!(root_observation.is_none());
+        let (resolved, observed) = super::inspect_under_known_canonical_root(&file, &root).unwrap();
+        assert_eq!(resolved, file);
+        assert!(observed.unwrap().is_file());
+        let (_, outside) =
+            super::inspect_under_known_canonical_root(&file, &root.join("other")).unwrap();
+        assert!(outside.is_none());
+
         // Exact root and plain relative paths match canonicalize().
         assert_eq!(
             super::canonicalize_under_known_canonical_root(&root, &root).unwrap(),
@@ -36304,6 +36336,17 @@ exec "$2" pinned-worker-image"#,
         {
             let link = root.join("link_app.js");
             std::os::unix::fs::symlink(&file, &link).unwrap();
+            let (resolved, observed) =
+                super::inspect_under_known_canonical_root(&link, &root).unwrap();
+            assert_eq!(resolved, file);
+            assert!(observed.is_none());
+            let linked_parent = root.join("linked-parent");
+            std::os::unix::fs::symlink(&sub, &linked_parent).unwrap();
+            let (resolved, observed) =
+                super::inspect_under_known_canonical_root(&linked_parent.join("app.js"), &root)
+                    .unwrap();
+            assert_eq!(resolved, file);
+            assert!(observed.is_none());
             assert_eq!(
                 super::canonicalize_under_known_canonical_root(&link, &root).unwrap(),
                 file
@@ -36396,6 +36439,27 @@ exec "$2" pinned-worker-image"#,
                 )
                 .is_err()
             );
+
+            // An earlier observation in the same batch must never override a
+            // newer leaf identity. Replace a previously allowed name between
+            // iterator steps, including after a negative lookup.
+            for name in ["src/index.js", "src/missing.js"] {
+                let probes = std::iter::once(name).chain(std::iter::once_with(|| {
+                    if name == "src/index.js" {
+                        std::fs::rename(root.join(name), app_dir.join("original.js")).unwrap();
+                    }
+                    std::fs::hard_link(&protected_file, root.join(name)).unwrap();
+                    name
+                }));
+                let error = req
+                    .verify_operator_module_paths_under_canonical_root(&root, probes)
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("aliases protected operator state")
+                );
+            }
         }
     }
 
