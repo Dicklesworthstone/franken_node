@@ -128,7 +128,8 @@ pub(crate) fn registry_publish_signing_key_required_error(package_path: &Path) -
     )
 }
 
-/// Build context extracted from actual environment for provenance metadata.
+/// Environment-derived examples are only used by test registries.
+#[cfg(test)]
 pub(crate) struct BuildContext {
     pub(crate) vcs_commit_sha: Option<String>,
     pub(crate) source_repository_url: Option<String>,
@@ -136,6 +137,7 @@ pub(crate) struct BuildContext {
     pub(crate) builder_identity: Option<String>,
 }
 
+#[cfg(test)]
 impl BuildContext {
     /// Detect build context from environment variables and git state.
     ///
@@ -199,28 +201,26 @@ impl BuildContext {
         .ok()
         .and_then(trim_nonempty)
     }
+}
 
-    pub(crate) fn strip_repository_url_credentials(raw: &str) -> String {
-        let Some(scheme_end) = raw.find("://") else {
-            return raw.to_string();
-        };
-        let scheme = &raw[..scheme_end];
-        let scheme_lower = scheme.to_ascii_lowercase();
-        let after_scheme = &raw[scheme_end + 3..];
-        let Some(at_pos) = after_scheme.find('@') else {
-            return raw.to_string();
-        };
-        let userinfo = &after_scheme[..at_pos];
-        let rest = &after_scheme[at_pos + 1..];
-        let should_strip =
-            matches!(scheme_lower.as_str(), "http" | "https") || userinfo.contains(':');
-        if should_strip {
-            format!("{scheme}://{rest}")
-        } else {
-            raw.to_string()
-        }
+pub(crate) fn strip_repository_url_credentials(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    // Neither URL credentials nor query tokens belong in a public manifest.
+    let location = rest.split(['?', '#']).next().unwrap_or_default();
+    let authority = location.split('/').next().unwrap_or_default();
+    if let Some((userinfo, host)) = authority.rsplit_once('@')
+        && (matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+            || userinfo.contains(':'))
+    {
+        return format!("{scheme}://{host}{}", &location[authority.len()..]);
     }
+    format!("{scheme}://{location}")
+}
 
+#[cfg(test)]
+impl BuildContext {
     pub(crate) fn detect_repository_url_with_env<F>(get_env: &F) -> Option<String>
     where
         F: Fn(&str) -> Option<String>,
@@ -233,15 +233,15 @@ impl BuildContext {
         }
         // GitLab CI
         if let Some(url) = get_env("CI_REPOSITORY_URL") {
-            return Some(Self::strip_repository_url_credentials(&url));
+            return Some(strip_repository_url_credentials(&url));
         }
         // CircleCI
         if let Some(url) = get_env("CIRCLE_REPOSITORY_URL") {
-            return Some(Self::strip_repository_url_credentials(&url));
+            return Some(strip_repository_url_credentials(&url));
         }
         // Azure Pipelines
         if let Some(url) = get_env("BUILD_REPOSITORY_URI") {
-            return Some(Self::strip_repository_url_credentials(&url));
+            return Some(strip_repository_url_credentials(&url));
         }
         // Try local git (bounded by timeout to avoid hanging)
         run_command_capture_stdout(
@@ -252,7 +252,7 @@ impl BuildContext {
         )
         .ok()
         .and_then(trim_nonempty)
-        .map(|s| Self::strip_repository_url_credentials(&s))
+        .map(|s| strip_repository_url_credentials(&s))
     }
 
     pub(crate) fn detect_build_system_with_env<F>(get_env: &F) -> String
@@ -319,10 +319,12 @@ impl BuildContext {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn provenance_commit_prefix(digest: &str) -> String {
     digest.chars().take(12).collect()
 }
 
+#[cfg(test)]
 pub(crate) fn build_registry_seed_request(
     name: &str,
     description: &str,
@@ -330,29 +332,9 @@ pub(crate) fn build_registry_seed_request(
     version: &str,
     tags: &[&str],
     signing_key: &ed25519_dalek::SigningKey,
+    builder_key: &ed25519_dalek::SigningKey,
 ) -> Result<RegistrationRequest> {
-    build_registry_seed_request_with_config(
-        name,
-        description,
-        publisher_id,
-        version,
-        tags,
-        signing_key,
-        None,
-    )
-}
-
-pub(crate) fn build_registry_seed_request_with_config(
-    name: &str,
-    description: &str,
-    publisher_id: &str,
-    version: &str,
-    tags: &[&str],
-    signing_key: &ed25519_dalek::SigningKey,
-    config_builder_identity: Option<&str>,
-) -> Result<RegistrationRequest> {
-    // Detect real build context from environment and git state
-    let build_context = BuildContext::detect(config_builder_identity);
+    let build_context = BuildContext::detect(None);
 
     // Length-prefixed encoding prevents delimiter-collision ambiguity.
     let attestation_hash = {
@@ -415,6 +397,9 @@ pub(crate) fn build_registry_seed_request_with_config(
         .clone()
         .unwrap_or_else(|| publisher_id.to_string());
 
+    let builder_id =
+        supply_chain::artifact_signing::KeyId::from_verifying_key(&builder_key.verifying_key())
+            .to_string();
     let mut provenance = supply_chain::provenance::ProvenanceAttestation {
         schema_version: "1.0".to_string(),
         source_repository_url,
@@ -441,7 +426,7 @@ pub(crate) fn build_registry_seed_request_with_config(
             },
             supply_chain::provenance::AttestationLink {
                 role: supply_chain::provenance::ChainLinkRole::BuildSystem,
-                signer_id: key_id_string.clone(),
+                signer_id: builder_id.clone(),
                 signer_version: version.to_string(),
                 signature: String::new(),
                 signed_payload_hash: attestation_hash,
@@ -452,7 +437,10 @@ pub(crate) fn build_registry_seed_request_with_config(
         ],
         custom_claims: std::collections::BTreeMap::new(),
     };
-    let provenance_signing_keys = provenance_link_signing_keys(&provenance.links, signing_key);
+    let provenance_signing_keys = BTreeMap::from([
+        (key_id_string, signing_key.clone()),
+        (builder_id, builder_key.clone()),
+    ]);
     supply_chain::provenance::sign_links_in_place(&mut provenance, &provenance_signing_keys)
         .map_err(|e| anyhow::anyhow!("failed signing registry seed provenance links: {e}"))?;
 
@@ -474,11 +462,13 @@ pub(crate) fn build_registry_seed_request_with_config(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn generate_registry_seed_signing_key() -> ed25519_dalek::SigningKey {
     let mut rng = rand::rngs::OsRng;
     ed25519_dalek::SigningKey::generate(&mut rng)
 }
 
+#[cfg(test)]
 pub(crate) fn provenance_link_signing_keys(
     links: &[supply_chain::provenance::AttestationLink],
     signing_key: &ed25519_dalek::SigningKey,
@@ -495,6 +485,7 @@ pub(crate) fn provenance_link_signing_keys(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn registry_cli_provenance_policy_for_keys(
     verifying_keys: impl IntoIterator<Item = ed25519_dalek::VerifyingKey>,
 ) -> supply_chain::provenance::VerificationPolicy {
@@ -533,11 +524,49 @@ pub(crate) fn registry_cli_admission_kernel(
     }
 }
 
+/// Only used for a freshly signed local request. Never fall back to this
+/// policy from a failed build or external registry admission.
+fn local_publication_registry(
+    request: &RegistrationRequest,
+    publisher: &ed25519_dalek::VerifyingKey,
+) -> Result<SignedExtensionRegistry> {
+    let provenance = &request.provenance;
+    anyhow::ensure!(
+        !provenance.source_repository_url.trim().is_empty()
+            && matches!(provenance.vcs_commit_sha.len(), 40 | 64)
+            && provenance.vcs_commit_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && matches!(
+                provenance.custom_claims.get("source_dirty").map(String::as_str),
+                Some("true" | "false")
+            ),
+        "registry publish requires a Git origin, full commit SHA and working tree status"
+    );
+    anyhow::ensure!(
+        provenance.slsa_level_claim == 0
+            && provenance.links.len() == 1
+            && provenance.links[0].role == supply_chain::provenance::ChainLinkRole::Publisher
+            && provenance.links[0].signer_id == request.signature.key_id
+            && provenance.custom_claims.contains_key("operator_provenance_signature"),
+        "local publication requires exactly one publisher role and no build claim"
+    );
+    let mut policy = supply_chain::registry_artifact::publisher_provenance_policy(publisher);
+    // Keep the publication window tighter than historical readback.
+    policy.max_attestation_age_secs = 24 * 60 * 60;
+    let mut keys = supply_chain::artifact_signing::KeyRing::new();
+    keys.add_key(*publisher);
+    Ok(SignedExtensionRegistry::new(
+        supply_chain::extension_registry::RegistryConfig::default(),
+        registry_cli_admission_kernel(keys, policy),
+    ))
+}
+
+#[cfg(test)]
 pub(crate) fn registry_cli_registry() -> Result<SignedExtensionRegistry> {
     let mut key_ring = supply_chain::artifact_signing::KeyRing::new();
     let acme_seed_key = generate_registry_seed_signing_key();
     let beta_seed_key = generate_registry_seed_signing_key();
     let gamma_seed_key = generate_registry_seed_signing_key();
+    let builder_key = generate_registry_seed_signing_key();
     for verifying_key in [
         acme_seed_key.verifying_key(),
         beta_seed_key.verifying_key(),
@@ -550,6 +579,7 @@ pub(crate) fn registry_cli_registry() -> Result<SignedExtensionRegistry> {
         acme_seed_key.verifying_key(),
         beta_seed_key.verifying_key(),
         gamma_seed_key.verifying_key(),
+        builder_key.verifying_key(),
     ]);
     let admission_kernel = registry_cli_admission_kernel(key_ring, provenance_policy);
 
@@ -570,6 +600,7 @@ pub(crate) fn registry_cli_registry() -> Result<SignedExtensionRegistry> {
             "1.4.0",
             &["auth", "security", "policy"],
             &acme_seed_key,
+            &builder_key,
         )?,
         build_registry_seed_request(
             "telemetry-bridge",
@@ -578,6 +609,7 @@ pub(crate) fn registry_cli_registry() -> Result<SignedExtensionRegistry> {
             "2.1.3",
             &["telemetry", "metrics", "export"],
             &beta_seed_key,
+            &builder_key,
         )?,
         build_registry_seed_request(
             "sandbox-runner",
@@ -586,6 +618,7 @@ pub(crate) fn registry_cli_registry() -> Result<SignedExtensionRegistry> {
             "0.9.2",
             &["runtime", "sandbox", "worker"],
             &gamma_seed_key,
+            &builder_key,
         )?,
     ];
 
@@ -829,6 +862,18 @@ pub(crate) fn persist_local_registry_artifact(
         extension: published.clone(),
     };
 
+    // Authenticate the exact bytes and the outer operator signature before
+    // writing either file. A bad publication must not occupy a lineage slot.
+    let identity = supply_chain::registry_artifact::verify_artifact_bytes(
+        &manifest,
+        package_bytes,
+        Some(verifying_key),
+    )
+    .map_err(|error| anyhow::anyhow!("invalid registry publication: {}", error.detail))?;
+    anyhow::ensure!(
+        identity.publisher_provenance_sha256.is_some(),
+        "local publication lacks authenticated publisher provenance"
+    );
     write_bytes_atomically(&artifact_path, package_bytes)?;
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .context("failed serializing local registry artifact manifest")?;
@@ -1138,21 +1183,6 @@ pub(crate) struct RegistryPublishProvenanceContext {
     pub(crate) build_timestamp_epoch: u64,
 }
 
-impl RegistryPublishProvenanceContext {
-    pub(crate) fn slsa_level_claim(&self) -> u8 {
-        match (
-            self.git.source_repository_url.as_deref(),
-            self.git.vcs_commit_sha.as_deref(),
-            self.git.source_dirty,
-        ) {
-            // Local publish can prove source metadata plus a signed build, but
-            // it cannot mint an independent source-vcs attestation chain.
-            (Some(_), Some(_), Some(_)) => 2,
-            _ => 0,
-        }
-    }
-}
-
 pub(crate) fn trim_nonempty(raw: impl AsRef<str>) -> Option<String> {
     let trimmed = raw.as_ref().trim();
     if trimmed.is_empty() {
@@ -1394,7 +1424,7 @@ pub(crate) fn collect_git_provenance_context(workspace: &Path) -> GitProvenanceC
     let source_repository_url =
         match run_git_capture_stdout(workspace, &["remote", "get-url", "origin"]) {
             Ok(value) => {
-                trim_nonempty(value).map(|url| BuildContext::strip_repository_url_credentials(&url))
+                trim_nonempty(value).map(|url| strip_repository_url_credentials(&url))
             }
             Err(error) => {
                 tracing::warn!(
@@ -1433,7 +1463,7 @@ pub(crate) fn collect_git_provenance_context(workspace: &Path) -> GitProvenanceC
     if source_repository_url.is_none() || vcs_commit_sha.is_none() || source_dirty.is_none() {
         tracing::warn!(
             workspace = %workspace.display(),
-            "registry publish provenance degraded: incomplete git metadata reduced SLSA claim to 0"
+            "registry publish requires a Git origin, commit and working tree status"
         );
     }
 
@@ -1463,9 +1493,8 @@ pub(crate) fn build_registry_publish_links(
     signer_version: &str,
     content_hash: &str,
     build_timestamp_epoch: u64,
-    slsa_level_claim: u8,
 ) -> Vec<supply_chain::provenance::AttestationLink> {
-    let mut links = vec![supply_chain::provenance::AttestationLink {
+    vec![supply_chain::provenance::AttestationLink {
         role: supply_chain::provenance::ChainLinkRole::Publisher,
         signer_id: operator_key_id.to_string(),
         signer_version: signer_version.to_string(),
@@ -1474,35 +1503,7 @@ pub(crate) fn build_registry_publish_links(
         issued_at_epoch: build_timestamp_epoch,
         expires_at_epoch: build_timestamp_epoch.saturating_add(86_400),
         revoked: false,
-    }];
-
-    if slsa_level_claim >= 2 {
-        links.push(supply_chain::provenance::AttestationLink {
-            role: supply_chain::provenance::ChainLinkRole::BuildSystem,
-            signer_id: operator_key_id.to_string(),
-            signer_version: signer_version.to_string(),
-            signature: String::new(),
-            signed_payload_hash: content_hash.to_string(),
-            issued_at_epoch: build_timestamp_epoch,
-            expires_at_epoch: build_timestamp_epoch.saturating_add(86_400),
-            revoked: false,
-        });
-    }
-
-    if slsa_level_claim >= 3 {
-        links.push(supply_chain::provenance::AttestationLink {
-            role: supply_chain::provenance::ChainLinkRole::SourceVcs,
-            signer_id: operator_key_id.to_string(),
-            signer_version: signer_version.to_string(),
-            signature: String::new(),
-            signed_payload_hash: content_hash.to_string(),
-            issued_at_epoch: build_timestamp_epoch,
-            expires_at_epoch: build_timestamp_epoch.saturating_add(86_400),
-            revoked: false,
-        });
-    }
-
-    links
+    }]
 }
 
 pub(crate) fn build_registry_publish_request(
@@ -1570,7 +1571,6 @@ pub(crate) fn build_registry_publish_request_with_context(
         &signing_material.signing_key.verifying_key(),
     );
     let key_id_string = key_id.to_string();
-    let slsa_level_claim = provenance_context.slsa_level_claim();
     let builder_version = env!("CARGO_PKG_VERSION").to_string();
     let RegistryPublishProvenanceContext {
         git:
@@ -1636,14 +1636,15 @@ pub(crate) fn build_registry_publish_request_with_context(
         reproducibility_hash: content_hash.to_string(),
         input_hash: content_hash.to_string(),
         output_hash: content_hash.to_string(),
-        slsa_level_claim,
+        // Git metadata describes a checkout. Only a separate, authenticated
+        // platform statement can supply build evidence.
+        slsa_level_claim: 0,
         envelope_format: supply_chain::provenance::AttestationEnvelopeFormat::FrankenNodeEnvelopeV1,
         links: build_registry_publish_links(
             &key_id_string,
             &builder_version,
             content_hash,
             build_timestamp_epoch,
-            slsa_level_claim,
         ),
         custom_claims,
     };
@@ -1658,7 +1659,7 @@ pub(crate) fn build_registry_publish_request_with_context(
         hex::encode(provenance_signature),
     );
     let provenance_signing_keys =
-        provenance_link_signing_keys(&provenance.links, &signing_material.signing_key);
+        BTreeMap::from([(key_id_string.clone(), signing_material.signing_key.clone())]);
     supply_chain::provenance::sign_links_in_place(&mut provenance, &provenance_signing_keys)
         .map_err(|e| anyhow::anyhow!("failed signing registry publish provenance links: {e}"))?;
 
@@ -1742,6 +1743,7 @@ pub(crate) fn extension_matches_query(extension: &SignedExtension, query: &str) 
             .any(|tag| tag.to_ascii_lowercase().contains(&needle))
 }
 
+#[cfg(test)]
 pub(crate) fn search_registry_entries<'a>(
     registry: &'a SignedExtensionRegistry,
     query: &str,
@@ -1763,22 +1765,6 @@ pub(crate) fn search_registry_entries<'a>(
             .then_with(|| left.1.extension_id.cmp(&right.1.extension_id))
     });
     results
-}
-
-pub(crate) fn baseline_registry_search_rows(
-    rows: Vec<(u8, &SignedExtension)>,
-) -> Vec<RegistrySearchDisplayRow> {
-    rows.into_iter()
-        .map(|(assurance, extension)| RegistrySearchDisplayRow {
-            assurance,
-            extension_id: extension.extension_id.clone(),
-            name: extension.name.clone(),
-            publisher: extension.publisher_id.clone(),
-            status: extension.status.label().to_string(),
-            artifact_path: "-".to_string(),
-            integrity_status: "seed-only".to_string(),
-        })
-        .collect()
 }
 
 pub(crate) fn render_registry_search_results(
@@ -1943,8 +1929,8 @@ pub(crate) fn handle_registry_publish(args: &cli::RegistryPublishArgs) -> Result
     let signing_key_source = signing_material.source;
     let signing_key_path = signing_material.path.display().to_string();
 
-    let mut registry = registry_cli_registry()?;
-    registry.register_publisher_key(signing_material.signing_key.verifying_key());
+    let mut registry =
+        local_publication_registry(&request, &signing_material.signing_key.verifying_key())?;
     let publish_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(u64::MAX, |duration| duration.as_secs()); // Fail-closed: very far future = fail expiry checks
@@ -2054,24 +2040,7 @@ pub(crate) fn handle_registry_search(args: &cli::RegistrySearchArgs) -> Result<(
     let project_root = std::env::current_dir()
         .context("failed resolving current directory for registry search")?;
     let min_assurance = parse_min_assurance(args.min_assurance)?;
-    let registry = registry_cli_registry()?;
-    let mut rows = baseline_registry_search_rows(search_registry_entries(
-        &registry,
-        &args.query,
-        min_assurance,
-    ));
-    rows.extend(local_registry_search_rows(
-        &project_root,
-        &args.query,
-        min_assurance,
-    )?);
-    rows.sort_by(|left, right| {
-        right
-            .assurance
-            .cmp(&left.assurance)
-            .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.extension_id.cmp(&right.extension_id))
-    });
+    let rows = local_registry_search_rows(&project_root, &args.query, min_assurance)?;
     let report = RegistrySearchCliReport {
         schema_version: REGISTRY_SEARCH_CLI_SCHEMA_VERSION,
         command: "registry.search",
@@ -2310,6 +2279,7 @@ mod registry_command_tests {
             "1.0.0",
             &["registry"],
             &signing_key,
+            &generate_registry_seed_signing_key(),
         )
         .expect("request");
         request.provenance.slsa_level_claim = 1;
@@ -2492,16 +2462,13 @@ mod registry_command_tests {
             request.provenance.vcs_commit_sha,
             "aabbccddeeff00112233445566778899aabbccdd"
         );
-        assert_eq!(request.provenance.slsa_level_claim, 2);
-        assert_eq!(request.provenance.links.len(), 2);
+        assert_eq!(request.provenance.slsa_level_claim, 0);
+        assert_eq!(request.provenance.links.len(), 1);
         assert_eq!(
             request.provenance.links[0].role,
             supply_chain::provenance::ChainLinkRole::Publisher
         );
-        assert_eq!(
-            request.provenance.links[1].role,
-            supply_chain::provenance::ChainLinkRole::BuildSystem
-        );
+        assert_eq!(request.provenance.links[0].signer_id, request.signature.key_id);
         assert_eq!(
             request.provenance.custom_claims.get("source_dirty"),
             Some(&"false".to_string())
@@ -2605,8 +2572,9 @@ mod registry_command_tests {
         )
         .expect("publish request");
 
-        let mut registry = registry_cli_registry().expect("registry");
-        registry.register_publisher_key(signing_material.signing_key.verifying_key());
+        let mut registry =
+            local_publication_registry(&request, &signing_material.signing_key.verifying_key())
+                .expect("local registry");
         let result = registry.register(request.clone(), "trace-registry-test", now_unix_secs());
         assert!(
             result.success,
@@ -3043,13 +3011,13 @@ mod build_context_tests {
     fn build_context_strips_credentials_from_http_repository_urls() {
         let raw = "https://token:secret@github.com/test-org/test-repo.git";
         assert_eq!(
-            BuildContext::strip_repository_url_credentials(raw),
+            strip_repository_url_credentials(raw),
             "https://github.com/test-org/test-repo.git"
         );
 
         let raw = "https://token@github.com/test-org/test-repo";
         assert_eq!(
-            BuildContext::strip_repository_url_credentials(raw),
+            strip_repository_url_credentials(raw),
             "https://github.com/test-org/test-repo"
         );
     }
@@ -3058,13 +3026,13 @@ mod build_context_tests {
     fn build_context_preserves_ssh_style_urls_without_passwords() {
         let ssh_url = "ssh://git@github.com/test-org/test-repo.git";
         assert_eq!(
-            BuildContext::strip_repository_url_credentials(ssh_url),
+            strip_repository_url_credentials(ssh_url),
             ssh_url
         );
 
         let scp_style = "git@github.com:test-org/test-repo.git";
         assert_eq!(
-            BuildContext::strip_repository_url_credentials(scp_style),
+            strip_repository_url_credentials(scp_style),
             scp_style
         );
     }
@@ -3073,7 +3041,7 @@ mod build_context_tests {
     fn build_context_strips_credentials_from_ssh_urls_with_passwords() {
         let ssh_url = "ssh://user:pass@host.internal/repo.git";
         assert_eq!(
-            BuildContext::strip_repository_url_credentials(ssh_url),
+            strip_repository_url_credentials(ssh_url),
             "ssh://host.internal/repo.git"
         );
     }

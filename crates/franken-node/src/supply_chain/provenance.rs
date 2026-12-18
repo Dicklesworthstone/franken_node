@@ -351,7 +351,7 @@ pub fn verify_attestation_chain(
     }
 
     let level = if input_capacity_valid {
-        derive_level(attestation, &issues)
+        derive_level(attestation, policy, &issues)
     } else {
         ProvenanceLevel::Level0Unsigned
     };
@@ -857,14 +857,30 @@ fn validate_links(
     }
 }
 
-fn derive_level(attestation: &ProvenanceAttestation, issues: &[ChainIssue]) -> ProvenanceLevel {
+// Internal chain strength only. A second trusted key is necessary for an
+// independent role, but cannot demonstrate that a hosted build took place.
+fn derive_level(
+    attestation: &ProvenanceAttestation,
+    policy: &VerificationPolicy,
+    issues: &[ChainIssue],
+) -> ProvenanceLevel {
+    let signer_key = |role| {
+        role_signer_id(attestation, role).and_then(|id| policy.trusted_signer_keys.get(id))
+    };
+    let distinct = |left, right| {
+        signer_key(left)
+            .zip(signer_key(right))
+            .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+    };
     let publisher_ok = role_is_clean(attestation, issues, ChainLinkRole::Publisher);
     let build_ok = role_is_clean(attestation, issues, ChainLinkRole::BuildSystem)
+        && distinct(ChainLinkRole::Publisher, ChainLinkRole::BuildSystem)
         && !attestation.reproducibility_hash.trim().is_empty()
         && attestation.slsa_level_claim >= 2;
     let source_ok = role_is_clean(attestation, issues, ChainLinkRole::SourceVcs)
         && !attestation.vcs_commit_sha.trim().is_empty()
-        && source_vcs_signer_is_independent(attestation)
+        && distinct(ChainLinkRole::Publisher, ChainLinkRole::SourceVcs)
+        && distinct(ChainLinkRole::BuildSystem, ChainLinkRole::SourceVcs)
         && attestation.slsa_level_claim >= 3;
 
     if publisher_ok && build_ok && source_ok {
@@ -885,17 +901,6 @@ fn claimed_provenance_level(attestation: &ProvenanceAttestation) -> ProvenanceLe
         2 => ProvenanceLevel::Level2SignedReproducible,
         _ => ProvenanceLevel::Level3IndependentReproduced,
     }
-}
-
-fn source_vcs_signer_is_independent(attestation: &ProvenanceAttestation) -> bool {
-    let Some(source_signer) = role_signer_id(attestation, ChainLinkRole::SourceVcs) else {
-        return false;
-    };
-
-    [ChainLinkRole::Publisher, ChainLinkRole::BuildSystem]
-        .into_iter()
-        .filter_map(|role| role_signer_id(attestation, role))
-        .all(|signer| signer != source_signer)
 }
 
 fn role_signer_id(attestation: &ProvenanceAttestation, role: ChainLinkRole) -> Option<&str> {
@@ -1520,6 +1525,25 @@ mod tests {
             issue.code == VerificationErrorCode::AttestationMissingField
                 && issue.message.contains("vcs_commit_sha")
         }));
+    }
+
+    #[test]
+    fn publisher_key_under_a_builder_alias_cannot_satisfy_a_build_minimum() {
+        let mut attestation = base_attestation();
+        let mut policy = production_policy_for(&attestation);
+        let publisher = test_signing_key_for(&attestation.links[0].signer_id);
+        let builder = attestation.links[1].signer_id.clone();
+        let mut keys = signing_keys_for(&attestation);
+        policy.add_trusted_signer_key(&builder, &publisher.verifying_key());
+        keys.insert(builder, publisher);
+        sign_links_in_place_with_keys(&mut attestation, &keys).unwrap();
+        let report = verify_attestation_chain(&attestation, &policy, 1_700_000_400, "alias");
+        assert_eq!(report.provenance_level, ProvenanceLevel::Level1PublisherSigned);
+        assert!(!report.chain_valid);
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].code, VerificationErrorCode::LevelInsufficient);
+        policy.min_level = ProvenanceLevel::Level1PublisherSigned;
+        assert!(verify_attestation_chain(&attestation, &policy, 1_700_000_400, "local").chain_valid);
     }
 
     #[test]
