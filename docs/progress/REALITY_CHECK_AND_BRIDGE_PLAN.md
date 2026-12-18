@@ -4,7 +4,7 @@
 
 **Keep release qualification red.** A developer can run a small native application, revoke its admission, capture a denial and verify the resulting signed bundle. Default permissions still prevent most of the selected project workloads from producing their expected files. Two incident decisions need immediate attention. The production counterfactual reported a change when the operator selected the **same policy**. Safe-mode diagnostics labeled an unavailable recovery command as validated. Start R.121 and R.106 in parallel. The [fourth revision](#fourth-revision--check-what-survives-a-failed-command) adds a third decision. Before advising a retry, establish which effects have already happened.
 
-**Zero of seven outcomes has release-qualified evidence on this cut.** The seven are the union of [charter §5](../PRODUCT_CHARTER.md) and [program §13](../plans/PLAN_TO_CREATE_FRANKEN_NODE.md). An unmeasured improvement remains unknown. Only the narrow successful paths below merit a working label. The December 12 entry and earlier entries describe other versions.
+**Zero of seven outcomes has release-qualified evidence on this cut.** The seven are the union of [charter §5](../PRODUCT_CHARTER.md) and [program §13](../plans/PLAN_TO_CREATE_FRANKEN_NODE.md). An unmeasured improvement remains unknown. Only the narrow successful paths below merit a working label. The December 12 entry and earlier entries describe other versions. The [second review](#second-review-of-the-fourth-revision-at-2367c7b8c) found eight completed runs that passed original-policy replay but received an incorrect exact denial when the production model evaluated the unchanged profile.
 
 ### Versions and scope
 
@@ -325,7 +325,7 @@ The review passes checked overlap with existing work, prerequisites, coverage ag
 
 These are different refusal boundaries. An empty ledger cannot stand in for every failed run. When both the top-level failure and the nested dispatch contain the same ledger, count that chain only once.
 
-**Six fresh captures.** Use a new project for each combination of strict or balanced with direct append, append then throw, and append then denied neighbor. Before running, retain the project's receipt public key outside the guest. Add `--capture-replay` to the exact-grant run above. Use `incident capture --from-run ID --json`, `incident bundle --id INCIDENT --verify --json` and `incident counterfactual --bundle FILE --trusted-public-key PUB --model production --policy PROFILE --json` for both target profiles. All six captures reported authenticated origin and source on bundle verification. No independent signer or SDK verification was performed here.
+**Six fresh captures.** Use a new project for each combination of strict or balanced with direct append, append then throw, and append then denied neighbor. Before running, retain the project's receipt public key outside the guest. Add `--capture-replay` to the exact-grant run above. Use `incident capture --from-run ID --json`, `incident bundle --id INCIDENT --verify --json` and `incident counterfactual --bundle FILE --trusted-public-key PUB --model production --policy PROFILE --json` for both target profiles. All six captures reported authenticated origin and source on bundle verification. The first review used the product CLI alone. The second review below revisited these exact six bundles with the standalone reader.
 
 All six unchanged-profile and six swapped-profile results called the first write an exact denial despite the admitted effect. The four comparisons of the two-output guest retained the second denial as `path_assumed` after the first divergence. The delta list alone omitted that later event. The matched fresh executions with the grant kept the first append under both policies. Check the full outcome sequence. All twelve results concern the earlier local artifact, with no conclusion about a fresh build of this revision.
 
@@ -334,6 +334,41 @@ All six unchanged-profile and six swapped-profile results called the first write
 **Evidence checker correction.** I tested the original offline checker on a clean packet and 19 deliberately altered copies, recomputing local manifests to isolate semantic checks. Both checkers accepted the clean packet. Only the earlier checker accepted the 11 cases with an empty manifest, missing manifest entry, missing receipt ID, malformed output digest, negative time, blank acceptance criteria, premature closure, substituted binary hash, incorrect link total, inconsistent lint details or invented status count. Neither accepted the eight cases with duplicate run, duplicate receipt ID, fallback, incorrect file state, missing dependency, missing historical issue, prematurely ready verifier or incorrect state count. The revised checker alone accepted zero cases. This tests packet integrity and consistency. It supplies no independent product verification.
 
 The review appended acceptance tests to R.106, .107, .143, .145 and .151–157. All prior issue text, links, owners, priorities and statuses remain intact. All 23 records passed lint again. The 4,714-issue graph, ready set and zero-cycle result are unchanged. Release qualification remains red.
+
+#### Second review of the fourth revision at 2367c7b8c
+
+**A signature and a matched replay leave a separate question open.** Does changing only the profile preserve every other effective input? Of 11 complete runs that passed `incident replay --execute --require-policy-equivalence`, the production counterfactual called eight admitted effects exact denials even with the original profile selected. Those eight were the two successful scoped appends above and six environment reads below. The other three were legacy-risky reads. These counts describe the earlier local executable `a3ada383`. The disk preflight failed the 20 GiB requirement for rebuilding here.
+
+The source at this review still shows the distinction. In the [engine dispatcher](../../crates/franken-node/src/ops/engine_dispatcher.rs), `resolve_capabilities_for_execution` adds `fs_write` for scoped writes and `env_read` for a nonempty allowlist. Later the dispatcher constructs a snapshot containing only listed names that are set. The [incident handler](../../crates/franken-node/src/cli_handlers/incident.rs) supplies `profile_capability_grants` and starts both policy configurations from defaults. The [production executor](../../crates/franken-node/src/tools/counterfactual_replay.rs) can therefore override a recorded admission with a denial based on the profile alone. A bare profile and an unchanged operator configuration answer different questions. Require the report to identify what was held constant and decline an exact answer where the necessary input cannot be established.
+
+**Twelve additional runs.** Use a new initialized project and separate state directory per cell. Run `void process.env.EXAMPLE_MODE;` followed by `console.log("checked");` with `--capture-replay --policy PROFILE --json`. Use only synthetic inputs. Read the host receipt and the corresponding private native transcript. The constant marker alone reveals nothing about the returned value.
+
+| Runtime environment configuration | Strict and balanced, one run each | Legacy-risky, one run |
+|---|---|---|
+| EXAMPLE_MODE listed and set | Admitted, synthetic value | Admitted, synthetic value |
+| EXAMPLE_MODE listed and unset | Admitted, null | Admitted, null |
+| Only EXAMPLE_CONTROL listed, EXAMPLE_MODE set | Admitted, null | Admitted, null |
+| Empty list, EXAMPLE_MODE set | Exit 1 before a host entry | Exit 1 with a signed denial for missing snapshot |
+
+The nine admitted reads exited 0. For each profile the two null cases shared the argument and result hashes. These fields cannot identify list membership or distinguish a filtered value from an unset name. The complete bundles have distinct identities. We observed no disclosure of the filtered value.
+
+**Thirty-six production queries.** Re-decide each bundle under all three profiles, preserving the input condition for the live comparison. The model refused six requests on the two empty ledgers for lack of effects. The signed legacy-risky denial yielded three deny answers. Strict and balanced actually stopped earlier with this empty configuration. Of the 27 queries on admitted reads, the 18 strict or balanced targets reported exact denials, including six unchanged profiles. The nine legacy-risky targets reported allow. Among all 30 answers, 12 differed only at the nested effect, six only at the outer label, six at both and six at neither. That makes 24 changed events. A divergence count alone cannot score prediction accuracy.
+
+**Authentication and replay.** For these twelve and the earlier six write bundles, `target/release/franken-verifier` (SHA-256 `9dc1f7da4c9654ab2ecac2be1b9fa56f6e0f188cd6e09669d33f61291a3aec78`, source revision unverified) accepted 18/18 with matching keys. Run `verify --format incident-bundle --trusted-key-hex EXPORT --trusted-run-key-hex RUN --trusted-runtime-key-hex ROOT < FILE`. Replacing one role at a time with a different project's public key rejected 18/18 for each role with `SIGNER_UNTRUSTED`, `RUN_ORIGIN_SIGNATURE_INVALID` and `RUNTIME_ORIGIN_SIGNER_UNTRUSTED` respectively. The exporter and run shared a key within each project. We retained that key before the measured run. We obtained runtime roots from an earlier bootstrap for the twelve new cases and retrospectively for the six writes. All checks used the same host and operator.
+
+Use fresh receiving directories, changed synthetic variables and all three trusted public keys. Native execution replay matched 11 completed runs, two guest exception prefixes and five engine failure prefixes. Requiring policy equivalence refused all seven incomplete executions with `decisions_match: null` even though their sequence hashes agreed. Neither output file was visible in the receiving directories after exit. These observations cannot rule out transient writes.
+
+**Second checker correction.** The preceding 19 changes tested the inner historical packet. In a separate set of 32 changes to the later capture and review records, both readers accepted the clean control. We recomputed manifests for the preceding reader and challenged the new semantic checks independently of the archive digest.
+
+| Which reader accepted the alteration | Cases |
+|---|---|
+| Preceding reader only, 16 | Missing bundle ID, foreign incident, swapped receipt IDs, disabled native capture, changed capability, false rationale, wrong argument hash, Boolean change count, Boolean event index, fabricated run digest, blank appended test, invalid historical verdict, invented promotion field, consistent foreign bundle digest, substituted prediction digest, Boolean denial count |
+| Neither, 16 | Malformed receipt, negative change count, reversed recorded grant, wrong guest hash, infinite time, negative time, wrong failure reason, dropped event, empty test list, missing guest hash, removed origin authentication, incorrect neighbor, missing signature stage, duplicated policy, dropped dependency, duplicate capture |
+| Both or new reader only | Zero in each category |
+
+The revised reader also rejected 13 alterations to the new observations and acceptance tests. It checks consistency of the recorded evidence offline. Signature verification required the original bundles and keys. These checks do not qualify a release.
+
+R.106, .107, .144, .145, .156 and .157 gained acceptance tests. Only those six lists and update times changed. All 23 records remain open and passed lint. The 4,714-record graph retained every blocking dependency, 40 ready and 177 dependency-blocked according to `br`, with zero cycles including closed issues. The independent verification tasks remain outstanding.
 
 ## Comprehensive reality check — 2026-12-12 America/New_York
 
