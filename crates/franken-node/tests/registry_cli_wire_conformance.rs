@@ -734,27 +734,33 @@ fn assert_search_wire_row(
         .ok_or_else(|| format!("search stdout must include columns: {stdout}"))?;
     assert_eq!(
         columns,
-        "extension_id | name | publisher | status | assurance | artifact_path | integrity"
+        "extension_id | name | publisher | status | assurance | artifact_path | integrity | asserted_slsa | verified_slsa | tier | reason"
     );
     let separator = lines
         .next()
         .ok_or_else(|| format!("search stdout must include separator: {stdout}"))?;
     assert_eq!(
         separator,
-        "------------ | ---- | --------- | ------ | --------- | ------------- | ---------"
+        "------------ | ---- | --------- | ------ | --------- | ------------- | --------- | ------------- | ------------- | ---- | ------"
     );
 
     let row = lines
         .find(|line| line.starts_with(extension_id))
         .ok_or_else(|| format!("search stdout missing extension row {extension_id}:\n{stdout}"))?;
     let cells = row.split(" | ").collect::<Vec<_>>();
-    if cells.len() != 7 {
-        return Err(format!("search row must contain 7 cells, got {cells:?}"));
+    if cells.len() != 11 {
+        return Err(format!("search row must contain 11 cells, got {cells:?}"));
     }
     assert_eq!(cells[0], extension_id);
     assert_eq!(cells[1], "plugin");
     assert_eq!(cells[3], "active");
     assert_registry_relative_path(cells[5], ".franken-node/state/registry/artifacts/")?;
     assert_eq!(cells[6], expected_integrity);
+    assert_eq!(&cells[7..9], ["0", "0"]);
+    assert_eq!(cells[9], "local_publisher");
+    assert!(matches!(
+        cells[10],
+        "NO_INDEPENDENT_BUILD_EVIDENCE" | "SOURCE_DIRTY_OR_UNKNOWN"
+    ));
     Ok(())
 }

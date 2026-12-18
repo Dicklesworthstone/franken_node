@@ -1398,11 +1398,338 @@ pub fn verify_publisher_source_with_trust_policy_and_expected_identity(
     Ok(verified)
 }
 
+/// Offline verification of a single-subject SLSA v1 statement. The operator
+/// must independently assess the platform as hosted and pin its key. A DSSE
+/// signature by itself says nothing about the builder's isolation controls.
+pub mod hosted_build {
+    use super::{Signature, VerifyingKey, decode_evidence_json, valid_digest};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use subtle::ConstantTimeEq;
+
+    pub const MAX_POLICY_BYTES: usize = 64 * 1024;
+    pub const MAX_ENVELOPE_BYTES: usize = 512 * 1024;
+    const CONTENT_TYPE: &str = "application/vnd.in-toto+json";
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Policy {
+        schema_version: String,
+        publisher_public_key_hex: String,
+        package_name: String,
+        version: String,
+        builder_public_key_hex: String,
+        builder_id: String,
+        build_type: String,
+        invocation_id: String,
+        source_repository_url: String,
+        vcs_commit_sha: String,
+        input_sha256: String,
+        external_parameters: BTreeMap<String, String>,
+    }
+
+    /// Supply these fields from a verified publisher manifest and the digest
+    /// recomputed over the package. This check grants no execution authority.
+    pub struct PublishedPackage<'a> {
+        pub publisher_public_key_hex: &'a str,
+        pub name: &'a str,
+        pub version: &'a str,
+        pub file_name: &'a str,
+        pub sha256: &'a str,
+        pub source_repository_url: &'a str,
+        pub vcs_commit_sha: &'a str,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct VerifiedHostedBuild {
+        pub policy_sha256: String,
+        pub statement_sha256: String,
+        pub builder_key_sha256: String,
+        pub invocation_id_sha256: String,
+        pub input_sha256: String,
+        pub package_sha256: String,
+    }
+
+    /// The signed subject is private until it matches the caller's package.
+    pub struct HostedBuild {
+        policy: Policy,
+        file_name: String,
+        verified: VerifiedHostedBuild,
+    }
+
+    fn decode(value: &Value) -> Result<Vec<u8>, &'static str> {
+        let text = value.as_str().ok_or("INVALID_DSSE_ENCODING")?;
+        [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+            .iter()
+            .find_map(|engine| engine.decode(text).ok())
+            .ok_or("INVALID_DSSE_ENCODING")
+    }
+
+    fn key(text: &str) -> Result<VerifyingKey, &'static str> {
+        let mut bytes = [0; 32];
+        if !valid_digest(text) || hex::decode_to_slice(text, &mut bytes).is_err() {
+            return Err("INVALID_BUILD_POLICY_KEY");
+        }
+        VerifyingKey::from_bytes(&bytes)
+            .ok()
+            .filter(|key| !key.is_weak())
+            .ok_or("INVALID_BUILD_POLICY_KEY")
+    }
+
+    fn single(value: &Value) -> Result<&Value, &'static str> {
+        match value.as_array().map(Vec::as_slice) {
+            Some([item]) => Ok(item),
+            _ => Err("AMBIGUOUS_BUILD_EVIDENCE"),
+        }
+    }
+
+    fn matches_pin(value: &Value, expected: &str) -> bool {
+        value
+            .as_str()
+            .is_some_and(|text| bool::from(text.as_bytes().ct_eq(expected.as_bytes())))
+    }
+
+    impl HostedBuild {
+        /// Authenticate the exact DSSE bytes once, before interpreting any
+        /// statement fields. The optional keyid hint never selects a key.
+        pub fn authenticate(policy: &[u8], envelope: &[u8]) -> Result<Self, &'static str> {
+            if policy.len() > MAX_POLICY_BYTES || envelope.len() > MAX_ENVELOPE_BYTES {
+                return Err("BUILD_EVIDENCE_TOO_LARGE");
+            }
+            let policy_sha256 = hex::encode(Sha256::digest(policy));
+            let policy: Policy = serde_json::from_value(
+                decode_evidence_json(policy).map_err(|_| "INVALID_BUILD_POLICY")?,
+            )
+            .map_err(|_| "INVALID_BUILD_POLICY")?;
+            if policy.schema_version != "franken-node/hosted-build-policy/v1"
+                || !valid_digest(&policy.input_sha256)
+                || !matches!(policy.vcs_commit_sha.len(), 40 | 64)
+                || !policy
+                    .vcs_commit_sha
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                || [
+                    &policy.builder_id,
+                    &policy.invocation_id,
+                    &policy.build_type,
+                    &policy.package_name,
+                    &policy.version,
+                    &policy.source_repository_url,
+                ]
+                .iter()
+                .any(|s| {
+                    s.trim().is_empty() || s.trim() != s.as_str() || s.chars().any(char::is_control)
+                })
+            {
+                return Err("INVALID_BUILD_POLICY");
+            }
+            let builder = key(&policy.builder_public_key_hex)?;
+            if builder == key(&policy.publisher_public_key_hex)? {
+                return Err("BUILDER_IS_PUBLISHER");
+            }
+            let envelope = decode_evidence_json(envelope).map_err(|_| "INVALID_DSSE_ENVELOPE")?;
+            if envelope["payloadType"] != CONTENT_TYPE {
+                return Err("INVALID_DSSE_PAYLOAD_TYPE");
+            }
+            let payload = decode(&envelope["payload"])?;
+            let bytes = decode(&single(&envelope["signatures"])?["sig"])?;
+            let signature =
+                Signature::from_slice(&bytes).map_err(|_| "INVALID_BUILDER_SIGNATURE")?;
+            let mut pae = format!(
+                "DSSEv1 {} {CONTENT_TYPE} {} ",
+                CONTENT_TYPE.len(),
+                payload.len()
+            )
+            .into_bytes();
+            pae.extend_from_slice(&payload);
+            builder
+                .verify_strict(&pae, &signature)
+                .map_err(|_| "INVALID_BUILDER_SIGNATURE")?;
+
+            let statement =
+                decode_evidence_json(&payload).map_err(|_| "INVALID_BUILD_STATEMENT")?;
+            if statement["_type"] != "https://in-toto.io/Statement/v1"
+                || statement["predicateType"] != "https://slsa.dev/provenance/v1"
+            {
+                return Err("INVALID_BUILD_STATEMENT");
+            }
+            let predicate = &statement["predicate"];
+            let run = &predicate["runDetails"];
+            let definition = &predicate["buildDefinition"];
+            if run["builder"]["id"] != policy.builder_id
+                || run["metadata"]["invocationId"] != policy.invocation_id
+                || definition["buildType"] != policy.build_type
+                || definition["externalParameters"] != serde_json::json!(policy.external_parameters)
+            {
+                return Err("BUILD_POLICY_MISMATCH");
+            }
+            let source = single(&definition["resolvedDependencies"])?;
+            if !matches_pin(&source["uri"], &policy.source_repository_url)
+                || !matches_pin(&source["digest"]["gitCommit"], &policy.vcs_commit_sha)
+                || !matches_pin(&source["digest"]["sha256"], &policy.input_sha256)
+            {
+                return Err("BUILD_INPUT_MISMATCH");
+            }
+            let subject = single(&statement["subject"])?;
+            let file_name = subject["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("INVALID_BUILD_SUBJECT")?;
+            let package_sha256 = subject["digest"]["sha256"]
+                .as_str()
+                .filter(|s| valid_digest(s))
+                .ok_or("INVALID_BUILD_SUBJECT")?;
+            let verified = VerifiedHostedBuild {
+                policy_sha256,
+                statement_sha256: hex::encode(Sha256::digest(&payload)),
+                builder_key_sha256: hex::encode(Sha256::digest(builder.as_bytes())),
+                invocation_id_sha256: hex::encode(Sha256::digest(policy.invocation_id.as_bytes())),
+                input_sha256: policy.input_sha256.clone(),
+                package_sha256: package_sha256.to_owned(),
+            };
+            Ok(Self {
+                policy,
+                file_name: file_name.to_owned(),
+                verified,
+            })
+        }
+
+        /// Only a match against the original publisher, source and exact
+        /// artifact can satisfy the caller's hosted minimum.
+        pub fn verify_package(
+            &self,
+            package: PublishedPackage<'_>,
+        ) -> Result<VerifiedHostedBuild, &'static str> {
+            if package.publisher_public_key_hex != self.policy.publisher_public_key_hex
+                || package.name != self.policy.package_name
+                || package.version != self.policy.version
+                || package.file_name != self.file_name
+                || !bool::from(
+                    package
+                        .sha256
+                        .as_bytes()
+                        .ct_eq(self.verified.package_sha256.as_bytes()),
+                )
+                || package.source_repository_url != self.policy.source_repository_url
+                || package.vcs_commit_sha != self.policy.vcs_commit_sha
+            {
+                return Err("BUILD_PACKAGE_MISMATCH");
+            }
+            Ok(self.verified.clone())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
+
+    #[test]
+    fn hosted_build_checks_external_dsse_vector_and_all_operator_pins() {
+        use hosted_build::{HostedBuild, MAX_ENVELOPE_BYTES, PublishedPackage};
+
+        // Generated separately with Python cryptography Ed25519 over DSSEv1
+        // (28 type bytes, 630 payload bytes). No signing key is needed here.
+        let payload = concat!(
+            r#"{"_type":"https://in-toto.io/Statement/v1","predicateType":"https://slsa.dev/provenance/v1","#,
+            r#""subject":[{"name":"plugin.tgz","digest":{"sha256":"bc4a71180870f7945155fbb02f4b0a2e3faa2a62d6d31b7039013055ed19869a"}}],"#,
+            r#""predicate":{"buildDefinition":{"buildType":"https://build.example/tar","externalParameters":{"target":"linux"},"#,
+            r#""resolvedDependencies":[{"uri":"https://example.test/a","digest":{"gitCommit":"abababababababababababababababababababab","#,
+            r#""sha256":"c96c6d5be8d08a12e7b5cdc1b207fa6b2430974c86803d8891675e76fd992c20"}}]},"#,
+            r#""runDetails":{"builder":{"id":"https://build.example/builder"},"metadata":{"invocationId":"build-42"}}}}"#
+        );
+        let publisher = "d6cd8c4cb30ae32a667fc9aa9dd6ba77138aa9ce52a29ff35642e9491e8ecf7c";
+        let policy = json!({
+            "schema_version": "franken-node/hosted-build-policy/v1",
+            "builder_public_key_hex": "7fec1da89922c914938fc86d789767d9d0f96749f5a34cf412ca8a1eb5d8c012",
+            "publisher_public_key_hex": publisher,
+            "package_name": "plugin", "version": "1.0.0",
+            "source_repository_url": "https://example.test/a",
+            "vcs_commit_sha": "ab".repeat(20),
+            "input_sha256": hex::encode(Sha256::digest(b"input")),
+            "invocation_id": "build-42", "builder_id": "https://build.example/builder",
+            "build_type": "https://build.example/tar", "external_parameters": {"target": "linux"}
+        });
+        let envelope = json!({
+            "payloadType": "application/vnd.in-toto+json", "payload": STANDARD.encode(payload),
+            "signatures": [{
+                "keyid": "untrusted-hint",
+                "sig": "BxnUFYioO-6x6qyygm1RkZIk8-CSNJyh7NoHTwP6SIqqL1vQuGMOpOfm9pIl3qw_iupumqzNadbcgDG56Z6bBQ=="
+            }]
+        });
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        let pins = serde_json::to_vec(&policy).unwrap();
+        let proof = HostedBuild::authenticate(&pins, &bytes).unwrap();
+        let digest = hex::encode(Sha256::digest(b"package"));
+        let revision = "ab".repeat(20);
+        let package = || PublishedPackage {
+            publisher_public_key_hex: publisher,
+            name: "plugin",
+            version: "1.0.0",
+            file_name: "plugin.tgz",
+            sha256: &digest,
+            source_repository_url: "https://example.test/a",
+            vcs_commit_sha: &revision,
+        };
+        assert_eq!(
+            proof.verify_package(package()).unwrap().statement_sha256,
+            "dc0ed843f0e6bcea451f2741bc09f107a9fee0b6cb69a9ea4964eb689814ec3a"
+        );
+        for field in [
+            "publisher_public_key_hex",
+            "name",
+            "version",
+            "file_name",
+            "sha256",
+            "source_repository_url",
+            "vcs_commit_sha",
+        ] {
+            let mut other = package();
+            match field {
+                "publisher_public_key_hex" => other.publisher_public_key_hex = "other",
+                "name" => other.name = "other",
+                "version" => other.version = "1.0.1",
+                "file_name" => other.file_name = "other.tgz",
+                "sha256" => other.sha256 = "wrong",
+                "source_repository_url" => other.source_repository_url = "other",
+                _ => other.vcs_commit_sha = "other",
+            }
+            assert!(proof.verify_package(other).is_err(), "{field}");
+        }
+        for (field, replacement) in [
+            ("builder_public_key_hex", json!(publisher)),
+            ("builder_id", json!("https://other.example")),
+            ("invocation_id", json!("build-41")),
+            ("build_type", json!("https://build.example/other")),
+            (
+                "external_parameters",
+                json!({"target": "linux", "extra": "1"}),
+            ),
+            ("source_repository_url", json!("https://example.test/b")),
+            ("vcs_commit_sha", json!("cd".repeat(20))),
+            ("input_sha256", json!("12".repeat(32))),
+        ] {
+            let mut changed = policy.clone();
+            changed[field] = replacement;
+            assert!(
+                HostedBuild::authenticate(&serde_json::to_vec(&changed).unwrap(), &bytes).is_err()
+            );
+        }
+        let duplicate = policy
+            .to_string()
+            .replacen('{', r#"{"builder_id":"other","#, 1);
+        assert!(HostedBuild::authenticate(duplicate.as_bytes(), &bytes).is_err());
+        let mut tampered = envelope;
+        tampered["payload"] = json!(STANDARD.encode(format!("{payload} ")));
+        assert!(HostedBuild::authenticate(&pins, &serde_json::to_vec(&tampered).unwrap()).is_err());
+        assert!(HostedBuild::authenticate(&pins, &vec![0; MAX_ENVELOPE_BYTES + 1]).is_err());
+    }
 
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[0x5b; 32])

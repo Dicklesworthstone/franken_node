@@ -864,9 +864,8 @@ fn derive_level(
     policy: &VerificationPolicy,
     issues: &[ChainIssue],
 ) -> ProvenanceLevel {
-    let signer_key = |role| {
-        role_signer_id(attestation, role).and_then(|id| policy.trusted_signer_keys.get(id))
-    };
+    let signer_key =
+        |role| role_signer_id(attestation, role).and_then(|id| policy.trusted_signer_keys.get(id));
     let distinct = |left, right| {
         signer_key(left)
             .zip(signer_key(right))
@@ -1538,12 +1537,20 @@ mod tests {
         keys.insert(builder, publisher);
         sign_links_in_place_with_keys(&mut attestation, &keys).unwrap();
         let report = verify_attestation_chain(&attestation, &policy, 1_700_000_400, "alias");
-        assert_eq!(report.provenance_level, ProvenanceLevel::Level1PublisherSigned);
+        assert_eq!(
+            report.provenance_level,
+            ProvenanceLevel::Level1PublisherSigned
+        );
         assert!(!report.chain_valid);
         assert_eq!(report.issues.len(), 1);
-        assert_eq!(report.issues[0].code, VerificationErrorCode::LevelInsufficient);
+        assert_eq!(
+            report.issues[0].code,
+            VerificationErrorCode::LevelInsufficient
+        );
         policy.min_level = ProvenanceLevel::Level1PublisherSigned;
-        assert!(verify_attestation_chain(&attestation, &policy, 1_700_000_400, "local").chain_valid);
+        assert!(
+            verify_attestation_chain(&attestation, &policy, 1_700_000_400, "local").chain_valid
+        );
     }
 
     #[test]

@@ -2045,8 +2045,8 @@ history and retention of newer active generations unproven. See the
 | Command | Purpose |
 |---|---|
 | `franken-node registry publish <package>` | Admit a signed artifact into the **local on-disk** registry (not npm or a live control-plane publish). The package path and `--version` are handler-required so `--json` failures emit `franken-node/registry-publish-error/v1` instead of a human clap error. **Required: `--version` and `--signing-key`** (raw Ed25519 32-byte key; hex, base64, or supported JSON wrapper). Optional: `--max-active-artifacts`. `--json` emits `franken-node/registry-publish-cli/v1`. |
-| `franken-node registry search <query>` | Query locally stored registry artifacts with trust filters (not a live npm/control-plane service). The query is handler-required so `--json` failures emit `franken-node/registry-error-cli/v1` instead of a human clap error. Filter: `--min-assurance`. `--json` emits `franken-node/registry-search-cli/v1`. |
-| `franken-node registry verify <id>` | Verify a locally stored registry artifact. The extension id is handler-required so `--json` failures emit `franken-node/registry-error-cli/v1` instead of a human clap error. `--json` emits `franken-node/registry-verify-cli/v1`. |
+| `franken-node registry search <query>` | Search stored active inventory. Filter the internal score with `--min-assurance`. Use `--require-hosted-build`, `--builder-policy` and `--build-attestation` for platform verification. `--json` emits `franken-node/registry-search-cli/v1` or `franken-node/registry-error-cli/v1`. |
+| `franken-node registry verify <id>` | Check local integrity and optionally require hosted provenance with the same build flags as search. Check exit status and `ok` for the overall result. `--json` emits `franken-node/registry-verify-cli/v1` or `franken-node/registry-error-cli/v1`. |
 | `franken-node registry gc` | Archive older registry artifacts. Optional: `--keep`. `--json` emits `franken-node/registry-gc-cli/v1`. |
 | `franken-node bench run` | Run the current native binary, Node.js and Bun on the same built-in workload; all three runtimes are required. Live scenarios: `runtime-startup` (default), `json-array-reduce`. Flags: `--samples`, `--warmups`, `--timeout-ms`, `--budget-ms`, `--seed`, `--node-bin`, `--bun-bin`, `--output`, `--json`. `--fixture-mode` explicitly selects the separate deterministic fixture suite and conflicts with live execution options. JSON is always on stdout; `--json` suppresses the human summary. Reports carry a SHA256 `provenance_hash`, not an Ed25519 signature. |
 | `franken-node debug explain` | Walk a signed decision-receipt through verification steps. `--receipt` is handler-required so `--json` failures emit `franken-node/debug-error-cli/v1` instead of a human clap error. `--json` emits machine-readable per-step results (`franken-node/debug-explain-cli/v1`). |
@@ -4289,7 +4289,7 @@ franken-node registry publish ./dist/plugin.tgz \
 extension_id=$(python3 -c 'import json; print(json.load(open("publish.json"))["extension_id"])')
 franken-node registry verify "$extension_id" --json
 
-# Find the local publication with the CLI's level-2 assurance floor.
+# Filter by the internal registry score on a 1–5 scale.
 franken-node registry search plugin --min-assurance 2
 
 # Periodic GC of older lineage entries
@@ -4303,20 +4303,86 @@ cadence and update the corresponding trust card snapshot via
 
 ### What the registry does on publish
 
-1. Reads the package bytes; rejects above `bounded_read` policy limit.
-2. Computes the canonical artifact hash.
-3. Validates the signature against the publisher's public key in
-   constant time.
-4. Checks `minimum_assurance_level` against the supplied attestation
-   metadata.
-5. Writes the active artifact to
-   `.franken-node/state/registry/artifacts/`.
-6. Updates the per-lineage active set and archives anything beyond
-   `--max-active-artifacts`.
+1. Read the bounded package and compute its SHA-256 digest.
+2. Record the Git origin, full revision and working tree status. Sign the
+   manifest and publisher provenance under a single publisher role. A
+   local signature makes no SLSA Build claim.
+3. Enforce the resolved `registry.minimum_assurance_level` before storing
+   anything. A complete active local publication scores 5 with a clean
+   checkout and 4 with a dirty checkout. The score reflects metadata and
+   integrity. Untracked keys, build outputs or redirected reports inside
+   the source checkout can make it dirty. Keep them outside it or in
+   ignored directories when a clean source observation is required.
+4. Verify the exact package, manifest and publisher signatures, then
+   persist the entry under `.franken-node/state/registry/artifacts/`.
+   Admission counters describe this publication. Search reads the stored
+   inventory and excludes generated examples. Damaged, revoked or
+   provenance-free entries remain visible at the diagnostic floor of 1.
+5. Reject a full lineage at `--max-active-artifacts`. Run GC explicitly
+   before publishing again.
 
 `franken-node registry gc` moves stale artifacts to
 `.franken-node/state/registry/archive/` rather than deleting them, so an
 operator can always recover a prior version.
+
+### Verify an independently attested build
+
+The JSON `build` object separates `asserted_slsa_level` in the stored
+manifest from `verified_slsa_level` established for this invocation.
+An internal `assurance` of 5 can coexist with a verified Build level of 0.
+The [SLSA v1.2 Build requirements](https://slsa.dev/spec/v1.2/build-requirements)
+require a hosted platform and authentic provenance at level 2. First
+assess that platform independently and retain its policy outside the
+package and registry. A second key alone cannot establish hosting.
+
+```bash
+franken-node registry verify "$extension_id" --require-hosted-build \
+    --builder-policy "$trusted_policy" --build-attestation "$dsse" --json
+franken-node registry search plugin --min-assurance 4 --require-hosted-build \
+    --builder-policy "$trusted_policy" --build-attestation "$dsse" --json
+```
+
+Use an operator-controlled JSON policy with these exact fields. Replace
+the placeholders with independent pins for the intended build.
+
+```json
+{
+  "schema_version": "franken-node/hosted-build-policy/v1",
+  "publisher_public_key_hex": "<32-byte Ed25519 publisher public key in lowercase hex>",
+  "builder_public_key_hex": "<different 32-byte platform public key in lowercase hex>",
+  "package_name": "plugin",
+  "version": "1.2.3",
+  "builder_id": "<platform builder URI>",
+  "build_type": "<build type URI>",
+  "invocation_id": "<exact platform invocation ID>",
+  "source_repository_url": "<credential-free Git origin>",
+  "vcs_commit_sha": "<full lowercase Git revision>",
+  "input_sha256": "<lowercase SHA-256 of the source input>",
+  "external_parameters": {}
+}
+```
+
+The verifier accepts a bounded, single-signature [DSSE envelope](https://github.com/secure-systems-lab/dsse)
+of type `application/vnd.in-toto+json` containing an in-toto v1 statement
+with predicate type `https://slsa.dev/provenance/v1`. It matches the sole
+subject's filename and SHA-256 against the stored package. The sole
+resolved dependency must bind the origin URI and both `gitCommit` and
+`sha256` digests. The builder, invocation, build type and entire string-valued
+external parameter map must match the policy. Supply both files together.
+Their presence requires a match even without the flag. Without proof the
+hosted flag rejects verification and yields no search matches. Dirty,
+archived or inactive entries cannot qualify. The CLI reports level 2 only
+under the supplied trust assumptions. Verification neither executes the
+package nor confers permission to run it.
+
+**Existing records.** Historical same-key publisher and builder signatures
+can still pass local integrity while all links remain valid. They cannot
+satisfy an independent role or a hosted minimum on their own. The verifier
+never rewrites a manifest. Obtain a platform statement for the exact clean
+artifact or publish a freshly attested version. Keep prior artifacts and
+policy pins for rollback and verify them against their own evidence. An
+expired or revoked signature still fails. Removing the hosted requirement
+would change the admission decision and requires a separate policy choice.
 
 ---
 

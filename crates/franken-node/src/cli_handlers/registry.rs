@@ -3,6 +3,9 @@
 use anyhow::{Context, Result};
 use base64::Engine;
 use chrono::DateTime;
+use frankenengine_verifier_sdk::publisher_source::hosted_build::{
+    HostedBuild, MAX_ENVELOPE_BYTES, MAX_POLICY_BYTES, PublishedPackage, VerifiedHostedBuild,
+};
 use serde::Serialize;
 use sha2::Digest;
 use std::collections::BTreeMap;
@@ -17,7 +20,7 @@ use crate::{
     Ed25519SigningMaterial, ExtensionSignature, ExtensionStatus, LocalRegistryArtifactManifest,
     MAX_MANIFEST_FILE_BYTES, MAX_RUNTIME_AUTHORITY_BYTES, PublisherSourceGraphApproval,
     RegistrationRequest, RunProjectPaths, SignedExtension, SignedExtensionRegistry, TempDirGuard,
-    VersionEntry, bounded_read_to_string, canonical_registration_manifest_bytes,
+    VersionEntry, canonical_registration_manifest_bytes,
     canonical_registration_manifest_bytes_with_authority, config, emit_json_or_human,
     ensure_state_dir, fail_closed_after_json, load_ed25519_signing_material_from_path,
     normalized_directory, parse_verifying_key_from_blob,
@@ -84,11 +87,116 @@ pub(crate) struct RegistryArtifactVerification {
     pub(crate) status: RegistryArtifactIntegrityStatus,
     pub(crate) detail: String,
     pub(crate) artifact_path: PathBuf,
+    publisher_provenance: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct RegistryBuildAssessment {
+    asserted_slsa_level: u8,
+    verified_slsa_level: u8,
+    tier: &'static str,
+    reason: &'static str,
+    source_dirty: Option<bool>,
+    hosted: Option<VerifiedHostedBuild>,
+}
+
+fn load_hosted_build(args: &cli::RegistryBuildArgs) -> Result<Option<HostedBuild>> {
+    match (&args.builder_policy, &args.build_attestation) {
+        (None, None) => Ok(None),
+        (Some(policy), Some(statement)) => {
+            let policy = crate::bounded_read(policy, MAX_POLICY_BYTES as u64)
+                .context("cannot read independent builder policy")?;
+            let statement = crate::bounded_read(statement, MAX_ENVELOPE_BYTES as u64)
+                .context("cannot read signed build attestation")?;
+            HostedBuild::authenticate(&policy, &statement)
+                .map(Some)
+                .map_err(|reason| anyhow::anyhow!("hosted build verification failed: {reason}"))
+        }
+        _ => anyhow::bail!("supply --builder-policy and --build-attestation together"),
+    }
+}
+
+impl RegistryArtifactVerification {
+    fn assurance(&self, extension: &SignedExtension) -> u8 {
+        if self.status == RegistryArtifactIntegrityStatus::Verified
+            && self.publisher_provenance
+            && extension.status != ExtensionStatus::Revoked
+        {
+            publication_assurance(extension)
+        } else {
+            // Retain damaged entries for diagnosis at the inventory floor.
+            1
+        }
+    }
+
+    fn assess_build(
+        &self,
+        artifact: &StoredRegistryArtifact,
+        proof: Option<&HostedBuild>,
+    ) -> RegistryBuildAssessment {
+        let manifest = &artifact.manifest;
+        let extension = &manifest.extension;
+        let provenance = &extension.provenance;
+        let mut result = RegistryBuildAssessment {
+            asserted_slsa_level: provenance.slsa_level_claim,
+            verified_slsa_level: 0,
+            tier: "unverified",
+            reason: "ARTIFACT_INTEGRITY_FAILED",
+            source_dirty: None,
+            hosted: None,
+        };
+        if self.status != RegistryArtifactIntegrityStatus::Verified {
+            return result;
+        }
+        if !self.publisher_provenance {
+            result.tier = "manifest_only";
+            result.reason = "NO_AUTHENTICATED_PUBLISHER_PROVENANCE";
+            return result;
+        }
+        result.tier = "local_publisher";
+        result.source_dirty = provenance
+            .custom_claims
+            .get("source_dirty")
+            .and_then(|value| value.parse::<bool>().ok());
+        result.reason = if artifact.archived || extension.status != ExtensionStatus::Active {
+            "INACTIVE_ARTIFACT"
+        } else if result.source_dirty != Some(false) {
+            "SOURCE_DIRTY_OR_UNKNOWN"
+        } else if let Some(proof) = proof {
+            // verify_artifact_bytes already bound the one registered version
+            // and recomputed the artifact digest from the same package bytes.
+            let Some(version) = extension.versions.first() else {
+                result.reason = "MISSING_VERSION";
+                return result;
+            };
+            match proof.verify_package(PublishedPackage {
+                publisher_public_key_hex: &manifest.publisher_public_key_hex,
+                name: &extension.name,
+                version: &version.version,
+                file_name: &manifest.artifact_file_name,
+                sha256: &version.content_hash,
+                source_repository_url: &provenance.source_repository_url,
+                vcs_commit_sha: &provenance.vcs_commit_sha,
+            }) {
+                Ok(verified) => {
+                    result.hosted = Some(verified);
+                    result.tier = "hosted_build";
+                    result.verified_slsa_level = 2;
+                    "MATCHED_PINNED_HOSTED_BUILDER"
+                }
+                Err(reason) => reason,
+            }
+        } else {
+            "NO_INDEPENDENT_BUILD_EVIDENCE"
+        };
+        result
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RegistrySearchDisplayRow {
     pub(crate) assurance: u8,
+    build: RegistryBuildAssessment,
     pub(crate) extension_id: String,
     pub(crate) name: String,
     pub(crate) publisher: String,
@@ -105,6 +213,7 @@ pub(crate) struct RegistrySearchCliReport<'a> {
     pub(crate) command: &'static str,
     pub(crate) query: &'a str,
     pub(crate) min_assurance: Option<u8>,
+    require_hosted_build: bool,
     pub(crate) matched: usize,
     pub(crate) rows: &'a [RegistrySearchDisplayRow],
 }
@@ -534,9 +643,15 @@ fn local_publication_registry(
     anyhow::ensure!(
         !provenance.source_repository_url.trim().is_empty()
             && matches!(provenance.vcs_commit_sha.len(), 40 | 64)
-            && provenance.vcs_commit_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && provenance
+                .vcs_commit_sha
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
             && matches!(
-                provenance.custom_claims.get("source_dirty").map(String::as_str),
+                provenance
+                    .custom_claims
+                    .get("source_dirty")
+                    .map(String::as_str),
                 Some("true" | "false")
             ),
         "registry publish requires a Git origin, full commit SHA and working tree status"
@@ -545,8 +660,13 @@ fn local_publication_registry(
         provenance.slsa_level_claim == 0
             && provenance.links.len() == 1
             && provenance.links[0].role == supply_chain::provenance::ChainLinkRole::Publisher
-            && provenance.links[0].signer_id == request.signature.key_id
-            && provenance.custom_claims.contains_key("operator_provenance_signature"),
+            && security::constant_time::ct_eq(
+                &provenance.links[0].signer_id,
+                &request.signature.key_id,
+            )
+            && provenance
+                .custom_claims
+                .contains_key("operator_provenance_signature"),
         "local publication requires exactly one publisher role and no build claim"
     );
     let mut policy = supply_chain::registry_artifact::publisher_provenance_policy(publisher);
@@ -804,6 +924,16 @@ pub(crate) fn persist_local_registry_artifact(
     published: &SignedExtension,
     verifying_key: &ed25519_dalek::VerifyingKey,
 ) -> Result<StoredRegistryArtifact> {
+    let artifact_file_name = package_path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .context("registry package requires a UTF-8 file name")?
+        .to_string();
+    anyhow::ensure!(
+        registry_artifact_file_name_is_safe(&artifact_file_name)
+            && !artifact_file_name.eq_ignore_ascii_case(REGISTRY_LOCAL_ARTIFACT_MANIFEST_FILE_NAME),
+        "invalid or reserved registry package file name"
+    );
     ensure_registry_storage_root(project_root)?;
     let expected_hash = compute_registry_artifact_sha256(package_bytes);
     // `content_hash` in the registry version lineage is the bare 64-hex digest,
@@ -842,13 +972,6 @@ pub(crate) fn persist_local_registry_artifact(
         .with_context(|| format!("failed creating {}", temp_dir.display()))?;
     let mut temp_guard = TempDirGuard::new(temp_dir.clone());
 
-    let artifact_file_name = package_path
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .ok_or_else(|| {
-            anyhow::anyhow!("package path missing file name: {}", package_path.display())
-        })?
-        .to_string();
     let artifact_path = temp_dir.join(&artifact_file_name);
     let manifest_path = temp_dir.join(REGISTRY_LOCAL_ARTIFACT_MANIFEST_FILE_NAME);
     let manifest = LocalRegistryArtifactManifest {
@@ -874,9 +997,13 @@ pub(crate) fn persist_local_registry_artifact(
         identity.publisher_provenance_sha256.is_some(),
         "local publication lacks authenticated publisher provenance"
     );
-    write_bytes_atomically(&artifact_path, package_bytes)?;
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .context("failed serializing local registry artifact manifest")?;
+    anyhow::ensure!(
+        manifest_bytes.len() as u64 <= MAX_MANIFEST_FILE_BYTES,
+        "registry manifest exceeds the readback limit"
+    );
+    write_bytes_atomically(&artifact_path, package_bytes)?;
     write_bytes_atomically(&manifest_path, &manifest_bytes)?;
     std::fs::rename(&temp_dir, &entry_dir).with_context(|| {
         format!(
@@ -900,9 +1027,9 @@ pub(crate) fn load_local_registry_artifact_manifest(
     manifest_path: &Path,
     archived: bool,
 ) -> Result<StoredRegistryArtifact> {
-    let raw = bounded_read_to_string(manifest_path, MAX_MANIFEST_FILE_BYTES)
+    let raw = crate::bounded_read(manifest_path, MAX_MANIFEST_FILE_BYTES)
         .with_context(|| format!("failed reading {}", manifest_path.display()))?;
-    let manifest = serde_json::from_str::<LocalRegistryArtifactManifest>(&raw)
+    let manifest = LocalRegistryArtifactManifest::decode(&raw)
         .with_context(|| format!("failed parsing {}", manifest_path.display()))?;
     anyhow::ensure!(
         manifest.schema_version == REGISTRY_LOCAL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
@@ -997,6 +1124,7 @@ pub(crate) fn inspect_local_registry_artifact(
     if !registry_artifact_file_name_is_safe(artifact_file_name) {
         return RegistryArtifactVerification {
             status: RegistryArtifactIntegrityStatus::InvalidMetadata,
+            publisher_provenance: false,
             detail: format!("manifest artifact file name is unsafe: {artifact_file_name}"),
             artifact_path: artifact.entry_dir().to_path_buf(),
         };
@@ -1007,36 +1135,42 @@ pub(crate) fn inspect_local_registry_artifact(
         Err(error) => {
             return RegistryArtifactVerification {
                 status: RegistryArtifactIntegrityStatus::MissingArtifact,
+                publisher_provenance: false,
                 detail: format!("failed reading artifact: {error}"),
                 artifact_path,
             };
         }
     };
-    if let Err(error) = supply_chain::registry_artifact::verify_artifact_bytes(
+    let identity = match supply_chain::registry_artifact::verify_artifact_bytes(
         &artifact.manifest,
         &package_bytes,
         None,
     ) {
-        use supply_chain::registry_artifact::ArtifactVerificationFailure;
-        return RegistryArtifactVerification {
-            status: match error.kind {
-                ArtifactVerificationFailure::HashMismatch => {
-                    RegistryArtifactIntegrityStatus::HashMismatch
-                }
-                ArtifactVerificationFailure::InvalidSignature => {
-                    RegistryArtifactIntegrityStatus::InvalidSignature
-                }
-                ArtifactVerificationFailure::InvalidMetadata => {
-                    RegistryArtifactIntegrityStatus::InvalidMetadata
-                }
-            },
-            detail: error.detail,
-            artifact_path,
-        };
-    }
+        Ok(identity) => identity,
+        Err(error) => {
+            use supply_chain::registry_artifact::ArtifactVerificationFailure;
+            return RegistryArtifactVerification {
+                publisher_provenance: false,
+                status: match error.kind {
+                    ArtifactVerificationFailure::HashMismatch => {
+                        RegistryArtifactIntegrityStatus::HashMismatch
+                    }
+                    ArtifactVerificationFailure::InvalidSignature => {
+                        RegistryArtifactIntegrityStatus::InvalidSignature
+                    }
+                    ArtifactVerificationFailure::InvalidMetadata => {
+                        RegistryArtifactIntegrityStatus::InvalidMetadata
+                    }
+                },
+                detail: error.detail,
+                artifact_path,
+            };
+        }
+    };
 
     RegistryArtifactVerification {
         status: RegistryArtifactIntegrityStatus::Verified,
+        publisher_provenance: identity.publisher_provenance_sha256.is_some(),
         detail: "artifact hash, size and signed manifest bindings verified".to_string(),
         artifact_path,
     }
@@ -1096,20 +1230,27 @@ pub(crate) fn local_registry_search_rows(
     project_root: &Path,
     query: &str,
     min_assurance: Option<u8>,
+    require_hosted_build: bool,
+    proof: Option<&HostedBuild>,
 ) -> Result<Vec<RegistrySearchDisplayRow>> {
     let mut rows = collect_local_registry_artifacts(project_root, false)?
         .into_iter()
         .filter_map(|artifact| {
             let extension = &artifact.manifest.extension;
-            let assurance = extension_assurance_level(extension);
-            if !extension_matches_query(extension, query)
-                || min_assurance.is_some_and(|minimum| assurance < minimum)
-            {
+            if !extension_matches_query(extension, query) {
                 return None;
             }
             let verification = inspect_local_registry_artifact(&artifact);
+            let assurance = verification.assurance(extension);
+            let build = verification.assess_build(&artifact, proof);
+            if min_assurance.is_some_and(|minimum| assurance < minimum)
+                || ((require_hosted_build || proof.is_some()) && build.hosted.is_none())
+            {
+                return None;
+            }
             Some(RegistrySearchDisplayRow {
                 assurance,
+                build,
                 extension_id: extension.extension_id.clone(),
                 name: extension.name.clone(),
                 publisher: extension.publisher_id.clone(),
@@ -1382,7 +1523,7 @@ pub(crate) fn resolve_local_hostname() -> Option<String> {
         })
 }
 
-pub(crate) fn resolve_registry_builder_identity() -> String {
+fn resolve_registry_builder_identity(configured: Option<&str>) -> String {
     if let Some(value) = std::env::var("FRANKEN_NODE_BUILDER_ID")
         .ok()
         .and_then(trim_nonempty)
@@ -1390,23 +1531,8 @@ pub(crate) fn resolve_registry_builder_identity() -> String {
         return value;
     }
 
-    match config::Config::resolve(None, CliOverrides::default()) {
-        Ok(resolved) => {
-            if let Some(value) = resolved
-                .config
-                .registry
-                .builder_identity
-                .and_then(trim_nonempty)
-            {
-                return value;
-            }
-        }
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                "registry publish: failed resolving config for builder identity; falling back to hostname"
-            );
-        }
+    if let Some(value) = configured.and_then(trim_nonempty) {
+        return value;
     }
 
     if let Some(hostname) = resolve_local_hostname() {
@@ -1423,9 +1549,7 @@ pub(crate) fn resolve_registry_builder_identity() -> String {
 pub(crate) fn collect_git_provenance_context(workspace: &Path) -> GitProvenanceContext {
     let source_repository_url =
         match run_git_capture_stdout(workspace, &["remote", "get-url", "origin"]) {
-            Ok(value) => {
-                trim_nonempty(value).map(|url| strip_repository_url_credentials(&url))
-            }
+            Ok(value) => trim_nonempty(value).map(|url| strip_repository_url_credentials(&url)),
             Err(error) => {
                 tracing::warn!(
                     workspace = %workspace.display(),
@@ -1476,6 +1600,7 @@ pub(crate) fn collect_git_provenance_context(workspace: &Path) -> GitProvenanceC
 
 pub(crate) fn collect_registry_publish_provenance_context(
     package_path: &Path,
+    configured_builder: Option<&str>,
 ) -> RegistryPublishProvenanceContext {
     let workspace = package_path
         .parent()
@@ -1483,7 +1608,7 @@ pub(crate) fn collect_registry_publish_provenance_context(
         .unwrap_or_else(|| Path::new("."));
     RegistryPublishProvenanceContext {
         git: collect_git_provenance_context(workspace),
-        builder_identity: resolve_registry_builder_identity(),
+        builder_identity: resolve_registry_builder_identity(configured_builder),
         build_timestamp_epoch: current_epoch_seconds(),
     }
 }
@@ -1504,24 +1629,6 @@ pub(crate) fn build_registry_publish_links(
         expires_at_epoch: build_timestamp_epoch.saturating_add(86_400),
         revoked: false,
     }]
-}
-
-pub(crate) fn build_registry_publish_request(
-    package_path: &Path,
-    content_hash: &str,
-    version: &str,
-    signing_material: &Ed25519SigningMaterial,
-    runtime_authority: Option<&ArtifactRuntimeAuthority>,
-) -> Result<RegistrationRequest> {
-    let provenance_context = collect_registry_publish_provenance_context(package_path);
-    build_registry_publish_request_with_context(
-        package_path,
-        content_hash,
-        version,
-        signing_material,
-        provenance_context,
-        runtime_authority,
-    )
 }
 
 pub(crate) fn validate_registry_publish_version(version: &str) -> Result<&str> {
@@ -1692,6 +1799,16 @@ pub(crate) fn parse_min_assurance(raw: Option<u8>) -> Result<Option<u8>> {
     }
 }
 
+// A clean source observation is required for the highest inventory score.
+// Neither the score nor the recorded SLSA claim satisfies a hosted minimum.
+fn publication_assurance(extension: &SignedExtension) -> u8 {
+    let score = extension_assurance_level(extension);
+    match extension.provenance.custom_claims.get("source_dirty") {
+        Some(value) if value == "false" => score,
+        _ => score.min(4),
+    }
+}
+
 pub(crate) fn extension_assurance_level(extension: &SignedExtension) -> u8 {
     let mut score = 1_u8;
 
@@ -1771,37 +1888,42 @@ pub(crate) fn render_registry_search_results(
     rows: &[RegistrySearchDisplayRow],
     query: &str,
     min_assurance: Option<u8>,
+    require_hosted_build: bool,
 ) -> String {
     if rows.is_empty() {
         return format!(
-            "registry search: no extensions matched query=`{query}` min_assurance={}",
+            "registry search: no extensions matched query=`{query}` min_assurance={} require_hosted_build={require_hosted_build}",
             min_assurance.map_or_else(|| "none".to_string(), |value| value.to_string())
         );
     }
 
     let mut lines = Vec::with_capacity(rows.len() + 3);
     lines.push(format!(
-        "registry search: query=`{query}` min_assurance={}",
+        "registry search: query=`{query}` min_assurance={} require_hosted_build={require_hosted_build}",
         min_assurance.map_or_else(|| "none".to_string(), |value| value.to_string())
     ));
     lines.push(
-        "extension_id | name | publisher | status | assurance | artifact_path | integrity"
+        "extension_id | name | publisher | status | assurance | artifact_path | integrity | asserted_slsa | verified_slsa | tier | reason"
             .to_string(),
     );
     lines.push(
-        "------------ | ---- | --------- | ------ | --------- | ------------- | ---------"
+        "------------ | ---- | --------- | ------ | --------- | ------------- | --------- | ------------- | ------------- | ---- | ------"
             .to_string(),
     );
     for row in rows {
         lines.push(format!(
-            "{} | {} | {} | {} | {} | {} | {}",
-            row.extension_id,
-            row.name,
-            row.publisher,
+            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            row.extension_id.escape_debug(),
+            row.name.escape_debug(),
+            row.publisher.escape_debug(),
             row.status,
             row.assurance,
-            row.artifact_path,
-            row.integrity_status
+            row.artifact_path.escape_debug(),
+            row.integrity_status,
+            row.build.asserted_slsa_level,
+            row.build.verified_slsa_level,
+            row.build.tier,
+            row.build.reason
         ));
     }
     lines.join("\n")
@@ -1890,7 +2012,9 @@ pub(crate) fn handle_registry_publish(args: &cli::RegistryPublishArgs) -> Result
         .map(|path| -> Result<ArtifactRuntimeAuthority> {
             let bytes = crate::bounded_read(path, MAX_RUNTIME_AUTHORITY_BYTES)
                 .with_context(|| format!("failed reading runtime authority {}", path.display()))?;
-            let mut authority: ArtifactRuntimeAuthority = serde_json::from_slice(&bytes)
+            let value = frankenengine_verifier_sdk::incident_bundle::decode_evidence_json(&bytes)
+                .context("invalid publisher runtime authority JSON")?;
+            let mut authority: ArtifactRuntimeAuthority = serde_json::from_value(value)
                 .context("invalid publisher runtime authority JSON")?;
             authority.allowed_capabilities.sort();
             authority
@@ -1911,11 +2035,20 @@ pub(crate) fn handle_registry_publish(args: &cli::RegistryPublishArgs) -> Result
         }
     };
     let signing_material = load_registry_publish_signing_material(signing_key_path)?;
-    let request = build_registry_publish_request(
+    let policy = config::Config::resolve(None, CliOverrides::default())
+        .context("cannot resolve registry publication policy")?
+        .config
+        .registry;
+    let provenance_context = collect_registry_publish_provenance_context(
+        &args.package_path,
+        policy.builder_identity.as_deref(),
+    );
+    let request = build_registry_publish_request_with_context(
         &args.package_path,
         &content_hash,
         &args.version,
         &signing_material,
+        provenance_context,
         runtime_authority.as_ref(),
     )?;
     ensure_local_registry_artifact_capacity(
@@ -1950,6 +2083,12 @@ pub(crate) fn handle_registry_publish(args: &cli::RegistryPublishArgs) -> Result
         .query(&extension_id)
         .ok_or_else(|| anyhow::anyhow!("registry publish stored entry is missing"))?
         .clone();
+    let assurance = publication_assurance(&published);
+    anyhow::ensure!(
+        assurance >= policy.minimum_assurance_level,
+        "registry publish assurance {assurance} is below registry.minimum_assurance_level {}",
+        policy.minimum_assurance_level
+    );
     let stored = persist_local_registry_artifact(
         &project_root,
         &args.package_path,
@@ -1980,6 +2119,10 @@ pub(crate) fn handle_registry_publish(args: &cli::RegistryPublishArgs) -> Result
         artifact_path: artifact_path.as_str(),
         manifest_path: manifest_path.as_str(),
         integrity: verification.status.label(),
+        assurance: verification.assurance(&published),
+        minimum_assurance_level: policy.minimum_assurance_level,
+        state_scope: "publication",
+        build: verification.assess_build(&stored, None),
         entries: registry.list(None).len(),
         revocations: registry.revocations().len(),
         audit_records: registry.audit_log().len(),
@@ -1988,7 +2131,7 @@ pub(crate) fn handle_registry_publish(args: &cli::RegistryPublishArgs) -> Result
     };
     emit_json_or_human(&report, args.json, || {
         format!(
-            "registry publish: extension_id={} name={} status={} content_sha256={} publisher_key_id={} signing_key_source={} signing_key_path={} artifact_path={} manifest_path={} integrity={}\nregistry state: entries={} revocations={} audit_records={} content_hash={}",
+            "registry publish: extension_id={} name={} status={} content_sha256={} publisher_key_id={} signing_key_source={} signing_key_path={} artifact_path={} manifest_path={} integrity={} assurance={} asserted_slsa={} verified_slsa={} tier={} reason={}\nregistry admission: entries={} revocations={} audit_records={} content_hash={}",
             report.extension_id,
             report.name,
             report.status,
@@ -1999,6 +2142,11 @@ pub(crate) fn handle_registry_publish(args: &cli::RegistryPublishArgs) -> Result
             report.artifact_path,
             report.manifest_path,
             report.integrity,
+            report.assurance,
+            report.build.asserted_slsa_level,
+            report.build.verified_slsa_level,
+            report.build.tier,
+            report.build.reason,
             report.entries,
             report.revocations,
             report.audit_records,
@@ -2013,6 +2161,10 @@ pub(crate) const REGISTRY_PUBLISH_CLI_SCHEMA_VERSION: &str = "franken-node/regis
 
 #[derive(Debug, Serialize)]
 pub(crate) struct RegistryPublishCliReport<'a> {
+    assurance: u8,
+    minimum_assurance_level: u8,
+    state_scope: &'static str,
+    build: RegistryBuildAssessment,
     pub(crate) schema_version: &'static str,
     pub(crate) command: &'static str,
     pub(crate) extension_id: &'a str,
@@ -2040,17 +2192,26 @@ pub(crate) fn handle_registry_search(args: &cli::RegistrySearchArgs) -> Result<(
     let project_root = std::env::current_dir()
         .context("failed resolving current directory for registry search")?;
     let min_assurance = parse_min_assurance(args.min_assurance)?;
-    let rows = local_registry_search_rows(&project_root, &args.query, min_assurance)?;
+    let proof = load_hosted_build(&args.build)?;
+    let require_hosted_build = args.build.require_hosted_build || proof.is_some();
+    let rows = local_registry_search_rows(
+        &project_root,
+        &args.query,
+        min_assurance,
+        require_hosted_build,
+        proof.as_ref(),
+    )?;
     let report = RegistrySearchCliReport {
         schema_version: REGISTRY_SEARCH_CLI_SCHEMA_VERSION,
         command: "registry.search",
         query: &args.query,
         min_assurance,
+        require_hosted_build,
         matched: rows.len(),
         rows: &rows,
     };
     emit_json_or_human(&report, args.json, || {
-        render_registry_search_results(&rows, &args.query, min_assurance)
+        render_registry_search_results(&rows, &args.query, min_assurance, require_hosted_build)
     })?;
     Ok(())
 }
@@ -2059,6 +2220,10 @@ pub(crate) const REGISTRY_VERIFY_CLI_SCHEMA_VERSION: &str = "franken-node/regist
 
 #[derive(Debug, Serialize)]
 pub(crate) struct RegistryVerifyCliReport<'a> {
+    ok: bool,
+    assurance: u8,
+    build: RegistryBuildAssessment,
+    require_hosted_build: bool,
     pub(crate) schema_version: &'static str,
     pub(crate) command: &'static str,
     pub(crate) extension_id: &'a str,
@@ -2077,9 +2242,17 @@ pub(crate) fn handle_registry_verify(args: &cli::RegistryVerifyArgs) -> Result<(
         .context("failed resolving current directory for registry verify")?;
     let artifact = find_local_registry_artifact(&project_root, &args.extension_id)?;
     let verification = inspect_local_registry_artifact(&artifact);
+    let proof = load_hosted_build(&args.build)?;
+    let require_hosted_build = args.build.require_hosted_build || proof.is_some();
+    let build = verification.assess_build(&artifact, proof.as_ref());
     let artifact_path = registry_relative_display_path(&verification.artifact_path, &project_root);
     let manifest_path = registry_relative_display_path(&artifact.manifest_path, &project_root);
     let report = RegistryVerifyCliReport {
+        ok: verification.status == RegistryArtifactIntegrityStatus::Verified
+            && (!require_hosted_build || build.hosted.is_some()),
+        assurance: verification.assurance(&artifact.manifest.extension),
+        build,
+        require_hosted_build,
         schema_version: REGISTRY_VERIFY_CLI_SCHEMA_VERSION,
         command: "registry.verify",
         extension_id: artifact.manifest.extension.extension_id.as_str(),
@@ -2089,29 +2262,39 @@ pub(crate) fn handle_registry_verify(args: &cli::RegistryVerifyArgs) -> Result<(
         manifest_path: manifest_path.as_str(),
         detail: verification.detail.as_str(),
     };
-    if verification.status != RegistryArtifactIntegrityStatus::Verified {
+    if !report.ok {
         if args.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
             fail_closed_after_json();
         }
         anyhow::bail!(
-            "registry verify failed: extension_id={} integrity={} archived={} artifact_path={} manifest_path={} detail={}",
+            "registry verify failed: extension_id={} integrity={} archived={} artifact_path={} manifest_path={} assurance={} asserted_slsa={} verified_slsa={} tier={} reason={} detail={}",
             artifact.manifest.extension.extension_id,
             verification.status.label(),
             artifact.archived,
             artifact_path,
             manifest_path,
+            report.assurance,
+            report.build.asserted_slsa_level,
+            report.build.verified_slsa_level,
+            report.build.tier,
+            report.build.reason,
             verification.detail
         );
     }
     emit_json_or_human(&report, args.json, || {
         format!(
-            "registry verify: extension_id={} integrity={} archived={} artifact_path={} manifest_path={} detail={}",
+            "registry verify: extension_id={} integrity={} archived={} artifact_path={} manifest_path={} assurance={} asserted_slsa={} verified_slsa={} tier={} reason={} detail={}",
             report.extension_id,
             report.integrity,
             report.archived,
             report.artifact_path,
             report.manifest_path,
+            report.assurance,
+            report.build.asserted_slsa_level,
+            report.build.verified_slsa_level,
+            report.build.tier,
+            report.build.reason,
             report.detail
         )
     })?;
@@ -2351,7 +2534,7 @@ mod registry_command_tests {
 
     #[test]
     fn render_registry_search_results_handles_empty_rows() {
-        let rendered = render_registry_search_results(&[], "nomatch", Some(4));
+        let rendered = render_registry_search_results(&[], "nomatch", Some(4), false);
         assert!(rendered.contains("no extensions matched"));
         assert!(rendered.contains("query=`nomatch`"));
     }
@@ -2468,7 +2651,10 @@ mod registry_command_tests {
             request.provenance.links[0].role,
             supply_chain::provenance::ChainLinkRole::Publisher
         );
-        assert_eq!(request.provenance.links[0].signer_id, request.signature.key_id);
+        assert_eq!(
+            request.provenance.links[0].signer_id,
+            request.signature.key_id
+        );
         assert_eq!(
             request.provenance.custom_claims.get("source_dirty"),
             Some(&"false".to_string())
@@ -2889,7 +3075,8 @@ mod registry_command_tests {
             persist_registry_artifact_fixture(temp.path(), "plugin.fnext", b"artifact payload");
         archive_local_registry_artifact(temp.path(), &stored).expect("archive artifact");
 
-        let rows = local_registry_search_rows(temp.path(), "plugin", None).expect("search rows");
+        let rows = local_registry_search_rows(temp.path(), "plugin", None, false, None)
+            .expect("search rows");
         assert!(
             rows.is_empty(),
             "archived artifacts should not appear in active search rows"
@@ -2902,7 +3089,8 @@ mod registry_command_tests {
         let stored =
             persist_registry_artifact_fixture(temp.path(), "plugin.fnext", b"artifact payload");
 
-        let rows = local_registry_search_rows(temp.path(), "plugin", None).expect("search rows");
+        let rows = local_registry_search_rows(temp.path(), "plugin", None, false, None)
+            .expect("search rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].extension_id, stored.manifest.extension.extension_id);
         assert_eq!(rows[0].integrity_status, "verified");
@@ -2920,10 +3108,17 @@ mod registry_command_tests {
             persist_registry_artifact_fixture(temp.path(), "plugin.fnext", b"artifact payload");
         std::fs::write(stored.artifact_path(), b"tampered payload").expect("tamper artifact");
 
-        let rows = local_registry_search_rows(temp.path(), "plugin", None).expect("search rows");
+        let rows = local_registry_search_rows(temp.path(), "plugin", None, false, None)
+            .expect("search rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].extension_id, stored.manifest.extension.extension_id);
         assert_eq!(rows[0].integrity_status, "hash-mismatch");
+        assert_eq!(rows[0].assurance, 1);
+        assert!(
+            local_registry_search_rows(temp.path(), "plugin", Some(2), false, None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2942,7 +3137,8 @@ mod registry_command_tests {
         )
         .expect("write tampered manifest");
 
-        let rows = local_registry_search_rows(temp.path(), "plugin", None).expect("search rows");
+        let rows = local_registry_search_rows(temp.path(), "plugin", None, false, None)
+            .expect("search rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].extension_id, stored.manifest.extension.extension_id);
         assert_eq!(rows[0].integrity_status, "invalid-signature");
@@ -3025,16 +3221,10 @@ mod build_context_tests {
     #[test]
     fn build_context_preserves_ssh_style_urls_without_passwords() {
         let ssh_url = "ssh://git@github.com/test-org/test-repo.git";
-        assert_eq!(
-            strip_repository_url_credentials(ssh_url),
-            ssh_url
-        );
+        assert_eq!(strip_repository_url_credentials(ssh_url), ssh_url);
 
         let scp_style = "git@github.com:test-org/test-repo.git";
-        assert_eq!(
-            strip_repository_url_credentials(scp_style),
-            scp_style
-        );
+        assert_eq!(strip_repository_url_credentials(scp_style), scp_style);
     }
 
     #[test]

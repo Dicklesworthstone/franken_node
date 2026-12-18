@@ -2208,6 +2208,304 @@ fn registry_verify_missing_extension_json_emits_error_report() {
 }
 
 #[test]
+fn registry_distinguishes_local_history_from_a_pinned_build_of_the_same_bytes() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    let source = registry_workspace();
+    let operator = tempfile::tempdir().unwrap();
+    let root = operator.path();
+    write_signing_key(&root.join("key"));
+    let package = source.path().join("plugin.fnext");
+    let publish = || {
+        let out = run_cli_in_workspace(
+            root,
+            &[
+                "registry",
+                "publish",
+                package.to_str().unwrap(),
+                "--version",
+                "1.0.0",
+                "--signing-key",
+                "key",
+                "--json",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let local = publish();
+    assert_eq!(local["entries"], 1);
+    assert_eq!(local["revocations"], 0);
+    assert_eq!(local["build"]["source_dirty"], false);
+    assert_eq!(local["build"]["tier"], "local_publisher");
+    assert_eq!(local["build"]["asserted_slsa_level"], 0);
+    assert_eq!(local["build"]["verified_slsa_level"], 0);
+    assert_eq!(local["assurance"], 5);
+    let id = local["extension_id"].as_str().unwrap();
+    let manifest = root.join(local["manifest_path"].as_str().unwrap());
+    let original = fs::read(&manifest).unwrap();
+    let mut stored: Value = serde_json::from_slice(&original).unwrap();
+    let provenance = &stored["extension"]["provenance"];
+    assert_eq!(provenance["links"].as_array().unwrap().len(), 1);
+    assert_eq!(provenance["links"][0]["role"], "publisher");
+    let run = |args: &[&str], success| {
+        let output = run_cli_in_workspace(root, args);
+        assert_eq!(output.status.success(), success, "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let refused = run(
+        &["registry", "verify", id, "--require-hosted-build", "--json"],
+        false,
+    );
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["integrity"], "verified");
+    assert_eq!(refused["build"]["reason"], "NO_INDEPENDENT_BUILD_EVIDENCE");
+    let empty = run(&["registry", "search", "auth-guard", "--json"], true);
+    assert_eq!(
+        empty["matched"], 0,
+        "test registrations must stay out of search"
+    );
+
+    // Sign an external platform statement using a second authority. This
+    // exercises the protocol and does not claim an actual hosted execution.
+    let builder = SigningKey::from_bytes(&[37; 32]);
+    let revision = provenance["vcs_commit_sha"].as_str().unwrap();
+    let input = hex::encode(Sha256::digest(fs::read(&package).unwrap()));
+    let policy = json!({
+        "schema_version": "franken-node/hosted-build-policy/v1",
+        "publisher_public_key_hex": stored["publisher_public_key_hex"],
+        "builder_public_key_hex": hex::encode(builder.verifying_key().as_bytes()),
+        "package_name": "plugin", "version": "1.0.0",
+        "builder_id": "https://builder.example/platform", "build_type": "https://builder.example/copy",
+        "invocation_id": "invocation-42", "source_repository_url": "https://example.com/acme/plugin.git",
+        "input_sha256": input, "vcs_commit_sha": revision, "external_parameters": {}
+    });
+    fs::write(root.join("policy.json"), policy.to_string()).unwrap();
+    let statement = json!({
+        "_type": "https://in-toto.io/Statement/v1", "predicateType": "https://slsa.dev/provenance/v1",
+        "subject": [{"name": "plugin.fnext", "digest": {"sha256": input}}],
+        "predicate": {
+            "buildDefinition": {
+                "buildType": "https://builder.example/copy", "externalParameters": {},
+                "resolvedDependencies": [{"uri": "https://example.com/acme/plugin.git",
+                    "digest": {"gitCommit": revision, "sha256": input}}]
+            },
+            "runDetails": {"builder": {"id": "https://builder.example/platform"},
+                "metadata": {"invocationId": "invocation-42"}}
+        }
+    });
+    let attest = |statement: &Value, signer: &SigningKey| {
+        let body = statement.to_string();
+        let pae = format!(
+            "DSSEv1 28 application/vnd.in-toto+json {} {body}",
+            body.len()
+        );
+        let envelope = json!({
+            "payloadType": "application/vnd.in-toto+json", "payload": STANDARD.encode(body),
+            "signatures": [{"sig": STANDARD.encode(signer.sign(pae.as_bytes()).to_bytes())}]
+        });
+        fs::write(root.join("proof.json"), envelope.to_string()).unwrap();
+    };
+    let verify = |id: &str, success| {
+        run(
+            &[
+                "registry",
+                "verify",
+                id,
+                "--builder-policy",
+                "policy.json",
+                "--build-attestation",
+                "proof.json",
+                "--json",
+            ],
+            success,
+        )
+    };
+    let publisher = SigningKey::from_bytes(&[42; 32]);
+    attest(&statement, &publisher);
+    assert!(
+        verify(id, false)["error"]
+            .as_str()
+            .unwrap()
+            .contains("INVALID_BUILDER_SIGNATURE")
+    );
+    let mut different = statement.clone();
+    different["subject"][0]["digest"]["sha256"] = json!("01".repeat(32));
+    attest(&different, &builder);
+    assert_eq!(
+        verify(id, false)["build"]["reason"],
+        "BUILD_PACKAGE_MISMATCH"
+    );
+    attest(&statement, &builder);
+    let approved = verify(id, true);
+    assert_eq!(approved["build"]["verified_slsa_level"], 2);
+    assert_eq!(approved["build"]["asserted_slsa_level"], 0);
+    assert_eq!(approved["build"]["hosted"]["package_sha256"], input);
+    assert_eq!(fs::read(&manifest).unwrap(), original);
+
+    // Dirty metadata on the same bytes must not inherit the clean result.
+    fs::write(source.path().join("untracked"), "new").unwrap();
+    let dirty = publish();
+    assert_eq!(dirty["build"]["source_dirty"], true);
+    assert_eq!(dirty["build"]["asserted_slsa_level"], 0);
+    assert_eq!(dirty["assurance"], 4);
+    let dirty_id = dirty["extension_id"].as_str().unwrap();
+    assert_eq!(
+        verify(dirty_id, false)["build"]["reason"],
+        "SOURCE_DIRTY_OR_UNKNOWN"
+    );
+    let search = run(
+        &[
+            "registry",
+            "search",
+            "plugin",
+            "--min-assurance",
+            "5",
+            "--builder-policy",
+            "policy.json",
+            "--build-attestation",
+            "proof.json",
+            "--json",
+        ],
+        true,
+    );
+    assert_eq!(search["matched"], 1);
+    assert_eq!(search["rows"][0]["extension_id"], id);
+    assert_eq!(search["rows"][0]["build"]["verified_slsa_level"], 2);
+
+    // A genuine old publisher signature covering both roles remains readable.
+    let proof = &mut stored["extension"]["provenance"];
+    proof["slsa_level_claim"] = json!(2);
+    let mut second = proof["links"][0].clone();
+    second["role"] = json!("build_system");
+    proof["links"].as_array_mut().unwrap().push(second);
+    resign_published_provenance(&mut stored, &publisher);
+    let historical = serde_json::to_vec(&stored).unwrap();
+    fs::write(&manifest, &historical).unwrap();
+    let inspect = run(&["registry", "verify", id, "--json"], true);
+    assert_eq!(inspect["build"]["asserted_slsa_level"], 2);
+    assert_eq!(inspect["build"]["verified_slsa_level"], 0);
+    assert_eq!(inspect["integrity"], "verified");
+    assert_eq!(fs::read(&manifest).unwrap(), historical);
+    stored["extension"]["provenance"]["links"][1]["revoked"] = json!(true);
+    resign_published_provenance(&mut stored, &publisher);
+    fs::write(&manifest, stored.to_string()).unwrap();
+    let rejected = verify(id, false);
+    assert_ne!(rejected["integrity"], "verified");
+    assert_eq!(rejected["build"]["verified_slsa_level"], 0);
+    let duplicate = String::from_utf8(original).unwrap().replacen(
+        r#""source_dirty":"#,
+        r#""source_dirty":"true","source_dirty":"#,
+        1,
+    );
+    fs::write(&manifest, duplicate).unwrap();
+    let ambiguous = run(&["registry", "verify", id, "--json"], false);
+    assert_eq!(ambiguous["ok"], false);
+    assert!(
+        ambiguous["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed parsing")
+    );
+}
+
+#[test]
+fn publish_enforces_resolved_assurance_before_storage_and_reserves_the_manifest_name() {
+    let source = registry_workspace();
+    let operator = tempfile::tempdir().unwrap();
+    let root = operator.path();
+    write_signing_key(&root.join("key"));
+    let publish = |file: &str, minimum: &str| {
+        Command::new(resolve_binary_path())
+            .current_dir(root)
+            .env("FRANKEN_NODE_REGISTRY_MINIMUM_ASSURANCE_LEVEL", minimum)
+            .args(["registry", "publish"])
+            .arg(source.path().join(file))
+            .args(["--version", "1.0.0", "--signing-key", "key", "--json"])
+            .output()
+            .unwrap()
+    };
+    let clean = publish("plugin.fnext", "5");
+    assert!(clean.status.success(), "{clean:?}");
+    let row: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(row["minimum_assurance_level"], 5);
+    assert_eq!(row["assurance"], 5);
+    let entries = collect_manifest_paths(&registry_artifacts_root(root));
+    assert_eq!(entries.len(), 1);
+    fs::write(source.path().join("artifact.manifest.json"), "payload").unwrap();
+    for (name, minimum, reason) in [
+        (
+            "plugin.fnext",
+            "5",
+            "below registry.minimum_assurance_level",
+        ),
+        (
+            "plugin.fnext",
+            "6",
+            "cannot resolve registry publication policy",
+        ),
+        ("artifact.manifest.json", "4", "reserved registry package"),
+    ] {
+        let out = publish(name, minimum);
+        assert!(!out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            report["error"].as_str().unwrap().contains(reason),
+            "{report}"
+        );
+        assert_eq!(
+            collect_manifest_paths(&registry_artifacts_root(root)),
+            entries
+        );
+    }
+}
+
+#[test]
+fn local_publication_refuses_unknown_source_and_partial_platform_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    write_signing_key(&dir.path().join("signing.key"));
+    fs::write(dir.path().join("plugin.tgz"), "untracked").unwrap();
+    for (args, reason) in [
+        (
+            vec![
+                "registry",
+                "publish",
+                "plugin.tgz",
+                "--version",
+                "1.2.3",
+                "--signing-key",
+                "signing.key",
+                "--json",
+            ],
+            "Git origin",
+        ),
+        (
+            vec![
+                "registry",
+                "search",
+                "plugin",
+                "--builder-policy",
+                "pins",
+                "--json",
+            ],
+            "together",
+        ),
+    ] {
+        let out = run_cli_in_workspace(dir.path(), &args);
+        assert!(!out.status.success(), "{out:?}");
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            result["error"].as_str().unwrap().contains(reason),
+            "{result}"
+        );
+    }
+    assert!(!registry_artifacts_root(dir.path()).exists());
+}
+
+#[test]
 fn registry_publish_succeeds_with_operator_managed_signing_key() {
     let workspace = registry_workspace();
     let signing_key_path = workspace.path().join("keys/publisher.ed25519");

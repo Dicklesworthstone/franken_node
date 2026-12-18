@@ -342,6 +342,20 @@ pub struct LocalRegistryArtifactManifest {
     pub extension: SignedExtension,
 }
 
+impl LocalRegistryArtifactManifest {
+    /// Use the same unambiguous decoder for inventory and execution. Map
+    /// members such as operator signatures must not use last-value-wins.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_ARTIFACT_BYTES,
+            "registry manifest exceeds its byte bound"
+        );
+        let value = frankenengine_verifier_sdk::incident_bundle::decode_evidence_json(bytes)
+            .context("ambiguous or invalid registry JSON")?;
+        serde_json::from_value(value).context("invalid registry manifest fields")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactVerificationFailure {
     HashMismatch,
@@ -738,7 +752,7 @@ impl PublisherSourceGraphApproval {
         };
         let manifest_path = absolute_artifact_path(manifest_path)?;
         let manifest_bytes = read_artifact_file(&manifest_path, MAX_ARTIFACT_BYTES)?;
-        let manifest: LocalRegistryArtifactManifest = serde_json::from_slice(&manifest_bytes)
+        let manifest = LocalRegistryArtifactManifest::decode(&manifest_bytes)
             .context("invalid local registry artifact manifest")?;
         anyhow::ensure!(
             artifact_file_name_is_safe(&manifest.artifact_file_name),

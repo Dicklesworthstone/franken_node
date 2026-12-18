@@ -5078,6 +5078,21 @@ pub struct RegistryPublishArgs {
     pub json: bool,
 }
 
+#[derive(Debug, clap::Args)]
+pub struct RegistryBuildArgs {
+    /// Require independently verified hosted provenance, separate from local integrity.
+    #[arg(long)]
+    pub require_hosted_build: bool,
+
+    /// Independently retained builder and publisher policy. Requires --build-attestation.
+    #[arg(long)]
+    pub builder_policy: Option<PathBuf>,
+
+    /// Signed DSSE SLSA v1 statement. Supplying evidence requires a hosted match.
+    #[arg(long)]
+    pub build_attestation: Option<PathBuf>,
+}
+
 #[derive(Debug, Parser)]
 pub struct RegistrySearchArgs {
     /// Search query.
@@ -5086,9 +5101,12 @@ pub struct RegistrySearchArgs {
     #[arg(default_value = "")]
     pub query: String,
 
-    /// Minimum assurance level (1-5).
+    /// Minimum internal registry score (1-5), independent of SLSA Build levels.
     #[arg(long)]
     pub min_assurance: Option<u8>,
+
+    #[command(flatten)]
+    pub build: RegistryBuildArgs,
 
     /// Emit a schema-versioned JSON report instead of the human table.
     #[arg(long)]
@@ -5102,6 +5120,9 @@ pub struct RegistryVerifyArgs {
     /// `franken-node/registry-error-cli/v1` instead of a human clap error.
     #[arg(default_value = "")]
     pub extension_id: String,
+
+    #[command(flatten)]
+    pub build: RegistryBuildArgs,
 
     /// Emit a schema-versioned JSON report instead of the human one-liner.
     #[arg(long)]
