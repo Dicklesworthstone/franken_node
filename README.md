@@ -7137,6 +7137,78 @@ A Bun disagreement can coexist with a passing Node match, but a timeout or
 truncated stream on **any** of the three legs prevents a pass. Elapsed time
 helps diagnose a slow case and stays out of the equality comparison.
 
+#### Distinguishing builds and policies offline
+
+When two builds report the same version but behave differently, run
+[`compat_diagnostics.py`](scripts/compat_diagnostics.py) separately from the
+full suite. Supply trusted executable paths and independently recorded
+SHA-256 values as 64 lowercase hex digits. Repeat `--candidate` for up to
+eight distinct builds. Use a disposable machine suitable for executing the
+selected binaries. The generated projects use loopback HTTP and attempt a
+local write without an explicit grant.
+
+```bash
+run=$(mktemp -d)
+python3 scripts/compat_diagnostics.py \
+  --node "$NODE_BIN" "$NODE_SHA256" --bun "$BUN_BIN" "$BUN_SHA256" \
+  --candidate local "$FRANKEN_NODE_BIN" "$PRODUCT_SHA256" \
+  --output-dir "$run/live"
+jq '{decision,unknowns,pairs:.observed.unresolved,minima:.observed.minimum_sets}' "$run/live/diagnosis.json"
+```
+
+Three batches run seven guest programs against Node, Bun and each product
+profile. An eighth question checks whether the migration scanner ignores
+an HTTP call mentioned only in a comment and a string. Each invocation has
+a five-second limit. A policy denial can be correct even when the references
+succeed. Inspect `attempts.jsonl` for the cause, native execution marker,
+output hashes, command, exit and duration. Guest output and generated
+configuration contents stay private.
+
+Exit 0 means every pair was distinguishable with complete, stable answers.
+Exit 1 means `unknown`. Read the report in either case. Exit 2 indicates
+invalid inputs or an operational error. To recompute from retained data,
+pass `--replay "$run/live/attempts.jsonl" "$ATTEMPTS_SHA256"` with a fresh
+`--output-dir` and the digest from the original invocation. The offline
+reader also accepts `--archive "$LAB_ZIP" "$LAB_SHA256"` for the historical
+ambition lab packet. It never executes archive contents.
+
+An unrecognized command or missing native marker cannot distinguish a
+pair. Historical failure encodings appear separately under
+`descriptive_only`. The report lists all shortest distinguishing sets,
+the pairs lost when a question is removed and the minimum Hamming distance
+for complete observations. A distance of one means a single changed answer
+can erase a distinction. Always inspect the stream result even if the
+minimum set omits it. Diagnostics never route requests, change policy,
+skip corpus cases or grant release credit.
+
+#### Reducing a strict stream overflow
+
+Use the same pinned binaries to investigate a pipeline that reaches its
+sink and then fails before its completion callback.
+
+```bash
+python3 scripts/stream_pipeline_reducer.py \
+  --node "$NODE_BIN" "$NODE_SHA256" --bun "$BUN_BIN" "$BUN_SHA256" \
+  --candidate local "$FRANKEN_NODE_BIN" "$PRODUCT_SHA256" \
+  --seed 1 2 --output-dir "$run/stream"
+jq '.results["local/strict"]' "$run/stream/reduction.json"
+```
+
+The seed specifies the number of input chunks and identity transforms.
+The reducer tests up to 64 variants in three batches. It retains a smaller
+case only when both references complete in order and the native strict
+run consistently prints exactly `x\n` before overflowing at depth 32.
+A partial search retains the best reproducer observed. The original
+four-stage fixture, callback trace, deep recursion and ungranted file
+write run separately. Stack sampling can change depth. Generated frame
+locations alone cannot tell you whether the guest or stream implementation
+spent the budget.
+
+Exit 0 means the strict failure reproduced with both safety controls
+observed for every candidate. Exit 1 covers a completed seed, a partial
+search or inconclusive evidence. Exit 2 indicates invalid input or an
+operational error. Inspect `attempts.jsonl` for the individual results.
+
 #### Why the Node version belongs in a compatibility report
 
 The [readable stream fixture](crates/franken-node/tests/fixtures/compat_corpus/stream_ext/0023_stream_readable_read.js)
