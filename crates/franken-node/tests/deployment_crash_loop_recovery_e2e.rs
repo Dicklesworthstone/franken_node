@@ -2330,6 +2330,74 @@ fn reconcile_completes_interrupted_activation_without_starting_a_guest() {
 }
 
 #[test]
+fn competing_reconcilers_commit_one_activation_and_neither_replays_the_guest() {
+    for stage in ["intent", "history"] {
+        let drill = Drill::new();
+        let release = drill.root.path().join("releases/1.0.0");
+        let (directory, manifest) = drill.publish_release_with_config(
+            "1.0.0",
+            "require('fs').appendFileSync('attempts.txt', 'x');\n",
+            &release,
+            Some("profile = \"legacy-risky\"\n"),
+        );
+        drill.install_published("1.0.0", &directory, &manifest);
+        drill.interrupt_activation(stage);
+        let transaction = drill.state_path("transactions/0000000001.json");
+        let original = fs::read(&transaction).expect("signed pending activation");
+        let sink = release.join("attempts.txt");
+        let start = std::sync::Barrier::new(2);
+        let reconcile = |operator| {
+            start.wait();
+            drill.ok(
+                drill.root.path(),
+                &[
+                    "deploy",
+                    "reconcile",
+                    "app",
+                    "--operator-id",
+                    operator,
+                    "--json",
+                ],
+            )
+        };
+        let responses = std::thread::scope(|scope| {
+            let first = scope.spawn(|| reconcile("ops-a"));
+            let second = reconcile("ops-b");
+            [first.join().expect("first reconciler"), second]
+        });
+        let mut committed = 0;
+        for report in responses {
+            assert_eq!(report["workload_started"], false, "{stage}: {report}");
+            assert!(report.get("run").is_none(), "{stage}: {report}");
+            if report["reconciled"].as_bool().expect("reconcile decision") {
+                committed += 1;
+                assert_eq!(report["activation"]["sequence"], 1);
+                assert_eq!(report["activation"]["release_id"], "1.0.0");
+            } else {
+                assert!(report["activation"].is_null(), "{stage}: {report}");
+            }
+        }
+        assert_eq!(committed, 1, "{stage}");
+        assert_eq!(fs::read(&transaction).unwrap(), original);
+        let status = drill.status();
+        assert!(status["pending_activation"].is_null());
+        assert_eq!(status["activations"].as_array().unwrap().len(), 1);
+        assert_eq!(status["active"]["release_id"], "1.0.0");
+        assert_eq!(status["releases"][0]["healthy_runs"], 0);
+        assert!(!sink.exists(), "reconciliation launched a guest at {stage}");
+
+        let (code, run) = drill.run();
+        assert_eq!(code, Some(0), "{stage}: {run}");
+        assert_eq!(run["phase"], "healthy");
+        assert_eq!(run["observation_authentication"]["verified"], true);
+        assert_eq!(fs::read(&sink).unwrap(), b"x");
+        assert_eq!(drill.reconcile()["reconciled"], false);
+        assert_eq!(drill.status()["releases"][0]["healthy_runs"], 1);
+        assert_eq!(fs::read(&sink).unwrap(), b"x");
+    }
+}
+
+#[test]
 fn reconcile_completes_interrupted_crash_recovery_without_automatic_restart() {
     for stage in ["intent", "history", "recovery"] {
         let drill = Drill::new();
