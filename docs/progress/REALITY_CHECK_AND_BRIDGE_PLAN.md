@@ -2,7 +2,7 @@
 
 ## Comprehensive reality check — 2026-12-18 America/New_York
 
-**Keep release qualification red.** A developer can run a small native application, revoke its admission, capture a denial and verify the resulting signed bundle. Default permissions still prevent most of the selected project workloads from producing their expected files. Two incident decisions need immediate attention. The production counterfactual reported a change when the operator selected the **same policy**. Safe-mode diagnostics labeled an unavailable recovery command as validated. Start R.121 and R.106 in parallel.
+**Keep release qualification red.** A developer can run a small native application, revoke its admission, capture a denial and verify the resulting signed bundle. Default permissions still prevent most of the selected project workloads from producing their expected files. Two incident decisions need immediate attention. The production counterfactual reported a change when the operator selected the **same policy**. Safe-mode diagnostics labeled an unavailable recovery command as validated. Start R.121 and R.106 in parallel. The [fourth revision](#fourth-revision--check-what-survives-a-failed-command) adds a third decision. Before advising a retry, establish which effects have already happened.
 
 **Zero of seven outcomes has release-qualified evidence on this cut.** The seven are the union of [charter §5](../PRODUCT_CHARTER.md) and [program §13](../plans/PLAN_TO_CREATE_FRANKEN_NODE.md). An unmeasured improvement remains unknown. Only the narrow successful paths below merit a working label. The December 12 entry and earlier entries describe other versions.
 
@@ -251,6 +251,65 @@ The project uses Beads, so Phase 3a applies before and after the three revisions
 **Validated graph.** 4,698 issues, 4,408 closed, 208 in progress, 79 open and three blocked. Added 21 open and revised 11 existing issues since `05638bedf`. No closures or priority changes. Lint is clean for all 32. Both graph tools and a separate topological sort found zero cycles. All 32 reach R.91 or are R.91. Of 35 rows in `br --no-db ready --limit 0`, ten are new producers and zero are new verifiers. `bv --robot-triage` counts 126 actionable items under its own rules. Its first picks are R.31, R.81 and R.121. The actionable plan identifies `bd-sq3lm` as the largest dependency. None of the ten priority suggestions has high confidence. The forecast still routes through R.58 → R.59 → R.42 → bd-28sz → bd-z7bt → R.91. This path does not estimate when external witnesses will supply evidence.
 
 The supporting packet contains the section and requirement indices, per-task trace, a 100-row initiative assessment, the three CLI trees, probe outcomes, statistical checks and reviewed issue data. The 100 historic criteria include 45 partial, 53 unproven and two contradicted by the recovery failure. These are assessment categories for the whole criterion, with no release-credit percentage inferred. The remaining review units retain their original text and reference mapping pending independent adjudication. Source and product behavior remain unchanged by the review.
+
+### Fourth revision — check what survives a failed command
+
+**A failed command can leave completed work behind.** I ran the same strict pipeline twice by hand in a private project. Both processes exited 1. After the first exit the file contained `x`. After the second it contained `xx`. Each ledger recorded one allowed write. These were two explicit invocations. The experiment establishes the consequence of a blind rerun. It does not show the supervisor retrying an operation or bypassing authority.
+
+The local executable was `a3ada383` from the versions table, with Node 26.15.0 and Bun 1.4.5 as references. All four programs below used a separate fresh directory per build, policy and grant condition. In each product case I placed `XDG_STATE_HOME` outside the guest, ran `init --out-dir . --profile PROFILE --json`, checked that `result.txt` was absent, then ran `run case.cjs --policy PROFILE --grant-output result.txt --json` twice, reading the file after each exit. The no-grant controls omitted the grant. References ran the same guests directly. Each run had a five-second timeout.
+
+| Guest | Granted strict | Granted balanced | Each reference |
+|---|---|---|---|
+| Stream through two identity transforms into append | Both exit 1 at depth 32, x then xx | Both complete, x then xx | Both complete, x then xx |
+| Throw immediately before direct append | Both exit 1, absent twice | Both exit 1, absent twice | Both exit 1, absent twice |
+| Throw immediately after direct append | Both exit 1, x then xx | Both exit 1, x then xx | Both exit 1, x then xx |
+| Direct append with no throw | Both complete, x then xx | Both complete, x then xx | Both complete, x then xx |
+
+For the direct cases use `const fs=require("node:fs")`, `fs.appendFileSync("result.txt","x")` and, where specified, `throw new Error("stop")`. For the pipeline use `require("stream")`, `Readable.from(["x"])`, two transforms each passing its input to `cb(null,c)`, a writable appending `c.toString()` to the same file before calling `cb()`, and a completion callback printing `err==null`. Both throwing variants returned the same exception text in the granted product runs. A terminal error alone cannot tell an operator which occurred.
+
+All 16 ungranted product attempts exited 1 and left no file. The before-throw program never reached its append. Across 32 product and 16 reference runs, the product had 32 distinct run receipt IDs, 12 one-write ledgers and 20 empty ledgers. Every product ledger used `trace_id=franken_node:0`. Use authenticated run and session identity, issuer and sequence to join evidence. A local trace label alone would merge the entire product population. The counts describe observed output fields and external reads. They do not authenticate the signatures or establish crash durability.
+
+#### Acceptance tests for the three earlier findings
+
+* **Recovery.** Ten additional reads of the local safe-mode state repeated the false rollback flag. For one known inverse, check seven predicates in order. Require a typed inverse, authorized actor and scope, signed prior target, fresh epoch, applicable approval, compatible holds and unused nonce. Only mask `0x7f` can qualify under the finite assumptions. Removing each check admits one extra missing-bit case. Separately prove that a real transition consumes authorization once and reaches the intended healthy state. Preserve inspection on exhaustion. The direct table check and the search over possible recovery paths have different bounds.
+* **Replay.** The same-policy report counted one change out of one. Its outer labels were deny to deny while the recorded write and counterfactual effect were allow to deny. A strict write with scope succeeds and the same capture without scope refuses. Given only the profile, both histories are possible. Separate recorded fact, reconstructed baseline and intervention. Require authenticated dependencies or return the two conflicting histories and the missing fact. Stop exact claims after divergence.
+* **Compatibility.** Across three batches of the three product builds and three policies, four yes/no probes distinguished 36 of 36 pairs. Three bits can encode only eight possibilities. Of eight columns, two minimum sets used the inert scanner, loopback HTTP and ungranted write plus either assertion or resolution. Both missed the failing stream. The minimum distance was one even with all eight columns. Treat differing or missing evidence as a reason to run the full investigation. Keep all original release checks.
+
+The diagnostic used 189 clean guest runs, 42 live reference runs and 27 separate scanner attempts. The first 189 product attempts placed protected storage inside the guest and were excluded as setup refusals. In a separate 56-run reduction, only the one-chunk, two-transform strict cases on local and enterprise failed, three times apiece. All six printed `x` before the depth error. Empty input and fewer transforms completed. Changing the sink to a scoped write left the file in all three local strict failures. Enterprise and published rejected that grant option. Preserve the strict depth limit and test actual guest recursion separately.
+
+#### The missing acknowledgement
+
+After an interruption the same local observation can be consistent with **zero or one** external writes. Repeating the operation risks a duplicate in the second history. Declaring success loses the first. Preserve containment and seek a trusted provider observation. An authenticated no-effect result must still allow an independently authorized recovery. A newly requested user action remains separate.
+
+I explored an illustrative transition model with two actors already holding the same preflight, one durable reservation, one possible epoch change, hold and restart, cancellation, a sink and an acknowledgement. Its 216 reachable states and 564 transitions had no duplicate write or admission under a stale epoch or hold. Both hidden counts reached the same uncertain local state. Three deliberate mutations exposed short counterexamples.
+
+| Omitted rule | Shortest failing sequence |
+|---|---|
+| Single use | A reserves, admits and applies, then B reserves, admits and applies |
+| Check current epoch | Rotate, reserve, admit |
+| Hold on lost acknowledgement | Reserve, admit, apply, restart, admit, apply |
+
+This model assumes durable reservation and a reliable outside observation when present. It omits real storage, expiry, provider protocols and deployment integration. It supplies test cases for R.153. The product already preserves indeterminate native effects in `runtime/deployment.rs` and tests panic-after-effect containment in `deployment_crash_loop_recovery_e2e.rs`. Extend those guarantees to the observed ordinary failure boundary and explicitly count process starts as well as writes.
+
+#### Work and independent checks
+
+| Start and implementation | Independent check | Required outcome |
+|---|---|---|
+| R.121 and R.142 feed R.143 | R.122 | Prove eligibility, consume the witness once, verify actual health and preserve holds. |
+| R.106 → R.144 → R.145 | R.107 | Bind effective inputs and prove ambiguity or a consistent exact result. |
+| R.146 | R.147 | Recompute minimal diagnostics, reject drift and prove no loss of full coverage. |
+| R.148 → R.149 | R.150 | Explain the depth boundary, then require completion on the installed strict candidate. |
+| R.151 | R.152 | Verify the completed prefix and uncertainty against external observation across restart. |
+| R.153, R.151 and R.143 feed R.154 | R.155 after R.152 | Reconcile competing intents without repeating a protected effect. Preserve legitimate new actions. |
+| R.156 combines R.145, R.146, R.149 and R.154 | R.157 after R.107, R.122, R.147, R.150 and R.155 | Repeat on one authenticated candidate with unseen schedules, interference and rollback. R.91 consumes the separate verdict. |
+
+The new history check uses bounded model checking and a witness ledger (graveyard §§6.18 and 0.19). Estimated impact, confidence, reuse, effort and adoption friction of 5, 4, 5, 3 and 2 give a planning score of 16.7. A duplicate protected effect or stale authorization disqualifies a design. A withheld safe retry carries a smaller availability cost. Start with one local append, two operators and bounded exploration. Retain the frontier and abstain on exhaustion. No global exactly-once claim follows.
+
+Measure each change alone before composition. The prior doctor median was 140.03 ms across ten warm reads, insufficient for tails. Compare matched p50/p95/p99 against proposed overhead ratios of 1.05/1.05/1.10 while retaining tighter existing limits. Use live incumbents in the same invocation for speed claims. Stage shadow, canary and expansion only after the independent checks. On failure preserve inspection, authenticated history, containment and full tests. None of these experiments establishes a current build, a speedup or a qualified release.
+
+**Graph after the fourth revision.** Added 16 open children R.142–157 and 26 blocking dependencies, including the three additions to existing verifiers. Extended seven existing issues without closing or reprioritizing any. Of 4,714 issues, 95 are open, 208 in progress, three blocked and 4,408 closed. The 40 rows in `br --no-db ready --limit 0 --json` include five new starts, R.142, R.146, R.148, R.151 and R.153. None of the new independent checks is ready. Broader `bv` triage counted 131 actionable tasks and ranked R.121, R.106 and R.151 first.
+
+The review passes checked overlap with existing work, prerequisites, coverage against the live cases, failure and budget boundaries, independent observations, a second model's review and the final exported graph. The review tightened the distinction between a process start and a write, separated the 128 Boolean inputs from the bounded transition search and made actual stream completion necessary for closure. All 23 touched records passed lint. Both graph tools and a separate sort found no cycles. All 23 reach R.91 or are R.91. These checks cover work planning. The independent product verifications remain open.
 
 ## Comprehensive reality check — 2026-12-12 America/New_York
 
