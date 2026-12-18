@@ -3245,6 +3245,12 @@ fn authenticated_failed_run_record(
             receipt["receipt_id"].as_str().expect("receipt identity")
         ));
     if evidence["host_effect_ledger"].is_null() {
+        assert_eq!(evidence["effect_evidence"]["status"], "unknown");
+        assert!(
+            evidence["effect_evidence"]
+                .get("recorded_entries")
+                .is_none()
+        );
         assert!(
             !record_path.exists(),
             "an unavailable finalized ledger must not acquire a fabricated run record"
@@ -3255,6 +3261,35 @@ fn authenticated_failed_run_record(
     let verifying_key = receipt_verifying_key(workspace);
     let record = parse_verified_run_ledger_record(&record_bytes, receipt, &verifying_key)
         .expect("the complete failed receipt and run record authenticate");
+    let verified = &evidence["effect_evidence"];
+    assert_eq!(verified["status"], "verified_ledger");
+    assert_eq!(verified["receipt_id"], receipt["receipt_id"]);
+    assert_eq!(verified["receipt_hash"], receipt["receipt_hash"]);
+    assert_eq!(evidence["external_state"], "unobserved");
+    let identity = &evidence["dispatch"]["runtime_evidence_identity_capture"];
+    assert_eq!(verified["session_nonce"], identity["session_nonce"]);
+    assert_eq!(
+        verified["product_root_key_id"],
+        identity["product_root_key_id"]
+    );
+    assert_eq!(
+        verified["recorded_entries"],
+        record["host_effect_ledger"]["entries"]
+            .as_array()
+            .unwrap()
+            .len()
+    );
+    assert_eq!(
+        verified["chain_head_hash"],
+        record["host_effect_ledger"]["chain_head_hash"]
+    );
+    {
+        use sha2::Digest;
+        assert_eq!(
+            verified["record_sha256"],
+            hex::encode(sha2::Sha256::digest(&record_bytes))
+        );
+    }
     assert_eq!(record["receipt_snapshot"], *receipt);
     assert_eq!(record["host_effect_ledger"], evidence["host_effect_ledger"]);
     assert_eq!(
@@ -4017,6 +4052,85 @@ fn incident_coverage_accepts_only_native_inputs_bound_to_the_authenticated_run()
 }
 
 #[test]
+fn ordinary_failure_preserves_prior_writes_and_never_treats_the_ledger_as_file_state() {
+    let mut sessions = std::collections::BTreeSet::new();
+    let mut runs = std::collections::BTreeSet::new();
+    const APPEND: &str = "fs.appendFileSync('result.txt','x');";
+    for (body, contents, denied) in [
+        ("throw new Error('stop');".to_owned(), None, 0),
+        (format!("{APPEND}throw new Error('stop');"), Some("x"), 0),
+        (
+            format!("{APPEND}{APPEND}throw new Error('stop');"),
+            Some("xx"),
+            0,
+        ),
+        (
+            format!("{APPEND}fs.appendFileSync('neighbor.txt','y');"),
+            Some("x"),
+            1,
+        ),
+    ] {
+        let source = format!("const fs=require('node:fs');{body}");
+        let (dir, result) = run_app_with_policy(
+            &source,
+            "strict",
+            &["--grant-output", "result.txt", "--json"],
+        );
+        let evidence: Value = serde_json::from_str(&result.stdout).unwrap();
+        let (_, receipt) = persisted_failed_run_receipt(dir.path(), &result, &evidence);
+        let record = authenticated_failed_run_record(dir.path(), &evidence, &receipt);
+        let observed = dir.path().join("result.txt");
+        assert_eq!(observed.exists(), contents.is_some());
+        assert!(!dir.path().join("neighbor.txt").exists());
+        if denied == 1 {
+            assert_eq!(receipt["write_refusal"]["stage"], "recorded_denial");
+            assert_eq!(receipt["write_refusal"]["sequence"], 1);
+        } else {
+            assert!(receipt["write_refusal"].is_null());
+        }
+        assert_eq!(evidence["external_state"], "unobserved");
+        let summary = &evidence["effect_evidence"];
+        if let Some(expected) = contents {
+            assert_eq!(std::fs::read_to_string(observed).unwrap(), expected);
+            assert!(record.is_some());
+            assert_eq!(summary["completed_writes"], expected.len());
+            assert_eq!(summary["denied_writes"], denied);
+            assert_eq!(summary["failed_writes"], 0);
+            assert!(sessions.insert(summary["session_nonce"].as_str().unwrap().to_owned()));
+            assert!(runs.insert(summary["receipt_id"].as_str().unwrap().to_owned()));
+        } else if record.is_some() {
+            assert_eq!(summary["recorded_entries"], 0);
+        }
+    }
+    let source =
+        format!("const fs=require('node:fs');{APPEND}console.log('kept');throw new Error('stop');");
+    let (dir, result) = run_app_with_policy(&source, "strict", &["--json"]);
+    let blocked: Value = serde_json::from_str(&result.stdout).unwrap();
+    let (_, receipt) = persisted_failed_run_receipt(dir.path(), &result, &blocked);
+    assert_eq!(receipt["write_refusal"]["stage"], "capability_gate");
+    assert!(receipt["write_refusal"].get("sequence").is_none());
+    assert!(!dir.path().join("result.txt").exists());
+    if let Some(record) = authenticated_failed_run_record(dir.path(), &blocked, &receipt) {
+        assert_eq!(record["host_effect_ledger"]["effect_count"], 0);
+    }
+    for flag in [None, Some("--console-only")] {
+        let mut args = vec!["--grant-output", "result.txt"];
+        args.extend(flag);
+        let (dir, output) = run_app_with_policy(&source, "strict", &args);
+        assert_eq!(output.exit_code, Some(1));
+        assert_eq!(std::fs::read(dir.path().join("result.txt")).unwrap(), b"x");
+        if flag.is_some() {
+            assert_eq!(output.stdout, "kept\n");
+            assert!(!output.stderr.contains("External state"));
+        } else {
+            assert!(output.stdout.contains("completed writes=1"));
+            assert!(output.stdout.contains("External state unobserved"));
+            assert!(!output.stdout.contains("complete for the attempt"));
+        }
+    }
+}
+
+#[test]
 fn a_pure_throw_with_no_console_still_persists_a_failed_run_receipt() {
     let (dir, outcome) = run_app(THROW_APP, &["--json"]);
     let evidence: Value = serde_json::from_str(&outcome.stdout).unwrap_or_else(|error| {
@@ -4291,6 +4405,16 @@ fn receipt_persistence_failure_preserves_the_guest_error_and_console() {
     );
     assert!(evidence.get("receipt").is_none());
     assert!(evidence.get("receipt_path").is_none());
+    assert_eq!(evidence["effect_evidence"]["status"], "unknown");
+    assert_eq!(
+        evidence["effect_evidence"]["reason_code"],
+        "PERSISTENCE_FAILED"
+    );
+    assert!(
+        evidence["effect_evidence"]
+            .get("completed_writes")
+            .is_none()
+    );
     assert_ne!(evidence["success"], true);
     assert_eq!(
         std::fs::read(&receipts_root).expect("obstruction remains a regular file"),

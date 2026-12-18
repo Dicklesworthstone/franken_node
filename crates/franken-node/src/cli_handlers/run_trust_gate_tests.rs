@@ -1438,6 +1438,8 @@ mod run_trust_gate_tests {
             parser_budget: None,
             process_shape_read_allowed: None,
             filesystem_write_policy: None,
+            host_policy: None,
+            write_refusal: None,
             execution_limits: None,
             native_replay_payload_sha256: None,
             native_module_graph: None,
@@ -1488,6 +1490,12 @@ mod run_trust_gate_tests {
                 roots: BTreeSet::new(),
                 files: BTreeSet::from(["report.txt".to_owned()]),
             }),
+            host_policy: Some(ops::engine_dispatcher::HostPolicyReport {
+                capabilities: BTreeSet::from(["env_read".to_owned()]),
+                environment_names_sha256: Some("12".repeat(32)),
+                publisher_ceiling_sha256: Some("34".repeat(32)),
+            }),
+            write_refusal: Some(ops::engine_dispatcher::NativeWriteRefusal::CapabilityGate),
             parser_refusal: None,
             #[cfg(feature = "engine")]
             guest_exception: None,
@@ -1538,6 +1546,16 @@ mod run_trust_gate_tests {
                     .map(|value| value.process_shape_read_allowed)
             );
             assert_eq!(
+                receipt.core.write_refusal,
+                settings.as_ref().and_then(|value| value.write_refusal)
+            );
+            assert_eq!(
+                receipt.core.host_policy.as_ref(),
+                settings
+                    .as_ref()
+                    .and_then(|value| value.host_policy.as_ref())
+            );
+            assert_eq!(
                 receipt.core.filesystem_write_policy,
                 settings.and_then(|value| value.filesystem_write_policy)
             );
@@ -1562,6 +1580,32 @@ mod run_trust_gate_tests {
         }
         assert_eq!(hashes.len(), 3, "unknown, denied, and allowed are distinct");
         assert_eq!(ids.len(), 3, "grant changes cannot reuse a run identity");
+    }
+
+    #[test]
+    fn effective_host_policy_is_bound_to_run_identity_even_for_a_failed_guest() {
+        let mut core = sample_failed_run_receipt_core();
+        let mut ids = BTreeSet::from([issued_run_id(&core)]);
+        let mut hashes = BTreeSet::from([compute_run_execution_receipt_hash(&core).unwrap()]);
+        for (environment, ceiling, granted) in [
+            (None, None, false),
+            (Some("11"), None, false),
+            (Some("11"), None, true),
+            (Some("11"), Some("33"), true),
+            (Some("22"), Some("33"), true),
+        ] {
+            core.host_policy = Some(ops::engine_dispatcher::HostPolicyReport {
+                capabilities: if granted {
+                    BTreeSet::from(["env_read".to_owned()])
+                } else {
+                    BTreeSet::new()
+                },
+                environment_names_sha256: environment.map(|tag| tag.repeat(32)),
+                publisher_ceiling_sha256: ceiling.map(|tag| tag.repeat(32)),
+            });
+            assert!(ids.insert(issued_run_id(&core)));
+            assert!(hashes.insert(compute_run_execution_receipt_hash(&core).unwrap()));
+        }
     }
 
     #[test]

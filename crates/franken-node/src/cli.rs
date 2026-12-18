@@ -4797,13 +4797,13 @@ pub struct IncidentCounterfactualArgs {
     #[arg(long = "key-dir", alias = "trusted-key-dir")]
     pub trusted_key_dir: Option<PathBuf>,
 
-    /// Independently trusted original run-receipt key. Required by native
-    /// counterfactual execution before captured guest code may execute.
+    /// Independently trusted original run-receipt key. Pair with the runtime
+    /// key for verified production scope. Both are required by the native model.
     #[arg(long)]
     pub trusted_run_public_key: Option<PathBuf>,
 
     /// Independently trusted product-root key for the original runtime identity
-    /// and effect ledger. Required by --model native.
+    /// and effect ledger. Pair with the run key for production profile changes.
     #[arg(long)]
     pub trusted_runtime_public_key: Option<PathBuf>,
 
@@ -4816,8 +4816,8 @@ pub struct IncidentCounterfactualArgs {
     /// Decision model used to evaluate the recorded timeline: `synthetic` (a
     /// sandboxed risk-score stand-in, the default) or `production`, which
     /// re-decides every host effect a run-captured incident recorded under the
-    /// runtime profile named by `--policy`, using the run path's own capability
-    /// table. The chosen model is labeled in the report and bound into the
+    /// runtime profile named by `--policy`, preserving recorded scope and denials.
+    /// The chosen model is labeled in the report and bound into the
     /// counterfactual digest. `native` executes the captured program with
     /// --deny-capability and --deny-module restrictions, preserving the original
     /// runtime settings and using only authenticated captured inputs and host results.

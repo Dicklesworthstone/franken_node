@@ -182,6 +182,20 @@ pub(crate) fn build_run_execution_receipt(
                     .as_ref()
                     .and_then(|settings| settings.filesystem_write_policy.clone())
             }),
+        host_policy: dispatch
+            .engine_decision
+            .as_ref()
+            .and_then(|decision| decision.host_policy.clone())
+            .or_else(|| {
+                dispatch
+                    .invocation_settings
+                    .as_ref()
+                    .and_then(|settings| settings.host_policy.clone())
+            }),
+        write_refusal: dispatch
+            .invocation_settings
+            .as_ref()
+            .and_then(|settings| settings.write_refusal),
         native_replay_payload_sha256: dispatch
             .native_replay
             .as_ref()
@@ -1784,6 +1798,107 @@ pub(crate) fn render_run_execution_receipt_summary(
 pub(crate) const RUN_FAILURE_EFFECT_EVIDENCE_SCHEMA: &str =
     "franken-node/run-failure-effect-evidence/v2";
 
+/// A claim about entries in one authenticated run record. Neither the local
+/// trace label nor matching payload hashes identify a unique attempt.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum FailedRunEffects {
+    VerifiedLedger {
+        receipt_id: String,
+        receipt_hash: String,
+        session_nonce: String,
+        product_root_key_id: String,
+        record_sha256: String,
+        chain_head_hash: String,
+        recorded_entries: usize,
+        completed_writes: usize,
+        denied_writes: usize,
+        failed_writes: usize,
+    },
+    Unknown {
+        reason_code: &'static str,
+    },
+}
+
+fn failed_run_effects(
+    ledger: Option<&ops::engine_dispatcher::HostEffectLedger>,
+    persisted: Option<(&Path, &RunCommandOutput)>,
+    persistence_error: Option<&str>,
+) -> FailedRunEffects {
+    use runtime::effect_receipt::{EffectKind, PolicyOutcome};
+    let unknown = |reason_code| FailedRunEffects::Unknown { reason_code };
+    if persistence_error.is_some() {
+        return unknown("PERSISTENCE_FAILED");
+    }
+    let Some((project_root, output)) = persisted else {
+        return unknown("NO_PERSISTED_RUN");
+    };
+    if ledger != output.dispatch.host_effect_ledger.as_ref() {
+        return unknown("CONFLICTING_LEDGER_COPIES");
+    }
+    let Some(ledger) = ledger else {
+        return unknown("NO_FINALIZED_LEDGER");
+    };
+    // Reopen the durable evidence via the incident verifier. Failure here
+    // must not suppress the guest's original error or console output.
+    let Ok(bytes) = bounded_read(
+        Path::new(&output.receipt_path),
+        crate::MAX_GENERAL_FILE_BYTES,
+    ) else {
+        return unknown("RECEIPT_UNREADABLE");
+    };
+    let Ok(receipt) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return unknown("RECEIPT_INVALID");
+    };
+    if serde_json::to_value(&output.receipt).as_ref().ok() != Some(&receipt) {
+        return unknown("RECEIPT_MISMATCH");
+    }
+    let Ok(authenticated) = load_authenticated_run_ledger_record(project_root, &receipt) else {
+        return unknown("RUN_RECORD_UNVERIFIED");
+    };
+    if &authenticated.record.host_effect_ledger != ledger {
+        return unknown("CONFLICTING_LEDGER_COPIES");
+    }
+    #[cfg(feature = "engine")]
+    if serde_json::to_value(&output.dispatch.runtime_evidence_identity_capture)
+        .ok()
+        .as_ref()
+        != Some(&authenticated.runtime_evidence_identity_capture)
+    {
+        return unknown("SESSION_IDENTITY_MISMATCH");
+    }
+    let Some(session_nonce) = authenticated.runtime_evidence_identity_capture["session_nonce"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+    else {
+        return unknown("SESSION_IDENTITY_UNAVAILABLE");
+    };
+    let mut completed_writes = 0;
+    let mut denied_writes = 0;
+    let mut failed_writes = 0;
+    for entry in &ledger.entries {
+        if entry.receipt.effect_kind == EffectKind::FsWrite {
+            match &entry.receipt.policy_outcome {
+                PolicyOutcome::Allowed { .. } => completed_writes += 1,
+                PolicyOutcome::Denied { .. } => denied_writes += 1,
+                PolicyOutcome::Failed { .. } => failed_writes += 1,
+            }
+        }
+    }
+    FailedRunEffects::VerifiedLedger {
+        receipt_id: authenticated.record.receipt_id,
+        receipt_hash: authenticated.record.receipt_hash,
+        session_nonce: session_nonce.to_owned(),
+        product_root_key_id: authenticated.product_root_key_id,
+        record_sha256: hex::encode(sha2::Sha256::digest(authenticated.record_json.as_bytes())),
+        chain_head_hash: ledger.chain_head_hash.clone(),
+        recorded_entries: ledger.entries.len(),
+        completed_writes,
+        denied_writes,
+        failed_writes,
+    }
+}
+
 /// Surface the host-effect ledger recovered from a failed native run, plus the
 /// failure reason and the guest's captured output.
 ///
@@ -1798,12 +1913,13 @@ pub(crate) fn emit_failed_run_effect_evidence(
     error: &str,
     json: bool,
     console_only: bool,
-    persisted: Option<&RunCommandOutput>,
+    persisted: Option<(&Path, &RunCommandOutput)>,
     persistence_error: Option<&str>,
 ) -> Result<()> {
     if console_only {
         return Ok(());
     }
+    let effects = failed_run_effects(ledger, persisted, persistence_error);
     if json {
         let mut evidence = serde_json::json!({
             "schema_version": RUN_FAILURE_EFFECT_EVIDENCE_SCHEMA,
@@ -1813,8 +1929,10 @@ pub(crate) fn emit_failed_run_effect_evidence(
                 "stderr": guest_output.stderr,
             },
             "host_effect_ledger": ledger,
+            "effect_evidence": effects,
+            "external_state": "unobserved",
         });
-        if let Some(output) = persisted {
+        if let Some((_, output)) = persisted {
             evidence["success"] = serde_json::Value::Bool(false);
             if let Some(stage) = output
                 .dispatch
@@ -1839,16 +1957,38 @@ pub(crate) fn emit_failed_run_effect_evidence(
         );
         return Ok(());
     }
-    if let Some(output) = persisted {
+    if let Some((_, output)) = persisted {
         println!(
             "{}",
             render_run_execution_receipt_summary(&output.receipt, Path::new(&output.receipt_path),)
         );
+        use ops::engine_dispatcher::NativeWriteRefusal;
+        match output.receipt.core.write_refusal {
+            Some(NativeWriteRefusal::CapabilityGate) => {
+                println!("Write refused at the capability gate before host admission.");
+            }
+            Some(NativeWriteRefusal::RecordedDenial { sequence }) => {
+                println!("Write refusal recorded at host effect sequence {sequence}.");
+            }
+            None => {}
+        }
     }
+    match effects {
+        FailedRunEffects::VerifiedLedger {
+            recorded_entries,
+            completed_writes,
+            denied_writes,
+            failed_writes,
+            ..
+        } => println!(
+            "Verified run ledger entries={recorded_entries}, completed writes={completed_writes}, denied writes={denied_writes}, writes with host errors={failed_writes}."
+        ),
+        FailedRunEffects::Unknown { reason_code } => {
+            println!("Failed-run effects unknown ({reason_code}).");
+        }
+    }
+    println!("External state unobserved. Check for prior effects before retrying.");
     if let Some(ledger) = ledger {
-        println!(
-            "run failed after host effects were already recorded; the signed ledger below is complete for the attempt"
-        );
         println!("{}", render_host_effect_ledger_human(ledger));
     }
     if let Some(error) = persistence_error {
@@ -4207,7 +4347,7 @@ pub(crate) fn dispatch_run_command(args: cli::RunArgs) -> Result<()> {
                 &error.to_string(),
                 json,
                 console_only,
-                Some(&output),
+                Some((&project_root, &output)),
                 None,
             )?;
         }

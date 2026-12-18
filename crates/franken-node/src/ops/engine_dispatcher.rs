@@ -7539,14 +7539,32 @@ pub struct CapturedProcessOutput {
     pub stderr: String,
 }
 
-/// The capabilities `run` grants each runtime profile, exactly as the native
-/// run path resolves them (before any signed process-spawn admission, which
-/// is configuration rather than profile). Production counterfactual replay
-/// re-decides recorded host effects against this same table.
+/// Unmodified profile defaults for callers without an invocation context.
 #[cfg(feature = "engine")]
 #[must_use]
 pub fn profile_capability_grants(profile: Profile) -> Vec<String> {
     EngineDispatcher::map_profile_to_capabilities(profile)
+}
+
+/// Resolve the same operator opt-ins for live execution and offline profile
+/// changes. Path, environment and publisher checks still apply to each request.
+#[cfg(feature = "engine")]
+#[must_use]
+pub fn invocation_capability_grants(
+    profile: Profile,
+    scoped_writes: bool,
+    environment_snapshot: bool,
+) -> Vec<String> {
+    let mut grants = profile_capability_grants(profile);
+    for (enabled, tag) in [
+        (scoped_writes, "fs_write"),
+        (environment_snapshot, "env_read"),
+    ] {
+        if enabled && !grants.iter().any(|grant| grant == tag) {
+            grants.push(tag.to_owned());
+        }
+    }
+    grants
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -7647,6 +7665,9 @@ pub struct EngineContainmentDecision {
     /// Absent for historical decisions and runs without an explicit restriction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filesystem_write_policy: Option<FilesystemWritePolicyReport>,
+    /// Effective package grants and commitments from the installed host provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_policy: Option<HostPolicyReport>,
     /// Resolved native execution limits on both lanes, from the configuration
     /// actually handed to the engine. Absent in older serialized decisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7680,6 +7701,37 @@ pub struct FilesystemWritePolicyReport {
     pub roots: std::collections::BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub files: std::collections::BTreeSet<String>,
+}
+
+/// Signed alongside the exact filesystem scope. A missing report means the
+/// invocation context is unknown. A present report with no environment digest
+/// means the provider was installed without a name snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPolicyReport {
+    pub capabilities: std::collections::BTreeSet<String>,
+    pub environment_names_sha256: Option<String>,
+    pub publisher_ceiling_sha256: Option<String>,
+}
+
+#[cfg(feature = "engine")]
+impl HostPolicyReport {
+    fn installed(
+        capabilities: &[String],
+        names: &std::collections::BTreeSet<String>,
+        ceiling: Option<&crate::extensions::artifact_contract::EffectiveCapabilityCeiling>,
+    ) -> serde_json::Result<Self> {
+        use sha2::{Digest, Sha256};
+        let digest = |bytes: Vec<u8>| hex::encode(Sha256::digest(bytes));
+        Ok(Self {
+            capabilities: capabilities.iter().cloned().collect(),
+            environment_names_sha256: (!names.is_empty())
+                .then(|| serde_json::to_vec(names).map(digest))
+                .transpose()?,
+            publisher_ceiling_sha256: ceiling
+                .map(|value| serde_json::to_vec(value).map(digest))
+                .transpose()?,
+        })
+    }
 }
 
 /// Basis explaining how a recorded host effect was attributed across loaded packages.
@@ -7835,6 +7887,15 @@ impl NativeParserRefusal {
     }
 }
 
+/// The interpreter can return the same capability error before host admission
+/// and after a scoped provider refused a write. Only the latter has a sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum NativeWriteRefusal {
+    CapabilityGate,
+    RecordedDenial { sequence: u64 },
+}
+
 /// Settings supplied to native source preparation or an orchestrator invocation.
 /// Captured source can exceed a parser limit before the orchestrator is
 /// constructed; neither that refusal nor a lowering failure proves guest execution.
@@ -7849,6 +7910,10 @@ pub struct NativeInvocationSettings {
     /// operation can still fail, including a write outside this scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filesystem_write_policy: Option<FilesystemWritePolicyReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_policy: Option<HostPolicyReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_refusal: Option<NativeWriteRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parser_refusal: Option<NativeParserRefusal>,
     /// Terminal diagnostic from the failed guest's interpreter. Omitted on
@@ -7868,6 +7933,8 @@ impl NativeInvocationSettings {
             execution_limits,
             process_shape_read_allowed: decision.process_shape_read_allowed?,
             filesystem_write_policy: decision.filesystem_write_policy.clone(),
+            host_policy: decision.host_policy.clone(),
+            write_refusal: None,
             parser_refusal: None,
             #[cfg(feature = "engine")]
             guest_exception: None,
@@ -7924,6 +7991,9 @@ pub fn verify_parser_refusal_receipt(
             && receipt["process_shape_read_allowed"] == settings.process_shape_read_allowed
             && receipt["filesystem_write_policy"]
                 == serde_json::to_value(&settings.filesystem_write_policy)?
+            && receipt["host_policy"] == serde_json::to_value(&settings.host_policy)?
+            && settings.write_refusal.is_none()
+            && receipt["write_refusal"].is_null()
             && receipt["execution_limits"] == serde_json::to_value(settings.execution_limits)?
             && settings.execution_limits.selected_lane.is_none(),
         "parser refusal settings do not match the receipt"
@@ -8045,10 +8115,10 @@ impl EngineExecutionLimitsReport {
 /// forge evidence. It carries only content hashes, not the addressed bytes; full
 /// CAS byte-binding verification requires exporting a replay bundle.
 ///
-/// An empty `entries` (with `effect_count == 0`) is the honest representation of
-/// "the program produced no host effects" — never fabricated, never deny-only by
-/// default.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// An authenticated empty ledger means this provider recorded zero entries.
+/// It does not distinguish an early capability refusal from a pure guest trap
+/// and cannot prove the absence of all externally observable effects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostEffectLedger {
     /// Stable schema tag (`schema_versions::HOST_EFFECT_LEDGER`).
     pub schema_version: String,
@@ -11586,6 +11656,7 @@ fn engine_containment_decision(
             ambient_authority_grant == AmbientAuthorityGrant::TrustedProcessShape,
         ),
         filesystem_write_policy: None,
+        host_policy: None,
         execution_limits: Some(execution_limits.with_selected_lane(result.lane)),
         frozen_modules: None,
         clock_epoch_ms: None,
@@ -16243,21 +16314,11 @@ impl EngineDispatcher {
                 "Run through the authenticated native-session supervisor; never invoke the private worker directly",
             ));
         }
-        let mut capabilities = Self::map_profile_to_capabilities(config.profile);
-        if config.runtime.has_scoped_filesystem_writes()
-            && !capabilities
-                .iter()
-                .any(|capability| capability == "fs_write")
-        {
-            capabilities.push("fs_write".to_string());
-        }
-        if !config.runtime.environment_allowlist.is_empty()
-            && !capabilities
-                .iter()
-                .any(|capability| capability == "env_read")
-        {
-            capabilities.push("env_read".to_string());
-        }
+        let mut capabilities = invocation_capability_grants(
+            config.profile,
+            config.runtime.has_scoped_filesystem_writes(),
+            !config.runtime.environment_allowlist.is_empty(),
+        );
         if let Some(admission) = process_spawn_admission {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -17124,6 +17185,8 @@ impl EngineDispatcher {
             parser_refusal: None,
             guest_exception: None,
             filesystem_write_policy: None,
+            host_policy: None,
+            write_refusal: None,
             process_shape_read_allowed: ambient_authority_grant
                 == AmbientAuthorityGrant::TrustedProcessShape,
         };
@@ -17535,6 +17598,19 @@ impl EngineDispatcher {
                     None => host_io,
                 };
                 orchestrator.set_host_io(host_io, Some(recorder));
+                invocation_settings.host_policy = Some(
+                    HostPolicyReport::installed(
+                        &package.capabilities,
+                        &config.runtime.environment_allowlist,
+                        publisher_host_ceiling.as_ref(),
+                    )
+                    .map_err(|error| {
+                        native_engine_spawn_error_with_telemetry_cleanup(
+                            format!("Could not commit installed host policy: {error}"),
+                            &mut telemetry_guard,
+                        )
+                    })?,
+                );
                 if config.runtime.has_scoped_filesystem_writes() {
                     use frankenengine_engine::capability::RuntimeCapability;
                     let granted = package.capabilities.iter().any(|capability| {
@@ -17776,7 +17852,31 @@ impl EngineDispatcher {
                             });
                     }
                     use frankenengine_engine::baseline_interpreter::InterpreterError;
+                    use frankenengine_engine::capability::RuntimeCapability;
                     use frankenengine_engine::execution_orchestrator::OrchestratorError;
+                    if let OrchestratorError::Interpreter(InterpreterError::CapabilityDenied {
+                        capability,
+                    }) = error.primary_error()
+                        && RuntimeCapability::from_tag_str(capability)
+                            == Some(RuntimeCapability::FsWrite)
+                    {
+                        use crate::runtime::effect_receipt::{EffectKind, PolicyOutcome};
+                        let granted = package.capabilities.iter().any(|tag| {
+                            RuntimeCapability::from_tag_str(tag) == Some(RuntimeCapability::FsWrite)
+                        });
+                        if !granted {
+                            settings.write_refusal = Some(NativeWriteRefusal::CapabilityGate);
+                        } else if let Some(entry) = host_effect_ledger
+                            .as_ref()
+                            .and_then(|ledger| ledger.entries.last())
+                            && entry.receipt.effect_kind == EffectKind::FsWrite
+                            && matches!(&entry.receipt.policy_outcome, PolicyOutcome::Denied { .. })
+                        {
+                            settings.write_refusal = Some(NativeWriteRefusal::RecordedDenial {
+                                sequence: entry.receipt.seq,
+                            });
+                        }
+                    }
                     let mut message = native_execution_failure_message(&error, parser_budget);
                     // The interpreter reduces a refused host operation to a
                     // generic capability failure. Recover the policy reason
@@ -17962,6 +18062,7 @@ impl EngineDispatcher {
         };
         engine_decision.frozen_modules = frozen_module_summary;
         engine_decision.filesystem_write_policy = invocation_settings.filesystem_write_policy;
+        engine_decision.host_policy = invocation_settings.host_policy;
         engine_decision.clock_epoch_ms = resolved_clock_epoch_ms;
         engine_decision.package_attribution = attribution_tracker.as_ref().map(|tracker| {
             tracker.finalize(
@@ -18538,7 +18639,12 @@ impl EngineDispatcher {
                         },
                     };
                     // File and environment reads commit the observed state.
-                    // Writes and sends produce exactly the input payload.
+                    // For a successful FsWrite, args_hash commits to the path.
+                    // pre_state_hash, result_hash and post_state_hash all
+                    // commit to the submitted payload. None hashes the old or
+                    // resulting file, its length or whether it existed. An
+                    // append and an overwrite can have identical commitments.
+                    // Count entries by sequence, never by these digests.
                     // Round trips, entropy, receives and metadata keep a
                     // distinct commitment to their consumed request bytes.
                     let pre_hash = match response {
@@ -23235,6 +23341,8 @@ mod tests {
             },
             process_shape_read_allowed: true,
             filesystem_write_policy: None,
+            host_policy: None,
+            write_refusal: None,
             parser_refusal: None,
             #[cfg(feature = "engine")]
             guest_exception: None,
@@ -23261,6 +23369,7 @@ mod tests {
             parser_budget: settings.parser_budget,
             process_shape_read_allowed: Some(settings.process_shape_read_allowed),
             filesystem_write_policy: None,
+            host_policy: settings.host_policy,
             execution_limits: Some(EngineExecutionLimitsReport {
                 selected_lane: Some(EngineExecutionLane::Throughput),
                 ..settings.execution_limits

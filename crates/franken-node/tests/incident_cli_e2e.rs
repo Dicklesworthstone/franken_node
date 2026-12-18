@@ -3679,6 +3679,190 @@ fn write_authenticated_native_candidate(
 }
 
 #[cfg(feature = "engine")]
+fn inspect_profile_swap(workspace: &Path, bundle: &str, profile: &str) -> serde_json::Value {
+    let output = run_cli_in_workspace(
+        workspace,
+        &[
+            "incident",
+            "counterfactual",
+            "--model",
+            "production",
+            "--policy",
+            profile,
+            "--bundle",
+            bundle,
+            "--trusted-public-key",
+            ".franken-node/keys/receipt-signing.pub",
+            "--json",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["executor"], "production");
+    assert_eq!(
+        report["counterfactual"]["metadata"]["invocation_event_codes"][1],
+        "HOST_POLICY_ASSUMED"
+    );
+    assert_eq!(report["changed_decisions"], 0, "{report}");
+    assert_eq!(report["decision_deltas"], json!([]));
+    let outcomes = &report["counterfactual"]["counterfactual_outcomes"];
+    assert!(outcomes.as_array().unwrap().iter().any(|point| {
+        point["rationale"]
+            .as_str()
+            .unwrap()
+            .contains("determination=scope_assumed")
+    }));
+    report
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn profile_swaps_keep_exact_output_and_refused_neighbor_even_after_guest_failure() {
+    for profile in ["strict", "balanced"] {
+        for (suffix, success, decisions) in [
+            ("", true, json!(["allow"])),
+            ("throw new Error('stop');", false, json!(["allow"])),
+            (
+                "fs.appendFileSync('neighbor.txt','y');",
+                false,
+                json!(["allow", "deny"]),
+            ),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let root = workspace.path();
+            let init = run_cli_in_workspace(
+                root,
+                &["init", "--profile", profile, "--out-dir", ".", "--json"],
+            );
+            assert!(init.status.success(), "{init:?}");
+            fs::write(
+                root.join("case.cjs"),
+                format!("const fs=require('node:fs');fs.appendFileSync('result.txt','x');{suffix}"),
+            )
+            .unwrap();
+            let run = run_cli_in_workspace(
+                root,
+                &[
+                    "run",
+                    "case.cjs",
+                    "--capture-replay",
+                    "--grant-output",
+                    "result.txt",
+                    "--json",
+                ],
+            );
+            assert_eq!(run.status.success(), success, "{run:?}");
+            let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+            let receipt = &report["receipt"];
+            assert_eq!(
+                receipt["filesystem_write_policy"]["files"],
+                json!(["result.txt"])
+            );
+            assert!(
+                receipt["host_policy"]["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("fs_write"))
+            );
+            let (name, bundle) =
+                capture_native_run_bundle(root, receipt["receipt_id"].as_str().unwrap());
+            for alternate in ["balanced", "strict"] {
+                let swap = inspect_profile_swap(root, &name, alternate);
+                assert_eq!(swap["original_policy"], profile);
+                for side in ["original_outcomes", "counterfactual_outcomes"] {
+                    let observed: Vec<_> = swap["counterfactual"][side]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|point| point["decision"] != "no_effect")
+                        .map(|point| point["decision"].clone())
+                        .collect();
+                    assert_eq!(json!(observed), decisions);
+                }
+            }
+            let doctor = run_cli_in_workspace(root, &["doctor", "expected-loss-actions", "--json"]);
+            assert!(doctor.status.success(), "{doctor:?}");
+            let observation: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+            assert!(
+                observation["workspace_telemetry"]["active_incidents"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&bundle["incident_id"])
+            );
+            assert_eq!(fs::read(root.join("result.txt")).unwrap(), b"x");
+            assert!(!root.join("neighbor.txt").exists());
+        }
+    }
+}
+
+#[cfg(feature = "engine")]
+#[test]
+fn missing_execution_inputs_warn_about_prior_writes_without_repeating_them() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let init = run_cli_in_workspace(
+        root,
+        &["init", "--profile", "strict", "--out-dir", ".", "--json"],
+    );
+    assert!(init.status.success(), "{init:?}");
+    fs::write(
+        root.join("append.cjs"),
+        "const fs=require('node:fs');fs.appendFileSync('result.txt','x');",
+    )
+    .unwrap();
+    let run = run_cli_in_workspace(
+        root,
+        &[
+            "run",
+            "append.cjs",
+            "--grant-output",
+            "result.txt",
+            "--json",
+        ],
+    );
+    assert!(run.status.success(), "{run:?}");
+    let run: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let id = run["receipt"]["receipt_id"].as_str().unwrap();
+    let captured = run_cli_in_workspace(root, &["incident", "capture", "--from-run", id, "--json"]);
+    assert!(captured.status.success(), "{captured:?}");
+    let capture: serde_json::Value = serde_json::from_slice(&captured.stdout).unwrap();
+    assert_eq!(capture["native_replay_available"], false);
+    let incident = capture["incident_id"].as_str().unwrap();
+    let exported = run_cli_in_workspace(
+        root,
+        &["incident", "bundle", "--id", incident, "--verify", "--json"],
+    );
+    assert!(exported.status.success(), "{exported:?}");
+    let bundle = format!("{incident}.fnbundle");
+    let mut args = vec![
+        "incident",
+        "replay",
+        "--bundle",
+        &bundle,
+        "--trusted-public-key",
+        ".franken-node/keys/receipt-signing.pub",
+    ];
+    let trace = run_cli_in_workspace(root, &args);
+    assert!(trace.status.success(), "{trace:?}");
+    args.push("--execute");
+    let human = run_cli_in_workspace(root, &args);
+    assert!(!human.status.success());
+    args.push("--json");
+    let json = run_cli_in_workspace(root, &args);
+    assert!(!json.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(error["ok"], false);
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    for message in [stderr.as_ref(), error["error"].as_str().unwrap()] {
+        assert!(message.contains("completed writes=1"), "{message}");
+        assert!(message.contains("read-only"), "{message}");
+        assert!(message.contains("may duplicate effects"), "{message}");
+        assert!(!message.contains("--capture-replay"), "{message}");
+    }
+    assert_eq!(fs::read(root.join("result.txt")).unwrap(), b"x");
+}
+
+#[cfg(feature = "engine")]
 #[test]
 fn native_incident_replay_preserves_explicit_environment_reads_and_private_receipts() {
     use frankenengine_node::security::lineage_tracker::secret_environment_label_set_commitment;
@@ -3737,6 +3921,15 @@ fn native_incident_replay_preserves_explicit_environment_reads_and_private_recei
             workspace.path(),
             run["receipt"]["receipt_id"].as_str().unwrap(),
         );
+        let names = &run["receipt"]["host_policy"]["environment_names_sha256"];
+        assert_eq!(names.as_str().unwrap().len(), 64);
+        for profile in ["balanced", "strict"] {
+            let swap = inspect_profile_swap(workspace.path(), &bundle, profile);
+            let rendered = swap.to_string();
+            assert!(rendered.contains("environment_snapshot=true"));
+            assert!(!rendered.contains("FNODE_CAPTURED_ENV"));
+            assert!(!rendered.contains("PRIVATE-ENV-βeta"));
+        }
         let replay = execute_native_replay_with(&bundle, |args| {
             Command::new(resolve_binary_path())
                 .current_dir(workspace.path())

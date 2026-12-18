@@ -480,10 +480,8 @@ impl SandboxedExecutor for PureSandboxedExecutor {
     }
 }
 
-/// Which capabilities each runtime profile grants on the run path. The CLI
-/// fills it from the native dispatcher's own table
-/// (`ops::engine_dispatcher::profile_capability_grants`), so the production
-/// executor decides with exactly the grants `run` enforces.
+/// Profile grants for one invocation, including fixed operator opt-ins and
+/// intersected with the capabilities the installed package actually received.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProfileGrantTable {
     grants: BTreeMap<String, BTreeSet<String>>,
@@ -520,23 +518,28 @@ pub const DETERMINATION_PATH_ASSUMED: &str = "path_assumed";
 /// run-captured incident (its signed effect-receipt chain entry) under a
 /// runtime profile, using the run path's own capability table.
 ///
-/// * The capability gate is the only profile-dependent gate on the run path:
-///   the SSRF, information-flow and sandbox gates read operator configuration
-///   that is the same under every profile. So an effect whose capability the
-///   counterfactual profile grants gets exactly the recorded gate outcome,
-///   and one it does not grant is refused at the capability gate.
+/// * The swap changes profile capabilities only. It fixes the invocation
+///   scope, publisher restrictions, individual requests and recorded gate
+///   outcomes. It cannot confer permission on an unobserved request.
 /// * Child-process spawning is authorized by a signed admission (operator
 ///   configuration), never by a profile, so a spawn keeps its recorded
 ///   outcome.
-/// * Effects refused at the original profile's capability gate never reached
-///   the host and are absent from the ledger; replay cannot decide them.
+/// * The model preserves recorded refusals. It cannot decide requests absent
+///   from the ledger. An incomplete authority chain is labelled `scope_assumed`.
 /// * After the first effect whose decision differs from the record, later
 ///   decisions are labelled `path_assumed`.
 #[derive(Debug)]
 pub struct ProductionProfileExecutor {
     table: ProfileGrantTable,
+    invocation: Option<InvocationEvidence>,
     /// First diverging sequence number seen per policy name, in replay order.
     first_divergence: std::cell::RefCell<BTreeMap<String, u64>>,
+}
+
+#[derive(Debug)]
+struct InvocationEvidence {
+    description: String,
+    complete: bool,
 }
 
 impl ProductionProfileExecutor {
@@ -544,8 +547,144 @@ impl ProductionProfileExecutor {
     pub fn new(table: ProfileGrantTable) -> Self {
         Self {
             table,
+            invocation: None,
             first_divergence: std::cell::RefCell::new(BTreeMap::new()),
         }
+    }
+
+    /// Keep a swap within the recorded request set. A recorded denial can
+    /// never become an admission when a more permissive profile is selected.
+    #[cfg(feature = "engine")]
+    pub fn from_run(
+        bundle: &ReplayBundle,
+        recorded: crate::config::Profile,
+        alternate: crate::config::Profile,
+        runtime_verified: bool,
+    ) -> anyhow::Result<Self> {
+        use crate::config::Profile;
+        use crate::ops::engine_dispatcher::{
+            FilesystemWritePolicyReport, HostPolicyReport, invocation_capability_grants,
+        };
+        use anyhow::Context;
+        use sha2::{Digest, Sha256};
+
+        let record_json = bundle.initial_state_snapshot["run_origin"]["record_json"]
+            .as_str()
+            .context("production replay requires the original run record")?;
+        let record: Value = serde_json::from_str(record_json)?;
+        let receipt = &record["receipt_snapshot"];
+        anyhow::ensure!(
+            receipt["profile"] == recorded.to_string()
+                && receipt["policy_mode"] == bundle.policy_version
+                && receipt["receipt_hash"].is_string()
+                && receipt["receipt_hash"] == bundle.initial_state_snapshot["run_receipt_hash"],
+            "recorded receipt conflicts with the bundle profile or identity"
+        );
+        let policy: Option<HostPolicyReport> =
+            serde_json::from_value(receipt["host_policy"].clone())?;
+        let writes: Option<FilesystemWritePolicyReport> =
+            serde_json::from_value(receipt["filesystem_write_policy"].clone())?;
+        let scoped_writes = writes.as_ref().is_some_and(|scope| scope.granted);
+        if let Some(scope) = &writes {
+            anyhow::ensure!(
+                (!scope.roots.is_empty() || !scope.files.is_empty())
+                    && policy
+                        .as_ref()
+                        .is_none_or(|p| p.capabilities.contains("fs_write") == scope.granted),
+                "inconsistent recorded filesystem write scope"
+            );
+        }
+        let mut environment = policy
+            .as_ref()
+            .is_some_and(|p| p.environment_names_sha256.is_some());
+        if let Some(p) = &policy {
+            anyhow::ensure!(
+                receipt["host_policy"]
+                    .get("environment_names_sha256")
+                    .is_some()
+                    && receipt["host_policy"]
+                        .get("publisher_ceiling_sha256")
+                        .is_some(),
+                "incomplete recorded host policy"
+            );
+            for digest in [&p.environment_names_sha256, &p.publisher_ceiling_sha256]
+                .into_iter()
+                .flatten()
+            {
+                anyhow::ensure!(
+                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                    "invalid recorded host policy commitment"
+                );
+            }
+        }
+        let mut admitted = BTreeSet::new();
+        for event in &bundle.timeline {
+            if event.payload.get("effect_receipt_chain_entry").is_none() {
+                continue;
+            }
+            let entry = recorded_effect_entry(event).context("invalid recorded effect")?;
+            if !matches!(entry.receipt.policy_outcome, PolicyOutcome::Denied { .. }) {
+                let tag = required_capability(&entry.receipt);
+                anyhow::ensure!(
+                    tag == effect_capability(entry.receipt.effect_kind),
+                    "recorded capability conflicts with effect kind"
+                );
+                admitted.insert(tag);
+            }
+        }
+        if policy.is_none() {
+            // Older runs did not commit to the name set. An observed read
+            // under a profile without env_read proves an opt-in for that
+            // request only. Never infer the names or any unobserved result.
+            if recorded == Profile::LegacyRisky && recorded != alternate {
+                anyhow::ensure!(
+                    !admitted.contains("env_read")
+                        && (!admitted.contains("fs_write") || scoped_writes),
+                    "original invocation scope is incomplete for this profile change"
+                );
+            } else if recorded != Profile::LegacyRisky {
+                environment = admitted.contains("env_read");
+            }
+        }
+        let table = ProfileGrantTable::new(
+            [Profile::Strict, Profile::Balanced, Profile::LegacyRisky].map(|profile| {
+                let mut grants = invocation_capability_grants(profile, scoped_writes, environment);
+                if let Some(p) = &policy {
+                    grants.retain(|tag| p.capabilities.contains(tag));
+                }
+                (profile.to_string(), grants)
+            }),
+        );
+        let baseline = table
+            .grants(&recorded.to_string())
+            .context("unknown recorded profile")?;
+        for tag in admitted {
+            anyhow::ensure!(
+                (tag == "process_spawn"
+                    && policy.as_ref().is_none_or(|p| p.capabilities.contains(tag)))
+                    || baseline.contains(tag),
+                "recorded admission conflicts with the effective capability ceiling for {tag}"
+            );
+        }
+        let mut executor = Self::new(table);
+        let origin = if runtime_verified {
+            "runtime_verified"
+        } else {
+            "export_only"
+        };
+        let record_sha256 = hex::encode(Sha256::digest(record_json.as_bytes()));
+        executor.invocation = Some(InvocationEvidence {
+            description: format!(
+                "origin={origin} record_sha256={record_sha256} scoped_writes={scoped_writes} environment_snapshot={environment} fixed=recorded_requests_and_gates"
+            ),
+            complete: policy.is_some() && runtime_verified,
+        });
+        Ok(executor)
+    }
+
+    #[must_use]
+    pub fn has_verified_scope(&self) -> bool {
+        self.invocation.as_ref().is_some_and(|scope| scope.complete)
     }
 }
 
@@ -566,12 +705,16 @@ fn required_capability(receipt: &EffectReceipt) -> &'static str {
                 "fs_write" => "fs_write",
                 "random_read" => "random_read",
                 "env_read" => "env_read",
-                // network_send / network_recv are both the profile's egress grant.
-                _ => "network_egress",
+                "network_send" | "network_recv" => "network_egress",
+                _ => "unknown",
             };
         }
     }
-    match receipt.effect_kind {
+    effect_capability(receipt.effect_kind)
+}
+
+fn effect_capability(kind: EffectKind) -> &'static str {
+    match kind {
         EffectKind::FsRead => "fs_read",
         EffectKind::FsWrite => "fs_write",
         EffectKind::NetConnect | EffectKind::HttpRequest => "network_egress",
@@ -606,6 +749,24 @@ fn production_effect_loss(receipt: &EffectReceipt, decision: &str) -> u64 {
 fn recorded_effect_entry(event: &TimelineEvent) -> Option<EffectReceiptChainEntry> {
     let entry = event.payload.get("effect_receipt_chain_entry")?;
     serde_json::from_value(entry.clone()).ok()
+}
+
+/// Count admitted writes without disclosing paths or rerunning the guest.
+/// Host failures may have produced partial effects and are kept separate.
+#[must_use]
+pub fn recorded_write_counts(bundle: &ReplayBundle) -> (usize, usize) {
+    let mut completed = 0;
+    let mut failed = 0;
+    for entry in bundle.timeline.iter().filter_map(recorded_effect_entry) {
+        if entry.receipt.effect_kind == EffectKind::FsWrite {
+            match entry.receipt.policy_outcome {
+                PolicyOutcome::Allowed { .. } => completed += 1,
+                PolicyOutcome::Failed { .. } => failed += 1,
+                PolicyOutcome::Denied { .. } => {}
+            }
+        }
+    }
+    (completed, failed)
 }
 
 impl SandboxedExecutor for ProductionProfileExecutor {
@@ -660,12 +821,12 @@ impl SandboxedExecutor for ProductionProfileExecutor {
             Some(_) => (
                 recorded,
                 match &receipt.policy_outcome {
-                    PolicyOutcome::Denied { reason } => format!(
-                        "profile `{}` grants `{capability}`; the profile-independent gate that refused it would refuse it again: {reason}",
+                    PolicyOutcome::Denied { .. } => format!(
+                        "profile `{}` grants `{capability}`; the recorded gate would refuse it again with the same scope",
                         policy.policy_name
                     ),
-                    PolicyOutcome::Failed { reason, .. } => format!(
-                        "profile `{}` grants `{capability}`; the gates allow it and the host failure is replayed: {reason}",
+                    PolicyOutcome::Failed { .. } => format!(
+                        "profile `{}` grants `{capability}`; the gates allow it and the recorded host failure is retained",
                         policy.policy_name
                     ),
                     PolicyOutcome::Allowed { .. } => format!(
@@ -688,10 +849,20 @@ impl SandboxedExecutor for ProductionProfileExecutor {
             }
             if diverged_before {
                 DETERMINATION_PATH_ASSUMED
+            } else if self
+                .invocation
+                .as_ref()
+                .is_some_and(|scope| !scope.complete)
+            {
+                "scope_assumed"
             } else {
                 DETERMINATION_EXACT
             }
         };
+        if let Some(scope) = &self.invocation {
+            rationale.push_str("; ");
+            rationale.push_str(&scope.description);
+        }
         rationale.push_str(&format!(
             "; effect={} seq={} determination={determination}",
             receipt.effect_kind.label(),
@@ -2161,6 +2332,68 @@ mod tests {
         assert_eq!(decision.decision, "no_effect");
         assert!(decision.recorded_effects.is_empty());
         assert_eq!(decision.expected_loss, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "engine")]
+    fn replay_refuses_conflicting_scope_and_limits_older_environment_evidence() {
+        use crate::config::Profile;
+        use serde_json::json;
+
+        let entries = effect_chain(vec![allowed(0, EffectKind::EnvRead, "host-io:env_read")]);
+        let event = RawEvent::new(
+            "2026-10-06T12:00:00Z",
+            EventType::PolicyEval,
+            json!({ "effect_receipt_chain_entry": entries[0] }),
+        )
+        .with_policy_version("balanced");
+        let mut bundle = generate_replay_bundle("INC-RUN-ENV", &[event]).unwrap();
+        let mut receipt = json!({
+            "profile": "balanced", "policy_mode": "balanced", "receipt_hash": "test-run",
+            "host_policy": {
+                "capabilities": ["env_read"],
+                "environment_names_sha256": "22".repeat(32),
+                "publisher_ceiling_sha256": "33".repeat(32)
+            }
+        });
+        let mut prepare = |snapshot: &Value| {
+            let record = json!({"receipt_snapshot": snapshot});
+            bundle.initial_state_snapshot = json!({
+                "run_origin": {"record_json": record.to_string()},
+                "run_receipt_hash": "test-run"
+            });
+            ProductionProfileExecutor::from_run(&bundle, Profile::Balanced, Profile::Strict, false)
+        };
+        let original = receipt.clone();
+        let request = &effect_events(&entries)[0];
+        let executor = prepare(&receipt).unwrap();
+        assert!(!executor.has_verified_scope());
+        let read = executor.evaluate_event(request, &policy("strict"));
+        assert_eq!(read.decision, "allow");
+        assert!(read.rationale.contains("scope_assumed"));
+        receipt["host_policy"]["capabilities"] = json!([]);
+        assert!(
+            prepare(&receipt).is_err(),
+            "publisher ceiling lost env_read"
+        );
+        receipt = original.clone();
+        receipt["host_policy"]["environment_names_sha256"] = Value::Null;
+        assert!(prepare(&receipt).is_err(), "no environment snapshot");
+        receipt = original.clone();
+        receipt["host_policy"]["publisher_ceiling_sha256"] = json!("invalid");
+        assert!(prepare(&receipt).is_err());
+        receipt = original;
+        receipt["host_policy"] = Value::Null;
+        let historical = prepare(&receipt).unwrap();
+        assert!(!historical.has_verified_scope());
+        assert_eq!(
+            historical
+                .evaluate_event(request, &policy("balanced"))
+                .decision,
+            "allow"
+        );
+        receipt["profile"] = json!("legacy-risky");
+        assert!(prepare(&receipt).is_err());
     }
 
     #[test]

@@ -1829,16 +1829,6 @@ pub fn rank_doctor_actions_by_expected_loss(
                 ),
             };
 
-            let rollback_command = action.command.clone().map_or_else(
-                || "none: advisory diagnostic (no automated state mutation)".to_owned(),
-                |cmd| {
-                    format!(
-                        "undo not automated; re-run `franken-node doctor workspace-pressure` to \
-                         re-observe (recommended command was: {cmd})"
-                    )
-                },
-            );
-
             ActionCandidate {
                 action_id,
                 display_name: if action.action.trim().is_empty() {
@@ -1852,7 +1842,9 @@ pub fn rank_doctor_actions_by_expected_loss(
                 uncertainty_band,
                 preconditions: Vec::new(),
                 estimated_duration: Duration::from_secs(0),
-                rollback_command,
+                // A saved report is untrusted. In particular its forward command
+                // must never be copied into an operator's recovery instructions.
+                rollback_command: "none: advisory diagnostic (no verified inverse)".to_owned(),
                 rollback_validated: false,
                 confidence,
             }
@@ -1910,6 +1902,10 @@ pub struct WorkspaceTelemetrySnapshot {
     pub safe_mode_active: bool,
     /// Entry reason or fail-closed read error when `safe_mode_active` is true.
     pub safe_mode_reason: Option<String>,
+    /// The reader also supports state stored below the workspace state directory.
+    /// Status must address whichever location actually triggered containment.
+    #[serde(default)]
+    pub safe_mode_in_state_dir: bool,
     /// True when `trust-card-registry.v1.db` or `trust-card-registry.v1.json` exists.
     pub trust_state_present: bool,
     /// Age in seconds of the newest trust-card registry artifact (`0` when absent).
@@ -1920,6 +1916,17 @@ pub struct WorkspaceTelemetrySnapshot {
     pub active_fleet_quarantines: u64,
     /// Pending deployment, quarantine, or queued runtime-lane operations.
     pub pending_operations: Vec<String>,
+    /// Signed interrupted activations observed without taking a write lock.
+    /// A snapshot is never permission to resume or supersede an activation.
+    #[serde(default)]
+    pub pending_activations: BTreeMap<String, PendingActivationObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingActivationObservation {
+    pub release_id: String,
+    pub sequence: u64,
+    pub transaction_digest: String,
 }
 
 fn push_sorted_bounded(target: &mut Vec<String>, entries: std::collections::BTreeSet<String>) {
@@ -1990,6 +1997,7 @@ fn probe_fleet_active_quarantines(fleet_state_dir: &Path) -> u64 {
 pub fn collect_workspace_operational_telemetry(
     workspace_root: &Path,
     now: DateTime<Utc>,
+    authority: Option<&crate::runtime::deployment::DeploymentAuthority>,
 ) -> WorkspaceTelemetrySnapshot {
     let dot_dir = workspace_root.join(".franken-node");
     let state_dir = dot_dir.join("state");
@@ -2002,7 +2010,8 @@ pub fn collect_workspace_operational_telemetry(
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                if path.join("incident_evidence.json").is_file()
+                if (path.join("evidence.v1.json").is_file()
+                    || path.join("incident_evidence.json").is_file())
                     && let Some(name) = path.file_name().and_then(|n| n.to_str())
                     && !name.trim().is_empty()
                 {
@@ -2022,13 +2031,15 @@ pub fn collect_workspace_operational_telemetry(
     // 2. Safe-mode containment (fail closed if unreadable/malformed).
     let mut safe_mode_active = false;
     let mut safe_mode_reason = None;
-    for candidate in [
-        dot_dir.join("safe-mode/state.json"),
-        state_dir.join("safe-mode/state.json"),
+    let mut safe_mode_in_state_dir = false;
+    for (candidate, in_state_dir) in [
+        (dot_dir.join("safe-mode/state.json"), false),
+        (state_dir.join("safe-mode/state.json"), true),
     ] {
         match crate::runtime::safe_mode::read_persisted_safe_mode(&candidate) {
             Ok(Some(controller)) if controller.is_active() => {
                 safe_mode_active = true;
+                safe_mode_in_state_dir = in_state_dir;
                 safe_mode_reason = Some(
                     controller
                         .entry_reason()
@@ -2039,6 +2050,7 @@ pub fn collect_workspace_operational_telemetry(
             Ok(_) => {}
             Err(err) => {
                 safe_mode_active = true;
+                safe_mode_in_state_dir = in_state_dir;
                 safe_mode_reason = Some(format!("unreadable safe-mode state: {err}"));
                 break;
             }
@@ -2077,16 +2089,55 @@ pub fn collect_workspace_operational_telemetry(
         pending_set.insert(format!("fleet:quarantine-holds={active_fleet_quarantines}"));
     }
 
-    let deployments_dir = state_dir.join("deployments");
+    let deployments_dir = workspace_root.join(crate::runtime::deployment::DEPLOYMENTS_RELATIVE_DIR);
+    let mut pending_activations = BTreeMap::new();
     if let Ok(entries) = fs::read_dir(&deployments_dir) {
         for entry in entries.flatten() {
             let dep_path = entry.path();
-            if !dep_path.is_dir() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             let Some(dep_name) = dep_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            let Ok(store) =
+                crate::runtime::deployment::DeploymentStore::open(workspace_root, dep_name)
+            else {
+                continue;
+            };
+            // Committed transactions are retained. The mere presence of a
+            // journal cannot distinguish a pending intent from a completed one.
+            let journal = dep_path.join("transactions");
+            let journal_exists = match fs::symlink_metadata(&journal) {
+                Ok(meta) if meta.is_dir() => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                _ => {
+                    pending_set.insert(format!("deploy:{dep_name}:unverified-history"));
+                    continue;
+                }
+            };
+            if journal_exists {
+                let Some(status) = authority.and_then(|key| store.activation_status(key).ok())
+                else {
+                    pending_set.insert(format!("deploy:{dep_name}:unverified-history"));
+                    continue;
+                };
+                if let Some(pending) = status.pending {
+                    pending_set.insert(format!("deploy:{dep_name}:incomplete-activation-txn"));
+                    pending_activations.insert(
+                        dep_name.to_owned(),
+                        PendingActivationObservation {
+                            release_id: pending.activation.release_id,
+                            sequence: pending.activation.sequence,
+                            transaction_digest: pending.transaction_digest,
+                        },
+                    );
+                    continue;
+                }
+                if !status.activations.is_empty() {
+                    continue;
+                }
+            }
             let has_releases = dep_path.join("releases").is_dir();
             let has_active_pointer = dep_path.join("current.json").is_file()
                 || dep_path.join("active.json").is_file()
@@ -2110,17 +2161,22 @@ pub fn collect_workspace_operational_telemetry(
 
     let mut pending_operations = Vec::new();
     push_sorted_bounded(&mut pending_operations, pending_set);
+    pending_activations.retain(|name, _| {
+        pending_operations.contains(&format!("deploy:{name}:incomplete-activation-txn"))
+    });
 
     WorkspaceTelemetrySnapshot {
         state_dir_present,
         active_incidents,
         safe_mode_active,
         safe_mode_reason,
+        safe_mode_in_state_dir,
         trust_state_present,
         trust_state_age_secs,
         trust_state_stale,
         active_fleet_quarantines,
         pending_operations,
+        pending_activations,
     }
 }
 
@@ -2134,6 +2190,7 @@ pub fn collect_workspace_operational_telemetry(
 pub fn rank_doctor_actions_by_expected_loss_with_workspace(
     report: &DoctorOutput,
     workspace_root: &Path,
+    authority: Option<&crate::runtime::deployment::DeploymentAuthority>,
     operator_identity: &str,
     recommendation_id: &str,
     trace_id: &str,
@@ -2148,7 +2205,8 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
     };
     use std::time::Duration;
 
-    let telemetry = collect_workspace_operational_telemetry(workspace_root, report.timestamp);
+    let telemetry =
+        collect_workspace_operational_telemetry(workspace_root, report.timestamp, authority);
     let served_at = report.timestamp.to_rfc3339();
 
     // Seed with the pure workspace-pressure candidates by scoring unlimited top-k first,
@@ -2214,11 +2272,8 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
         let wait_total = wait.total();
         candidates.push(ActionCandidate {
             action_id: "doctor-live-safe-mode-containment".to_owned(),
-            display_name: "Reconcile safe-mode containment".to_owned(),
-            description: format!(
-                "Safe-mode containment is active ({reason}); inspect deployment status and \
-                 reconcile or roll back to a verified known-good release via `franken-node deploy status --json`."
-            ),
+            display_name: "Inspect safe-mode containment".to_owned(),
+            description: "Keep containment active. Unsigned safe-mode state cannot establish a healthy recovery target.".to_owned(),
             expected_loss_if_act: act,
             expected_loss_if_wait: wait,
             uncertainty_band: ConfidenceInterval {
@@ -2226,12 +2281,10 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
                 upper_bound: wait_total * 1.2 + 0.1,
                 confidence_level: 0.9,
             },
-            preconditions: vec!["safe-mode state verified on disk".to_owned()],
+            preconditions: vec!["Confirm the original trigger and verify recovery independently.".to_owned()],
             estimated_duration: Duration::from_secs(30),
-            rollback_command:
-                "franken-node deploy rollback --deployment default --reason copilot-safe-mode-guard"
-                    .to_owned(),
-            rollback_validated: true,
+            rollback_command: "none: no authenticated recovery target".to_owned(),
+            rollback_validated: false,
             confidence: ConfidenceContext {
                 data_sources: vec![DataSourceInfo {
                     source_id: "runtime.safe_mode".to_owned(),
@@ -2248,7 +2301,6 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
 
     if !telemetry.active_incidents.is_empty() {
         let count = telemetry.active_incidents.len() as f64;
-        let first_id = &telemetry.active_incidents[0];
         let wait = ExpectedLossVector {
             availability_loss: 2.0 + 0.75 * count,
             integrity_loss: 3.5 + 1.25 * count,
@@ -2267,13 +2319,12 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
         candidates.push(ActionCandidate {
             action_id: "doctor-live-incident-triage".to_owned(),
             display_name: format!(
-                "Replay and bundle {} active incident(s)",
+                "Inspect {} recorded incident(s)",
                 telemetry.active_incidents.len()
             ),
-            description: format!(
-                "Captured incident evidence present (starting with `{first_id}`); run \
-                 `franken-node incident list --json` and `franken-node incident replay` to isolate root cause."
-            ),
+            description:
+                "Inspect the incident list and verify the evidence before considering recovery."
+                    .to_owned(),
             expected_loss_if_act: act,
             expected_loss_if_wait: wait,
             uncertainty_band: ConfidenceInterval {
@@ -2283,7 +2334,7 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
             },
             preconditions: Vec::new(),
             estimated_duration: Duration::from_secs(45),
-            rollback_command: "none: read-only incident bundle and replay verification".to_owned(),
+            rollback_command: "none: incident inspection only".to_owned(),
             rollback_validated: false,
             confidence: ConfidenceContext {
                 data_sources: vec![DataSourceInfo {
@@ -2296,7 +2347,8 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
                     "active_incidents = {}",
                     telemetry.active_incidents.len()
                 )],
-                sensitivity: "Drops to zero once active incidents are resolved and archived".to_owned(),
+                sensitivity: "Drops to zero once active incidents are resolved and archived"
+                    .to_owned(),
             },
         });
     }
@@ -2320,10 +2372,9 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
         let wait_total = wait.total();
         candidates.push(ActionCandidate {
             action_id: "doctor-live-trust-sync".to_owned(),
-            display_name: "Refresh stale trust-card registry".to_owned(),
+            display_name: "Inspect stale trust-card registry".to_owned(),
             description: format!(
-                "Local trust-card registry is {}s old (> {}s freshness SLA); run \
-                 `franken-node trust sync` to pull fresh revocation and publisher state.",
+                "Local trust-card registry is {}s old (> {}s freshness SLA). Verify fresh revocation and publisher state before approving a change.",
                 telemetry.trust_state_age_secs, TRUST_STATE_STALE_AFTER_SECS
             ),
             expected_loss_if_act: act,
@@ -2335,8 +2386,8 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
             },
             preconditions: Vec::new(),
             estimated_duration: Duration::from_secs(15),
-            rollback_command: "franken-node trust list --json".to_owned(),
-            rollback_validated: true,
+            rollback_command: "none: stale trust evidence".to_owned(),
+            rollback_validated: false,
             confidence: ConfidenceContext {
                 data_sources: vec![DataSourceInfo {
                     source_id: "supply_chain.trust_card_registry".to_owned(),
@@ -2374,12 +2425,12 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
         candidates.push(ActionCandidate {
             action_id: "doctor-live-fleet-reconcile".to_owned(),
             display_name: format!(
-                "Reconcile {} active fleet quarantine hold(s)",
+                "Inspect {} active fleet quarantine hold(s)",
                 telemetry.active_fleet_quarantines
             ),
-            description: "Durable fleet store holds active quarantine actions; run \
-                          `franken-node fleet reconcile --json` and verify epoch quiescence."
-                .to_owned(),
+            description:
+                "Keep quarantine in place. Check convergence and authority before any release."
+                    .to_owned(),
             expected_loss_if_act: act,
             expected_loss_if_wait: wait,
             uncertainty_band: ConfidenceInterval {
@@ -2389,8 +2440,8 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
             },
             preconditions: Vec::new(),
             estimated_duration: Duration::from_secs(20),
-            rollback_command: "franken-node fleet status --json".to_owned(),
-            rollback_validated: true,
+            rollback_command: "none: active quarantine hold".to_owned(),
+            rollback_validated: false,
             confidence: ConfidenceContext {
                 data_sources: vec![DataSourceInfo {
                     source_id: "control_plane.fleet_state".to_owned(),
@@ -2430,9 +2481,8 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
         let wait_total = wait.total();
         candidates.push(ActionCandidate {
             action_id: "doctor-live-deploy-reconcile".to_owned(),
-            display_name: "Reconcile pending deployment transaction".to_owned(),
-            description: "Deployment state contains an incomplete activation transaction or \
-                          staged unactivated release; run `franken-node deploy reconcile`."
+            display_name: "Inspect deployment state".to_owned(),
+            description: "Verify the named deployment, pending intent and prior release health before any recovery."
                 .to_owned(),
             expected_loss_if_act: act,
             expected_loss_if_wait: wait,
@@ -2443,10 +2493,8 @@ pub fn rank_doctor_actions_by_expected_loss_with_workspace(
             },
             preconditions: Vec::new(),
             estimated_duration: Duration::from_secs(15),
-            rollback_command:
-                "franken-node deploy rollback --deployment default --reason copilot-reconcile"
-                    .to_owned(),
-            rollback_validated: true,
+            rollback_command: "none: no authorized inverse established".to_owned(),
+            rollback_validated: false,
             confidence: ConfidenceContext {
                 data_sources: vec![DataSourceInfo {
                     source_id: "runtime.deployment_store".to_owned(),
@@ -3037,6 +3085,7 @@ mod tests {
         let (resp, telemetry) = rank_doctor_actions_by_expected_loss_with_workspace(
             &report,
             tmp.path(),
+            None,
             "op",
             "rec-ws-clean",
             "trace-ws-clean",
@@ -3109,6 +3158,7 @@ mod tests {
         let (resp, telemetry) = rank_doctor_actions_by_expected_loss_with_workspace(
             &report,
             tmp.path(),
+            None,
             "operator-1",
             "rec-ws-live",
             "trace-ws-live",
@@ -3141,9 +3191,40 @@ mod tests {
             resp.recommendations[0].action_id,
             "doctor-live-safe-mode-containment"
         );
-        assert!(resp.recommendations[0].rollback_validated);
+        // All five signals justify investigation. None establishes a verified
+        // inverse, even the highest-ranked safe-mode containment action.
+        for rec in &resp.recommendations {
+            assert!(!rec.rollback_validated, "{}", rec.action_id);
+            assert!(
+                rec.rollback_command.starts_with("none:"),
+                "{}",
+                rec.action_id
+            );
+        }
         for pair in resp.recommendations.windows(2) {
             assert!(pair[0].voi_score >= pair[1].voi_score);
+        }
+    }
+
+    #[test]
+    fn doctor_reports_unverified_journals_without_inventing_a_pending_target() {
+        let project = tempfile::tempdir().unwrap();
+        let state = project.path().join(".franken-node/state");
+        let journal = state.join("deployments/west-2/transactions");
+        fs::create_dir_all(&journal).unwrap();
+        let record = journal.join("0000000001.json");
+        fs::write(&record, b"{}").unwrap();
+        let authority = crate::runtime::deployment::DeploymentAuthority::new(
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        );
+        for key in [None, Some(&authority)] {
+            let snapshot = collect_workspace_operational_telemetry(project.path(), Utc::now(), key);
+            assert_eq!(
+                snapshot.pending_operations,
+                ["deploy:west-2:unverified-history"]
+            );
+            assert!(snapshot.pending_activations.is_empty());
+            assert_eq!(fs::read(&record).unwrap(), b"{}");
         }
     }
 }

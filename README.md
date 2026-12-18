@@ -77,8 +77,9 @@ Under `franken-node`:
   `incident replay` integrity-verify the recorded bundle. Runs recorded with
   `--capture-replay` also support `incident replay --execute` for native guest
   execution, a certified uncaught-exception prefix, or a finalized typed engine-stop prefix, using captured host-I/O
-  and admitted process results. `incident counterfactual --policy strict` scores
-  an alternative policy against the recorded evidence.
+  and admitted process results when the capture contains native inputs.
+  `incident counterfactual --model production --policy strict` checks how
+  the strict profile would treat the recorded host requests.
 
 Every gate above is a runtime default, not an external scanner. Each `run`
 (including a preflight refusal) and each `trust revoke`/`quarantine`/`release`
@@ -221,7 +222,7 @@ franken-node incident replay   --bundle ./INC-2026-0007.fnbundle --trusted-publi
 franken-node incident counterfactual \
     --bundle ./INC-2026-0007.fnbundle \
     --trusted-public-key ./keys/replay-trust-anchor.pub \
-    --policy strict
+    --model synthetic --policy strict
 
 # 10) Inspect fleet posture across a zone
 franken-node fleet status --zone prod-us-east --verbose --json
@@ -475,7 +476,7 @@ franken-node verify release ./release-dir --key-dir ./trusted-public-keys
 | **Regulated SaaS deploying third-party extensions** | Trust cards + revocation freshness gates + signed registry give a continuous audit trail of which artifacts ran at which version with what attestations. The verifier SDK lets external auditors validate claims without trusting the operator. |
 | **Multi-region operator with quarantine SLA** | One node runs `franken-node fleet serve`; every other node points `[fleet] control_plane_url` at it. `trust quarantine` on any node reaches every agent over authenticated HTTP, heartbeats are stamped on the coordinator's clock, and `fleet reconcile` waits on real multi-node convergence. Without a coordinator the same commands use the local file transport. |
 | **Migration from legacy Node to a hardened runtime** | `migrate audit` → `migrate rewrite --apply --emit-rollback` → `migrate validate` / `verify lockstep` is an end-to-end pipeline. `--emit-rollback` writes unsigned JSON (not Ed25519-signed); under default `strict`/`balanced` profiles (`require_lockstep_validation=true`), `migrate validate` runs three-runtime Node/Bun/native behavioral comparison (`--static-only` limits it to static checks; `verify lockstep` runs standalone comparison). |
-| **Post-incident counterfactual analysis** | `incident bundle --verify` exports a signed, deterministic snapshot of the incident window. `incident counterfactual --policy strict` answers "would tighter policy have blocked this?" with a reproducible diff. |
+| **Post-incident counterfactual analysis** | `incident bundle --verify` exports a signed snapshot. For a captured run, `incident counterfactual --model production --policy strict` compares the recorded host requests under strict policy. |
 | **Public claim verification** | `frankenengine-verifier-sdk` runs outside the producing runtime. Third parties verify receipts, capsules, and counterfactuals without trusting franken-node's own logs. |
 | **Operator triage under disk / build pressure** | `doctor workspace-pressure` analyzes disk, memory, RCH queue depth, and build-fleet state, routes through balanced/conservative/permissive policy, and emits recommended actions. |
 | **Long-running fleet agent on edge nodes** | `fleet agent --zone <z> --poll-interval-secs <n>` pulls actions from the coordinator (or the local file-transport log when none is configured), applies them to the node's own trust-card registry with bounded retries, and pushes a heartbeat each cycle. |
@@ -647,16 +648,32 @@ franken-node incident bundle --id INC-2026-0042 --verify
 franken-node incident replay --bundle INC-2026-0042.fnbundle \
     --trusted-public-key keys/replay-trust-anchor.pub
 
-# Counterfactual: would strict mode have blocked this?
+# Compare recorded host requests from a captured run under strict policy.
 franken-node incident counterfactual --bundle INC-2026-0042.fnbundle \
-    --trusted-public-key keys/replay-trust-anchor.pub --policy strict
+    --trusted-public-key keys/replay-trust-anchor.pub \
+    --trusted-run-public-key keys/run-receipt.pub \
+    --trusted-runtime-public-key keys/runtime-root.pub \
+    --model production --policy strict --json
 ```
 
-The incident bundle is a self-contained, deterministic snapshot: timeline,
-environment, policy decisions, evidence-ledger entries, and the trust
-artifacts referenced during the incident. The counterfactual report
-includes a diff of decisions, actions taken vs. blocked, and any newly
-emitted evidence.
+Select the exporter, original run and runtime public keys independently.
+The profile comparison keeps the recorded file scope, environment name
+policy, publisher limits and individual refusals fixed. It cannot predict
+requests the guest never made. A decision after the first change is marked
+`path_assumed` because the guest may take a different path.
+
+Check `counterfactual.metadata.invocation_event_codes` for
+`HOST_POLICY_VERIFIED` or `HOST_POLICY_ASSUMED`. Without both original
+authorities, or with an older receipt missing the installed policy, the
+comparison is advisory and cannot be promoted. Ambiguous changes can be
+refused. The default `--model synthetic` compares risk scores. Use
+`--model native --deny-capability fs_write` with the three trusted keys and
+no `--policy` to test removing write authority from a supported native capture.
+
+If native inputs are missing, inspect the signed trace with `incident replay`
+and the same bundle and keys, omitting `--execute`. Check for writes before
+considering a retry. A fresh run may repeat effects and cannot recover the
+original execution. A profile comparison changes no live configuration.
 
 #### Re-execute captured native JavaScript
 
@@ -1720,7 +1737,7 @@ franken-node fleet status --json   # transport=http, live_control_plane=true
 |---|---|
 | `franken-node incident bundle` | Export a deterministic incident bundle. `--id` is handler-required so `--json` failures emit `franken-node/incident-error-cli/v1`. Reads `--evidence-path` or `<project-root>/.franken-node/state/incidents/<slug>/evidence.v1.json`. `run` automatically signs captured source evidence when SSRF checks, a denied host effect, or Sentinel trips; the incident id is `INC-RUN-<host-effect chain head>`. Captured sources must authenticate against the configured receipt authority before export. An export signing-key override does not replace that authority. Explicit operator-authored inputs remain supported; JSON reports `source_authenticated`. `--verify` checks the generated bundle. Flags: `--json`. |
 | `franken-node incident replay` | Verifies recorded bundle integrity by default; `--execute` also re-executes captured native guest inputs. `--bundle` is handler-required so `--json` failures emit `franken-node/incident-error-cli/v1` instead of a human clap error. **Also fails closed without `--trusted-public-key` or `--key-dir`.** Flags: `--execute`, `--json`. |
-| `franken-node incident counterfactual` | Simulate alternative policy actions. Same trust-anchor requirement as `replay`. `--bundle` and `--policy` are handler-required so `--json` failures emit `franken-node/incident-error-cli/v1` instead of a human clap error. Optional: `--promote`, `--promotion-signing-key`, `--operator-id`. `--model synthetic` (default) is the sandboxed risk-score stand-in. `--model production` re-decides every host effect a run-captured incident recorded (its signed effect-receipt chain entry) under the runtime profile named by `--policy` (`strict`, `balanced`, `legacy-risky`), using the run path's own capability table: an effect whose capability the profile does not grant is refused at the capability gate; one it grants gets the recorded outcome of the profile-independent SSRF / flow / sandbox gates; spawns keep their admission-bound outcome. Decisions after the first divergence are labelled `determination=path_assumed`. Bundles without recorded effects, and non-profile policies, are refused. The model is bound into the counterfactual digest. Flags: `--json`. |
+| `franken-node incident counterfactual` | Select a trusted `--bundle`. The default `--model synthetic` scores risk under `--policy`. The `production` model compares recorded host effects under `strict`, `balanced` or `legacy-risky` with invocation scope held fixed. Include both `--trusted-run-public-key` and `--trusted-runtime-public-key` to verify original authority. Production promotion requires verified host policy. The `native` model uses signed captured inputs and explicit restrictions. See the incident example above. The report digest binds the model. Use `--json` for structured output and errors. |
 | `franken-node incident list` | List recorded incidents. Filter: `--severity`. Flags: `--json` (failures `franken-node/incident-error-cli/v1`). |
 | `franken-node incident sessions` | Discover authenticated retained native-session admissions, outcomes and provider journals. Includes signed admissions whose inventory database or row is missing or safely readable but corrupt; source errors remain explicit. Flags: `--project`, `--session`, `--json`. |
 | `franken-node incident capture` | `--from-run <receipt-id\|receipt-path>` verifies the product-signed run record, receipt snapshot, engine ledger and session identity before sealing incident evidence. An existing source is returned as `already_captured` only after its signature and run bindings authenticate. Alternatively, `--from-session <UUID>` exports original signed supervisor observations, including interrupted, panicked and pending sessions, to a private `.fnforensics.json` artifact for independent offline verification. Session exports accept `--out`; run captures accept `--severity`. Both accept `--json`; session exports use `franken-node/incident-forensics-cli/v1`, run captures use `franken-node/incident-capture-cli/v1`. |
@@ -1842,7 +1859,7 @@ receipt signing key, and emit `franken-node/deploy-cli/v1` with `--json`
 | `franken-node ops operator-console` | Run the interactive `frankentui::Model` operator console over live workspace `doctor` and `fleet` stores (`--keys` event script or `--interactive-stdin` event loop). Flags: `--workspace`, `--zone`, `--keys`, `--interactive-stdin`, `--width`, `--height`, `--structured-logs-jsonl`, `--json`. |
 | `franken-node ops contract-and-transport-audit` | Audit live operator JSON output contracts alongside W3C trace correlation, anti-amplification bounds, control-frame decode guardrails, pre-staging budgets, and strict loop checkpoint guards. Flags: `--workspace`, `--trace-id`, `--json`. |
 | `franken-node doctor workspace-pressure` | Probe local disk, memory, RCH slots, and build counts; apply balanced/conservative/permissive pressure policy. Default human report is stdout. `--human-output <path>` writes that report to a file (not a boolean flag). Flags: `--json`, `--output`, `--human-output`, `--conservative`, `--permissive` (failures `franken-node/doctor-error-cli/v1`). |
-| `franken-node doctor expected-loss-actions` | Rank workspace-pressure findings by expected loss (IBD-8) with the value-of-information engine, from live workspace state or a saved `doctor workspace-pressure --json` report (`--from-report`). Flags: `--top-k` (default 5), `--operator`, `--conservative`, `--permissive`, `--json`. |
+| `franken-node doctor expected-loss-actions` | Rank live observations or a saved `doctor workspace-pressure --json` report (`--from-report`) by value of information. Match `recovery_guidance` to each recommendation by `action_id`. The reason explains why rollback is unavailable. Each `inspection_argv` entry is a read-only command. Doctor never runs it. Imported reports supply no commands. Options include `--top-k` (default 5), `--operator`, `--conservative`, `--permissive` and `--json`. |
 | `franken-node doctor close-condition` | Emit dual-oracle close-condition receipt. Human output names declared L1 `pass_rate`, `node_canonical_observation_passes`, `node_canonical_unscored_fail_ids`, and `child_process_native_eval_aborts` (those remain fail; not recategorized as pass). Flags: `--json` (failures `franken-node/doctor-error-cli/v1`). |
 | `franken-node doctor evidence-readiness` | Report evidence readiness from an `--input` snapshot (not a live broker). `--input` is handler-required so `--json` failures emit `franken-node/doctor-error-cli/v1` instead of a human clap error. Flags: `--json`. |
 | `franken-node doctor process-spawn-readiness` | Securely resolve (or accept `--bubblewrap-path` for) a root-owned, non-setuid, non-writable Bubblewrap binary and run a bounded functional user/PID/cgroup/IPC/UTS namespace probe. Returns non-zero with `unavailable` or `unsupported`; readiness by itself does not grant `process_spawn` or replace the signed opt-in. Flags: `--bubblewrap-path`, `--json` (failures `franken-node/doctor-error-cli/v1`). |
@@ -2981,6 +2998,22 @@ For these failures, `run --json` preserves the
 the envelope retains the original failure and console and reports
 `persistence_error`, without inventing a persisted receipt. `--console-only`
 continues to emit the guest streams without receipt or incident notices.
+
+On an ordinary failure, check `effect_evidence.status`. A `verified_ledger`
+means the command reopened the saved receipt and authenticated its run
+record and session ledger. Count each entry once by receipt, session and
+sequence. The top-level and dispatch ledgers represent the same chain.
+An `unknown` status includes a reason code and supplies no verified counts.
+Zero recorded entries can also follow an early capability refusal. For
+terminal file write denials, `receipt.write_refusal.stage` distinguishes a
+`capability_gate` refusal before admission from a `recorded_denial` with
+its own host effect sequence number.
+
+The CLI reports `external_state` as `unobserved`. For a successful file
+write, `args_hash` commits to the target path. The pre-state, result and
+post-state hashes commit to the submitted bytes. They cannot establish
+whether a file existed, what it contained, or how many identical appends
+are visible now. Check the destination independently before retrying.
 
 Native timeouts also retain an execution receipt. Its `interruption_evidence`
 binds the parent-observed write-ahead journal before receipt identity and hashing.

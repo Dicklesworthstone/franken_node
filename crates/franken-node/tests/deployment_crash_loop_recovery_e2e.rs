@@ -2234,6 +2234,31 @@ fn reconcile_completes_interrupted_activation_without_starting_a_guest() {
         assert_eq!(pending["pending_activation"]["activation"]["sequence"], 1);
         assert!(pending["pending_activation"]["planned_recovery"].is_null());
         assert!(pending["recoveries"].as_array().unwrap().is_empty());
+        let doctor = || {
+            drill.ok(
+                drill.root.path(),
+                &["doctor", "expected-loss-actions", "--top-k", "10", "--json"],
+            )
+        };
+        let observed = doctor();
+        let snapshot = &observed["workspace_telemetry"]["pending_activations"]["app"];
+        assert_eq!(snapshot["release_id"], "1.0.0");
+        assert_eq!(snapshot["sequence"], 1);
+        assert_eq!(
+            snapshot["transaction_digest"],
+            pending["pending_activation"]["transaction_digest"]
+        );
+        let advice = observed["recovery_guidance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["action_id"] == "doctor-live-deploy-reconcile")
+            .expect("interrupted signed activation must be visible");
+        assert_eq!(
+            advice["inspection_argv"],
+            serde_json::json!([["franken-node", "deploy", "status", "--json", "--", "app"]])
+        );
+        assert_eq!(advice["reason_code"], "DEPLOYMENT_NO_VERIFIED_INVERSE");
         assert!(
             !drill.state_path("active.json").exists(),
             "status is read-only"
@@ -2277,6 +2302,18 @@ fn reconcile_completes_interrupted_activation_without_starting_a_guest() {
         assert!(status["pending_activation"].is_null());
         assert_eq!(status["activations"].as_array().expect("history").len(), 1);
         assert_eq!(fs::read(&intent).expect("retained intent"), signed_intent);
+        let after = doctor();
+        assert_eq!(
+            after["workspace_telemetry"]["pending_activations"],
+            serde_json::json!({})
+        );
+        assert!(
+            after["recovery_guidance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["action_id"] != "doctor-live-deploy-reconcile")
+        );
 
         let repeated = drill.reconcile();
         assert_eq!(repeated["reconciled"], false, "{repeated}");

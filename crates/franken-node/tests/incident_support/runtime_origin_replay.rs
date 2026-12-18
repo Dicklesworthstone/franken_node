@@ -832,6 +832,122 @@ mod native {
     }
 
     #[test]
+    fn production_swap_verifies_origins_and_removes_only_the_unscoped_legacy_write() {
+        use frankenengine_verifier_sdk::counterfactual::{
+            CounterfactualIncidentTrust, verify_counterfactual_promotion,
+        };
+        let fixture = Fixture::new_with_sources(false, SourceMode::AutomaticCommonJs);
+        fixture.archive_original_authority_and_inputs();
+        let baseline = fs::read(fixture.operator.path().join(&fixture.bundle_name)).unwrap();
+        let pin: Value = serde_json::from_slice(&baseline).unwrap();
+        let operator = SigningKey::from_bytes(&[0x67; 32]);
+        fs::write(
+            fixture.operator.path().join("operator.key"),
+            hex::encode(operator.to_bytes()),
+        )
+        .unwrap();
+        for (profile, run, runtime, changes) in [
+            ("legacy-risky", "run.pub", "runtime.pub", Some(0)),
+            ("strict", "run.pub", "runtime.pub", Some(1)),
+            ("strict", "foreign.pub", "runtime.pub", None),
+            ("strict", "run.pub", "foreign.pub", None),
+        ] {
+            let output = run_cli_in_workspace_with_state_home(
+                fixture.operator.path(),
+                &[
+                    "incident",
+                    "counterfactual",
+                    "--bundle",
+                    &fixture.bundle_name,
+                    "--model",
+                    "production",
+                    "--policy",
+                    profile,
+                    "--trusted-public-key",
+                    "exporter.pub",
+                    "--trusted-run-public-key",
+                    run,
+                    "--trusted-runtime-public-key",
+                    runtime,
+                    "--json",
+                ],
+                Some(fixture.operator_state.path()),
+            );
+            assert_eq!(output.status.success(), changes.is_some(), "{output:?}");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if let Some(count) = changes {
+                assert_eq!(
+                    report["counterfactual"]["metadata"]["invocation_event_codes"][1],
+                    "HOST_POLICY_VERIFIED"
+                );
+                assert_eq!(report["changed_decisions"], count);
+                if count == 1 {
+                    let delta = &report["decision_deltas"][0];
+                    assert_eq!(delta["original_decision"], "allow");
+                    assert_eq!(delta["counterfactual_decision"], "deny");
+                    assert_eq!(delta["effect_diffs"][0]["capability_ref"], "fs_write");
+                    assert!(
+                        delta["counterfactual_rationale"]
+                            .as_str()
+                            .unwrap()
+                            .contains("determination=exact")
+                    );
+                }
+            } else {
+                assert_eq!(report["ok"], false);
+                assert!(report.get("counterfactual_digest").is_none());
+            }
+            fixture.assert_no_repeated_effects();
+        }
+        let mut args = vec![
+            "incident",
+            "counterfactual",
+            "--bundle",
+            &fixture.bundle_name,
+            "--trusted-public-key",
+            "exporter.pub",
+            "--model",
+            "production",
+            "--policy",
+            "strict",
+            "--promote",
+            "--promotion-signing-key",
+            "operator.key",
+            "--json",
+        ];
+        let promote = |args: &[&str]| {
+            run_cli_in_workspace_with_state_home(
+                fixture.operator.path(),
+                args,
+                Some(fixture.operator_state.path()),
+            )
+        };
+        let unverified = promote(&args);
+        assert!(!unverified.status.success());
+        let refusal: Value = serde_json::from_slice(&unverified.stdout).unwrap();
+        assert!(refusal["error"].as_str().unwrap().contains("host policy"));
+        assert!(refusal.get("promotion_signature").is_none());
+        args.extend([
+            "--trusted-run-public-key",
+            "run.pub",
+            "--trusted-runtime-public-key",
+            "runtime.pub",
+        ]);
+        let signed = promote(&args);
+        assert!(signed.status.success(), "{signed:?}");
+        let trust = CounterfactualIncidentTrust {
+            expected_baseline_integrity_hash: pin["integrity_hash"].as_str().unwrap(),
+            trusted_counterfactual_signer: &operator.verifying_key(),
+            trusted_bundle_signer: &fixture.exporter.verifying_key(),
+            trusted_run_signer: Some(&fixture.run_signer.verifying_key()),
+            trusted_product_root: Some(&fixture.runtime_root),
+        };
+        let verified = verify_counterfactual_promotion(&baseline, &signed.stdout, &trust).unwrap();
+        assert_eq!(verified.executor, "production");
+        fixture.assert_no_repeated_effects();
+    }
+
+    #[test]
     fn native_counterfactual_executes_a_restricted_frozen_program_without_repeating_effects() {
         let fixture = Fixture::new_with_sources(false, SourceMode::AutomaticCommonJs);
         fixture.archive_original_authority_and_inputs();

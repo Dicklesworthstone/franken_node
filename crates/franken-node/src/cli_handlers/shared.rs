@@ -701,6 +701,13 @@ pub(crate) struct RunExecutionReceiptCore {
     /// authority. The grant, roots and individual files bind receipt identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) filesystem_write_policy: Option<ops::engine_dispatcher::FilesystemWritePolicyReport>,
+    /// Commits to the effective package grants, environment names and publisher
+    /// ceiling for completed and failed invocations with an installed provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) host_policy: Option<ops::engine_dispatcher::HostPolicyReport>,
+    /// Typed terminal refusal, including attempts stopped before the host ledger.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) write_refusal: Option<ops::engine_dispatcher::NativeWriteRefusal>,
     /// Effective native limits. A selected lane is present only when reported
     /// by a completed engine decision.
     #[serde(skip_serializing_if = "Option::is_none")]

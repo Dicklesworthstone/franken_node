@@ -122,6 +122,8 @@ fn from_report_ranks_controlled_findings_by_expected_loss() {
             "action": "free disk",
             "explanation": "critical disk pressure on the build target",
             "command": "cargo clean",
+            "rollback_validated": true,
+            "rollback_command": "untrusted-recovery",
             "impact": "reclaims the target directory"
         },
         {
@@ -182,6 +184,17 @@ fn from_report_ranks_controlled_findings_by_expected_loss() {
     }
     // The observed high-priority action outranks medium and low.
     assert_eq!(recs[0]["display_name"], "free disk");
+    assert_eq!(recs[0]["rollback_validated"], false);
+    assert!(!stdout.contains("untrusted-recovery"));
+    assert!(!stdout.contains("cargo clean"));
+    assert_eq!(
+        envelope["recovery_guidance"][0]["reason_code"],
+        "IMPORTED_REPORT_ADVISORY_ONLY"
+    );
+    assert_eq!(
+        envelope["recovery_guidance"][0]["inspection_argv"],
+        serde_json::json!([])
+    );
     assert_eq!(recs[2]["display_name"], "tidy caches");
     // Rationale surfaces the VoI, and acting beats waiting.
     assert!(
@@ -242,6 +255,8 @@ fn from_report_human_output_is_readable() {
         stdout.contains("VoI"),
         "human output missing VoI score:\n{stdout}"
     );
+    assert!(stdout.contains("IMPORTED_REPORT_ADVISORY_ONLY"));
+    assert!(!stdout.contains("cargo clean"));
 }
 
 #[test]
@@ -313,9 +328,98 @@ fn live_workspace_telemetry_surfaces_incidents_quarantines_and_pending_deploys_i
         action_ids.contains(&"doctor-live-deploy-reconcile"),
         "missing live deploy reconcile candidate in {action_ids:?}"
     );
+    let guidance = envelope["recovery_guidance"].as_array().unwrap();
+    assert_eq!(guidance.len(), recs.len());
+    for (rec, advice) in recs.iter().zip(guidance) {
+        assert_eq!(rec["rollback_validated"], false);
+        assert_eq!(rec["action_id"], advice["action_id"]);
+        match rec["action_id"].as_str().unwrap() {
+            "doctor-live-incident-triage" => assert_eq!(
+                advice["inspection_argv"],
+                serde_json::json!([["franken-node", "incident", "list", "--json"]])
+            ),
+            "doctor-live-fleet-reconcile" => assert_eq!(
+                advice["inspection_argv"],
+                serde_json::json!([["franken-node", "fleet", "status", "--json"]])
+            ),
+            "doctor-live-deploy-reconcile" => assert_eq!(
+                advice["inspection_argv"],
+                serde_json::json!([[
+                    "franken-node",
+                    "deploy",
+                    "status",
+                    "--json",
+                    "--",
+                    "default"
+                ]])
+            ),
+            _ => {}
+        }
+    }
     for pair in recs.windows(2) {
         let a = pair[0]["voi_score"].as_f64().expect("voi f64");
         let b = pair[1]["voi_score"].as_f64().expect("voi f64");
         assert!(a >= b, "live recommendations not VoI-descending: {recs:?}");
     }
+}
+
+#[test]
+fn live_safe_mode_offers_a_real_inspection_and_keeps_containment() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let (ok, _, err) = run_in(
+        cwd,
+        &["init", "--profile", "balanced", "--out-dir", ".", "--json"],
+    );
+    assert!(ok, "{err}");
+    let (ok, _, err) = run_in(
+        cwd,
+        &[
+            "safe-mode",
+            "enter",
+            "--reason",
+            "explicit-flag",
+            "--trust-state-hash",
+            &"0".repeat(64),
+            "--operator-id",
+            "doctor-test",
+            "--json",
+        ],
+    );
+    assert!(ok, "{err}");
+    let path = cwd.join(".franken-node/safe-mode/state.json");
+    let before = std::fs::read(&path).unwrap();
+    let (ok, stdout, err) = run_in(
+        cwd,
+        &["doctor", "expected-loss-actions", "--json", "--top-k", "10"],
+    );
+    assert!(ok, "{err}");
+    let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let index = result["recovery_guidance"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|r| r["action_id"] == "doctor-live-safe-mode-containment")
+        .unwrap();
+    let advice = &result["recovery_guidance"][index];
+    assert_eq!(advice["reason_code"], "SAFE_MODE_NO_VERIFIED_INVERSE");
+    assert_eq!(
+        result["response"]["recommendations"][index]["rollback_validated"],
+        false
+    );
+    let argv: Vec<_> = advice["inspection_argv"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part.as_str().unwrap())
+        .collect();
+    assert_eq!(argv, ["franken-node", "safe-mode", "status", "--json"]);
+    let (ok, _, err) = run_in(cwd, &argv[1..]);
+    assert!(ok, "{err}");
+    let (ok, human, err) = run_in(cwd, &["doctor", "expected-loss-actions", "--top-k", "10"]);
+    assert!(ok, "{err}");
+    assert!(human.contains("SAFE_MODE_NO_VERIFIED_INVERSE"));
+    assert!(human.contains("franken-node safe-mode status --json"));
+    assert!(!human.contains("deploy rollback"));
+    assert_eq!(before, std::fs::read(path).unwrap());
 }

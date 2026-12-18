@@ -390,6 +390,98 @@ pub(crate) fn handle_doctor_workspace_pressure(
     Ok(())
 }
 
+/// An inspection can be useful without authorizing any state change. Keep the
+/// argv separate from the copilot's rollback fields and from imported prose.
+#[derive(Serialize)]
+struct RecoveryGuidance<'a> {
+    action_id: &'a str,
+    reason_code: &'static str,
+    inspection_argv: Vec<Vec<String>>,
+}
+
+fn recovery_guidance<'a>(
+    action_id: &'a str,
+    workspace: Option<&ops::doctor::WorkspaceTelemetrySnapshot>,
+) -> RecoveryGuidance<'a> {
+    use clap::Parser;
+    use cli::{
+        Command, DeployCommand, FleetCommand, IncidentCommand, SafeModeCommand, TrustCommand,
+    };
+
+    let mut inspection_argv = Vec::new();
+    let mut inspect = |domain: &str, operation: &str, deployment: Option<&str>| {
+        let mut argv = vec!["franken-node", domain, operation, "--json"];
+        let safe_mode_dir = (domain == "safe-mode"
+            && workspace.is_some_and(|state| state.safe_mode_in_state_dir))
+        .then_some(".franken-node/state/safe-mode");
+        if let Some(dir) = safe_mode_dir {
+            argv.extend(["--state-dir", dir]);
+        }
+        if let Some(name) = deployment {
+            argv.extend(["--", name]);
+        }
+        let Ok(parsed) = cli::Cli::try_parse_from(&argv) else {
+            return;
+        };
+        let supported = match parsed.command {
+            Command::Deploy(DeployCommand::Status(args)) => {
+                args.json && deployment == Some(args.name.as_str())
+            }
+            Command::SafeMode(SafeModeCommand::Status(args)) => {
+                args.json && args.state_dir.as_deref() == safe_mode_dir.map(Path::new)
+            }
+            Command::Incident(IncidentCommand::List(args)) => args.json,
+            Command::Trust(TrustCommand::List(args)) => args.json,
+            Command::Fleet(FleetCommand::Status(args)) => args.json,
+            _ => false,
+        };
+        if supported {
+            inspection_argv.push(argv.into_iter().map(str::to_owned).collect());
+        }
+    };
+    let reason_code = match (workspace, action_id) {
+        (None, _) => "IMPORTED_REPORT_ADVISORY_ONLY",
+        (Some(_), "doctor-live-safe-mode-containment") => {
+            inspect("safe-mode", "status", None);
+            "SAFE_MODE_NO_VERIFIED_INVERSE"
+        }
+        (Some(_), "doctor-live-incident-triage") => {
+            inspect("incident", "list", None);
+            "INCIDENT_INSPECTION_ONLY"
+        }
+        (Some(_), "doctor-live-trust-sync") => {
+            inspect("trust", "list", None);
+            "STALE_TRUST_STATE"
+        }
+        (Some(_), "doctor-live-fleet-reconcile") => {
+            inspect("fleet", "status", None);
+            "QUARANTINE_HOLD_ACTIVE"
+        }
+        (Some(state), "doctor-live-deploy-reconcile") => {
+            let mut reason = "DEPLOYMENT_NO_VERIFIED_INVERSE";
+            for operation in &state.pending_operations {
+                if let Some((name, condition)) = operation
+                    .strip_prefix("deploy:")
+                    .and_then(|op| op.split_once(':'))
+                    && runtime::deployment::validate_identifier("deployment", name).is_ok()
+                {
+                    if condition == "unverified-history" {
+                        reason = "DEPLOYMENT_HISTORY_UNVERIFIED";
+                    }
+                    inspect("deploy", "status", Some(name));
+                }
+            }
+            reason
+        }
+        _ => "WORKSPACE_ADVISORY_ONLY",
+    };
+    RecoveryGuidance {
+        action_id,
+        reason_code,
+        inspection_argv,
+    }
+}
+
 /// IBD-8: rank the workspace-pressure doctor's findings by expected loss via the
 /// copilot value-of-information engine. Sources findings either from a saved
 /// `doctor workspace-pressure --json` report (`--from-report`) or a live probe.
@@ -456,9 +548,20 @@ pub(crate) fn handle_doctor_expected_loss_actions(
             None,
         )
     } else {
+        // Use the same authority as deploy status. Never mint a key or take
+        // the store's mutation lock from doctor, including on malformed state.
+        let authority = if Path::new(runtime::deployment::DEPLOYMENTS_RELATIVE_DIR).is_dir() {
+            load_receipt_signing_material(None)
+                .ok()
+                .flatten()
+                .map(|material| runtime::deployment::DeploymentAuthority::new(material.signing_key))
+        } else {
+            None
+        };
         let (resp, telemetry) = rank_doctor_actions_by_expected_loss_with_workspace(
             &report,
             Path::new("."),
+            authority.as_ref(),
             &args.operator,
             &recommendation_id,
             &effective_trace,
@@ -467,6 +570,11 @@ pub(crate) fn handle_doctor_expected_loss_actions(
         (resp, Some(telemetry))
     };
 
+    let guidance: Vec<_> = response
+        .recommendations
+        .iter()
+        .map(|rec| recovery_guidance(&rec.action_id, workspace_telemetry.as_ref()))
+        .collect();
     if json {
         let mut ville =
             frankenengine_node::runtime::optimization_governor::VilleMartingaleMonitor::default();
@@ -484,6 +592,7 @@ pub(crate) fn handle_doctor_expected_loss_actions(
             "source": if args.from_report.is_some() { "report" } else { "live" },
             "doctor_status": report.status.as_str(),
             "response": response,
+            "recovery_guidance": guidance,
             "ville_martingale_gate": {
                 "alpha_bp": ville.alpha_bp,
                 "e_value_ppm": ville.e_value_ppm,
@@ -503,15 +612,16 @@ pub(crate) fn handle_doctor_expected_loss_actions(
         }
         println!("{}", serde_json::to_string_pretty(&envelope)?);
     } else {
-        print_expected_loss_actions_human(&report, &response);
+        print_expected_loss_actions_human(&report, &response, &guidance);
     }
 
     Ok(())
 }
 
-pub(crate) fn print_expected_loss_actions_human(
+fn print_expected_loss_actions_human(
     report: &frankenengine_node::ops::doctor::DoctorOutput,
     response: &frankenengine_node::security::copilot_engine::CopilotResponse,
+    guidance: &[RecoveryGuidance<'_>],
 ) {
     println!(
         "Expected-loss action ranking (status: {}, recommendation {})",
@@ -522,10 +632,10 @@ pub(crate) fn print_expected_loss_actions_human(
         println!("  WARNING: {}", warning.message);
     }
     if response.recommendations.is_empty() {
-        println!("  No actions recommended -- workspace healthy.");
+        println!("  No actions ranked for this observation.");
         return;
     }
-    for (rank, rec) in response.recommendations.iter().enumerate() {
+    for (rank, (rec, advice)) in response.recommendations.iter().zip(guidance).enumerate() {
         println!(
             "  {}. [VoI {:.2}] {} -- dominant: {} loss",
             rank + 1,
@@ -534,6 +644,10 @@ pub(crate) fn print_expected_loss_actions_human(
             rec.expected_loss.dominant_dimension(),
         );
         println!("     {}", rec.rationale);
+        println!("     No validated rollback ({})", advice.reason_code);
+        for argv in &advice.inspection_argv {
+            println!("     Inspect with `{}`", argv.join(" "));
+        }
         if rec.degraded_confidence {
             println!("     (confidence widened: system degraded)");
         }

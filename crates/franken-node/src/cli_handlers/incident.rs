@@ -26,14 +26,13 @@ use frankenengine_node::{
     tools::{
         self,
         counterfactual_replay::{
-            CounterfactualReplayEngine, PolicyConfig, summarize_output,
-            to_canonical_json as counterfactual_to_json,
+            CounterfactualReplayEngine, CounterfactualSimulationOutput, PolicyConfig,
+            summarize_output, to_canonical_json as counterfactual_to_json,
         },
         replay_bundle::{
             ReplayBundleSigningMaterial, generate_replay_bundle_from_evidence,
-            read_bundle_from_path_with_trusted_key, read_bundle_from_path_with_trusted_keys,
-            replay_bundle_with_trusted_keys, sign_replay_bundle, validate_bundle_integrity,
-            write_bundle_to_path_with_trusted_key,
+            read_bundle_from_path_with_trusted_key, replay_bundle_with_trusted_keys,
+            sign_replay_bundle, validate_bundle_integrity, write_bundle_to_path_with_trusted_key,
         },
     },
 };
@@ -1530,9 +1529,15 @@ pub(crate) fn incident_replay_cli_summary(
             .initial_state_snapshot
             .get("native_replay")
             .ok_or_else(|| {
+                let (writes, failed_writes) =
+                    tools::counterfactual_replay::recorded_write_counts(&bundle);
                 anyhow::anyhow!(
-                    "this bundle has no captured native execution inputs; \
-                     record a supported native run with --capture-replay, then capture and bundle it"
+                    "this bundle has no captured native execution inputs. The recorded trace matched. \
+                     Recorded completed writes={writes}, admitted writes with host errors={failed_writes}. \
+                     Current file contents and unrecorded effects are unknown. Inspect the trace read-only \
+                     with incident replay using the same bundle and keys, omitting --execute, \
+                     --require-policy-equivalence, --robot and --native-tick. A new run cannot recover \
+                     the original execution and may duplicate effects. This does not authorize a retry."
                 )
             })?;
         let capture: ops::native_replay::NativeReplayCapture =
@@ -2203,6 +2208,7 @@ pub(crate) struct IncidentCounterfactualCliSummary {
     pub(crate) canonical_json: String,
     /// bd-5r99w.4: which decision model produced the diff (`synthetic`|`production`).
     pub(crate) executor: String,
+    pub(crate) verified_host_policy: bool,
 }
 
 impl std::fmt::Debug for IncidentCounterfactualCliSummary {
@@ -2219,6 +2225,7 @@ impl std::fmt::Debug for IncidentCounterfactualCliSummary {
             .field("severity_delta", &self.severity_delta)
             .field("canonical_json_length", &self.canonical_json.len())
             .field("executor", &self.executor)
+            .field("verified_host_policy", &self.verified_host_policy)
             .finish_non_exhaustive()
     }
 }
@@ -2229,9 +2236,10 @@ impl std::fmt::Debug for IncidentCounterfactualCliSummary {
 pub(crate) fn production_counterfactual_output(
     bundle: &tools::replay_bundle::ReplayBundle,
     policy: &str,
-) -> Result<tools::counterfactual_replay::CounterfactualSimulationOutput> {
+    runtime_verified: bool,
+) -> Result<(CounterfactualSimulationOutput, bool)> {
     use tools::counterfactual_replay::{
-        ProductionProfileExecutor, ProfileGrantTable, ReplayExecutionBounds, SimulationMode,
+        ProductionProfileExecutor, ReplayExecutionBounds, SimulationMode,
         production_decidable_effect_count,
     };
 
@@ -2256,18 +2264,11 @@ pub(crate) fn production_counterfactual_output(
             bundle.bundle_id
         );
     }
-    let table = ProfileGrantTable::new(
-        [Profile::Strict, Profile::Balanced, Profile::LegacyRisky].map(|profile| {
-            (
-                profile.to_string(),
-                ops::engine_dispatcher::profile_capability_grants(profile),
-            )
-        }),
-    );
-    let engine = CounterfactualReplayEngine::new(
-        ProductionProfileExecutor::new(table),
-        ReplayExecutionBounds::default(),
-    );
+    let executor =
+        ProductionProfileExecutor::from_run(bundle, recorded, counterfactual, runtime_verified)?;
+    let verified = executor.has_verified_scope();
+    let engine = CounterfactualReplayEngine::new(executor, ReplayExecutionBounds::default())
+        .with_engine_version("production-profile-v2");
     let baseline = PolicyConfig {
         policy_name: recorded.to_string(),
         ..PolicyConfig::default()
@@ -2276,7 +2277,7 @@ pub(crate) fn production_counterfactual_output(
         policy_name: counterfactual.to_string(),
         ..PolicyConfig::default()
     };
-    engine
+    let mut output = engine
         .simulate(
             bundle,
             &baseline,
@@ -2284,14 +2285,27 @@ pub(crate) fn production_counterfactual_output(
                 alternate_policy: alternate,
             },
         )
-        .map_err(|err| anyhow::anyhow!(err.to_string()))
+        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
+    // Keep the scope verdict inside the canonical, digest-bound output.
+    // The verifier accepts exactly the v2 envelope's defined fields.
+    if let CounterfactualSimulationOutput::Single(result) = &mut output {
+        let code = if verified {
+            "HOST_POLICY_VERIFIED"
+        } else {
+            "HOST_POLICY_ASSUMED"
+        };
+        let codes = &mut result.metadata.invocation_event_codes;
+        codes.insert(codes.len().saturating_sub(1), code.to_owned());
+    }
+    Ok((output, verified))
 }
 
 #[cfg(not(feature = "engine"))]
 pub(crate) fn production_counterfactual_output(
     _bundle: &tools::replay_bundle::ReplayBundle,
     _policy: &str,
-) -> Result<tools::counterfactual_replay::CounterfactualSimulationOutput> {
+    _runtime_verified: bool,
+) -> Result<(CounterfactualSimulationOutput, bool)> {
     anyhow::bail!(
         "--model production needs the run path's capability table, which requires the `engine` feature"
     )
@@ -2310,18 +2324,31 @@ pub(crate) fn incident_counterfactual_cli_summary(
     trusted_key_ids: &[String],
     policy: &str,
     production: bool,
+    origin_keys: Option<(&ed25519_dalek::VerifyingKey, &ed25519_dalek::VerifyingKey)>,
 ) -> Result<IncidentCounterfactualCliSummary> {
-    let bundle = read_bundle_from_path_with_trusted_keys(bundle_path, trusted_key_ids)
-        .with_context(|| format!("failed reading replay bundle {}", bundle_path.display()))?;
-    let (executor, output) = if production {
+    let authenticated = read_authenticated_incident_bundle(
+        bundle_path,
+        trusted_key_ids,
+        origin_keys.map(|(run, _)| run),
+        origin_keys.map(|(_, runtime)| runtime),
+    )?;
+    let bundle = authenticated.bundle;
+    let (executor, output, verified_host_policy) = if production {
+        let (output, verified) = production_counterfactual_output(
+            &bundle,
+            policy,
+            authenticated.runtime_origin.is_some(),
+        )
+        .with_context(|| {
+            format!(
+                "production counterfactual replay failed for bundle {}",
+                bundle_path.display()
+            )
+        })?;
         (
             tools::counterfactual_replay::EXECUTOR_KIND_PRODUCTION.to_string(),
-            production_counterfactual_output(&bundle, policy).with_context(|| {
-                format!(
-                    "production counterfactual replay failed for bundle {}",
-                    bundle_path.display()
-                )
-            })?,
+            output,
+            verified,
         )
     } else {
         let baseline_policy = PolicyConfig::from_bundle(&bundle);
@@ -2337,7 +2364,7 @@ pub(crate) fn incident_counterfactual_cli_summary(
                     bundle_path.display()
                 )
             })?;
-        (executor, output)
+        (executor, output, false)
     };
     let (total_decisions, changed_decisions, severity_delta) = summarize_output(&output);
     let canonical_json = counterfactual_to_json(&output)
@@ -2356,6 +2383,7 @@ pub(crate) fn incident_counterfactual_cli_summary(
         severity_delta,
         canonical_json,
         executor,
+        verified_host_policy,
     })
 }
 
@@ -2439,6 +2467,11 @@ pub(crate) fn build_incident_counterfactual_promotion(
     signing_material: &Ed25519SigningMaterial,
     operator_id: Option<&str>,
 ) -> Result<(serde_json::Value, String, serde_json::Value)> {
+    anyhow::ensure!(
+        summary.executor != tools::counterfactual_replay::EXECUTOR_KIND_PRODUCTION
+            || summary.verified_host_policy,
+        "production promotion requires a complete host policy and independent run and runtime verification"
+    );
     let expected_loss_delta = summary.severity_delta.checked_neg().unwrap_or(i64::MAX);
     if expected_loss_delta <= 0 {
         anyhow::bail!(
@@ -2907,10 +2940,8 @@ pub(crate) fn handle_incident_counterfactual_command(
     anyhow::ensure!(
         args.denied_capabilities.is_empty()
             && args.denied_module_paths.is_empty()
-            && args.trusted_run_public_key.is_none()
-            && args.trusted_runtime_public_key.is_none()
             && args.timeout_ms == ops::native_replay::DEFAULT_NATIVE_REPLAY_TIMEOUT_MS,
-        "--deny-capability, --deny-module, original-run/runtime trust anchors and --timeout-ms require --model native"
+        "--deny-capability, --deny-module and --timeout-ms require --model native"
     );
     if args.policy.trim().is_empty() {
         anyhow::bail!("`incident counterfactual` requires --policy");
@@ -2940,11 +2971,25 @@ pub(crate) fn handle_incident_counterfactual_command(
         args.trusted_public_key.as_deref(),
         args.trusted_key_dir.as_deref(),
     )?;
+    let keys = match (
+        args.trusted_run_public_key.as_deref(),
+        args.trusted_runtime_public_key.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(run), Some(runtime)) if production => Some((
+            load_replay_trust_anchor(run)?,
+            load_replay_trust_anchor(runtime)?,
+        )),
+        _ => anyhow::bail!(
+            "supply --trusted-run-public-key and --trusted-runtime-public-key together with --model production or --model native"
+        ),
+    };
     let summary = incident_counterfactual_cli_summary(
         &args.bundle,
         &trusted_key_ids,
         &args.policy,
         production,
+        keys.as_ref().map(|(run, runtime)| (run, runtime)),
     )?;
     let promotion_signing_material = if args.promote {
         match load_receipt_signing_material(args.promotion_signing_key.as_deref())? {
@@ -2956,8 +3001,11 @@ pub(crate) fn handle_incident_counterfactual_command(
     };
     if !args.json {
         eprintln!(
-            "counterfactual summary: total_decisions={} changed_decisions={} severity_delta={}",
-            summary.total_decisions, summary.changed_decisions, summary.severity_delta
+            "counterfactual summary: total_decisions={} changed_decisions={} severity_delta={} verified_host_policy={}",
+            summary.total_decisions,
+            summary.changed_decisions,
+            summary.severity_delta,
+            summary.verified_host_policy
         );
         eprintln!("counterfactual output: {}", summary.canonical_json);
     }
@@ -3579,9 +3627,14 @@ mod incident_list_tests {
         write_fixture_bundle(&bundle_path, "INC-CF-001", "high");
 
         let trusted_key_ids = incident_test_trusted_key_ids();
-        let summary =
-            incident_counterfactual_cli_summary(&bundle_path, &trusted_key_ids, "strict", false)
-                .expect("counterfactual");
+        let summary = incident_counterfactual_cli_summary(
+            &bundle_path,
+            &trusted_key_ids,
+            "strict",
+            false,
+            None,
+        )
+        .expect("counterfactual");
         let canonical: serde_json::Value =
             serde_json::from_str(&summary.canonical_json).expect("counterfactual json");
 
@@ -3609,6 +3662,7 @@ mod incident_list_tests {
             &trusted_key_ids,
             "not-a-policy",
             false,
+            None,
         )
         .expect_err("invalid policy must fail");
 
