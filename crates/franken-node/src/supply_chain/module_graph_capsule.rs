@@ -37,20 +37,24 @@ pub const MAX_CAPSULE_BYTES: usize = PREFIX_BYTES + MAX_HEADER_BYTES + MAX_CAPTU
 #[cfg(any(feature = "engine", test))]
 pub(crate) const MAX_ADMITTED_WIRE_CAPSULE_BYTES: usize = 256 * 1024;
 
-/// Count the code the scanner analyzed, excluding manifests, JSON payloads,
-/// declarations and resolution-only observations. The supervisor also uses
-/// this selection, minus the entrypoint, for dependency compilation.
+/// The entry and its dependencies can both be compiled. Count only code
+/// analyzed by the scanner, excluding manifests, JSON payloads, declarations
+/// and resolution-only observations.
 #[cfg(any(feature = "engine", test))]
-pub(crate) fn analyzed_programs(modules: &[SourceModule]) -> impl Iterator<Item = &SourceModule> {
+pub(crate) fn analyzed_program_bytes(modules: &[SourceModule]) -> usize {
     use super::SourceLanguage;
 
-    modules.iter().filter(|module| {
-        module.analyzed
-            && matches!(
-                module.source_language,
-                SourceLanguage::JavaScript | SourceLanguage::TypeScript
-            )
-    })
+    modules
+        .iter()
+        .filter(|module| {
+            module.analyzed
+                && matches!(
+                    module.source_language,
+                    SourceLanguage::JavaScript | SourceLanguage::TypeScript
+                )
+        })
+        .map(|module| module.content_bytes)
+        .fold(0, usize::saturating_add)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -577,10 +581,7 @@ impl AdmittedSourceGraphWire {
     fn prefer_live_inputs(bytes: usize, modules: &[SourceModule]) -> bool {
         const MIN_ANALYZED_BYTES: usize = 8 * 1024;
         bytes > MAX_ADMITTED_WIRE_CAPSULE_BYTES
-            || analyzed_programs(modules)
-                .map(|module| module.content_bytes)
-                .fold(0, usize::saturating_add)
-                >= MIN_ANALYZED_BYTES
+            || analyzed_program_bytes(modules) >= MIN_ANALYZED_BYTES
     }
 
     /// Only a report without an inline capsule can leave the authenticated

@@ -1302,16 +1302,12 @@ impl NativeSourceGraphHint {
         ))
     }
 
-    /// Scale preparation with the whole dependency graph. A CLI composed
-    /// of small ESM files can spend more time compiling than a single large
-    /// dependency. The entry and non-executable observations do no such work.
+    /// Scale preparation with all executable source, including bundled
+    /// applications where the entry holds most or all of the code.
     fn should_prepare_modules(report: &source_graph::SourceGraphReport) -> bool {
         use frankenengine_engine::module_resolver::ExecutionModuleResolver;
 
-        source_graph::capsule::analyzed_programs(&report.modules)
-            .filter(|module| module.id != report.resolved_entrypoint)
-            .map(|module| module.content_bytes)
-            .fold(0, usize::saturating_add)
+        source_graph::capsule::analyzed_program_bytes(&report.modules)
             >= ExecutionModuleResolver::MIN_PREPARED_SOURCE_BYTES
     }
 
@@ -14630,7 +14626,7 @@ impl EngineDispatcher {
             .as_ref()
             .map(|retained| retained.binding().clone());
         #[cfg(target_os = "linux")]
-        let prepare_dependencies = admitted_source_graph
+        let prepare_programs = admitted_source_graph
             .as_ref()
             .is_some_and(|graph| NativeSourceGraphHint::should_prepare_modules(graph.report()));
         #[cfg(unix)]
@@ -14683,7 +14679,7 @@ impl EngineDispatcher {
             }
             admitted_source_graph_hash
                 .as_deref()
-                .filter(|_| prepare_dependencies)
+                .filter(|_| prepare_programs)
                 .and_then(|pin| {
                     hint.prepare_modules(&runtime_evidence_state_root, &product_root, pin)
                 })
@@ -25914,7 +25910,7 @@ mod tests {
 
     #[cfg(all(feature = "engine", target_os = "linux"))]
     #[test]
-    fn native_source_graph_hint_counts_only_analyzed_dependency_source() {
+    fn native_source_graph_hint_counts_only_analyzed_program_source() {
         use frankenengine_engine::module_resolver::ExecutionModuleResolver;
         use source_graph::{GraphOptions, SourceLanguage};
 
@@ -25949,9 +25945,21 @@ mod tests {
         report
             .modules
             .sort_by_key(|module| module.id != report.resolved_entrypoint);
+        assert_eq!(report.modules[0].id, report.resolved_entrypoint);
+        report.modules[1].content_bytes = 0;
+        report.modules[2].content_bytes = 0;
+        report.modules[0].content_bytes = limit - 1;
+        assert!(!NativeSourceGraphHint::should_prepare_modules(&report));
+        report.modules[0].content_bytes = limit;
+        assert!(NativeSourceGraphHint::should_prepare_modules(&report));
+        report.modules[0].content_bytes = limit - 1;
+        report.modules[1].content_bytes = 1;
+        assert!(NativeSourceGraphHint::should_prepare_modules(&report));
+        // A resolution-only observation contributes nothing, even at
+        // maximum length. Dependencies can still qualify on their own.
+        report.modules[0].analyzed = false;
         report.modules[0].content_bytes = usize::MAX;
         report.modules[1].content_bytes = limit - 1;
-        report.modules[2].content_bytes = 0;
         assert!(!NativeSourceGraphHint::should_prepare_modules(&report));
         report.modules[2].content_bytes = 1;
         assert!(NativeSourceGraphHint::should_prepare_modules(&report));
@@ -25963,6 +25971,10 @@ mod tests {
         report.modules[2].source_language = SourceLanguage::TypeScript;
         report.modules[2].content_bytes = usize::MAX;
         assert!(NativeSourceGraphHint::should_prepare_modules(&report));
+        assert_eq!(
+            source_graph::capsule::analyzed_program_bytes(&report.modules),
+            usize::MAX
+        );
 
         let capsule = source_graph::capsule::encode(&graph).unwrap();
         let pin = graph.report().input_hash.clone();

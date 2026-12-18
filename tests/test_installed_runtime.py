@@ -649,20 +649,28 @@ def test_signed_rewrite_verification_and_pinned_rollback(project_cli):
     assert "applied rewrite" in verify(expected=False)["reason"]
 
 
-def test_frozen_verifier_dependency_preserves_live_effects_limits_and_replay(native_project):
+@pytest.mark.parametrize("bundled", [False, True], ids=["module-graph", "single-entry"])
+def test_frozen_verifier_dependency_preserves_live_effects_limits_and_replay(native_project, bundled):
     project, owner, invoke = native_project
     binding = ROOT / "sdk/verifier/bindings/javascript/franken_verifier.mjs"
-    shutil.copyfile(binding, project / binding.name)
     entry = project / "admit.mjs"
-    # The small module and the verifier occupy separate authenticated slots.
-    # Even on a hit the small module must observe the current submission.
-    reader = project / "submission.mjs"
-    reader.write_text("""import { readFileSync } from 'node:fs';
+    # Execute the same SDK and admission logic both ways. A single-file
+    # distribution has no dependency program to trigger compilation reuse.
+    read_submission = """import { readFileSync } from 'node:fs';
 export const envelope = readFileSync('submission.json');
 export const request = JSON.parse(envelope.toString('utf8'));
-""")
-    entry.write_text("""import { verifyArtifact, VerifierError, PROTOCOL } from './franken_verifier.mjs';
+"""
+    if bundled:
+        reader = entry
+        prefix = binding.read_text(encoding="utf-8") + "\n" + read_submission
+    else:
+        shutil.copyfile(binding, project / binding.name)
+        reader = project / "submission.mjs"
+        reader.write_text(read_submission)
+        prefix = """import { verifyArtifact, VerifierError, PROTOCOL } from './franken_verifier.mjs';
 import { envelope, request } from './submission.mjs';
+"""
+    entry.write_text(prefix + """
 try {
     await verifyArtifact(envelope, request.anchor, request.options);
     throw new Error('unsigned submission accepted');
@@ -713,7 +721,9 @@ try {
         assert graph["input_hash"] == cold[0]
         slots = {path: (path.read_bytes(), path.stat().st_ino)
                  for path in store.glob("dependency-v1-*.ir3")}
-        assert len(slots) == 2
+        # A separate large dependency has its own slot. The entry and
+        # smaller modules share a single authenticated group.
+        assert len(slots) == (1 if bundled else 2)
         for path, (original, _) in slots.items():
             assert 64 < len(original) <= 8 * 1024 * 1024
             assert path.stat().st_mode & 0o7777 == 0o600
