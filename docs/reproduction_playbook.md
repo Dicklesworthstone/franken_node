@@ -94,6 +94,9 @@ Each execution creates a new directory. Preserve its `reproduction_report.json`
 and `artifacts/tnr/` together. The latter holds per-procedure JSON stdout,
 `reproduction_transcript.jsonl` and `reproduction_metrics_snapshot.json`.
 Start again with a fresh `RUN` to repeat the campaign.
+If either checkout moves during execution, the report records both revisions
+under `revision_drift` and returns `ERROR`. Individual observations remain
+available for diagnosis. Repeat the run with both revisions held fixed.
 
 ## 4. Result comparison
 

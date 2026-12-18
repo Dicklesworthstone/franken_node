@@ -403,6 +403,24 @@ class TestRunChecks(unittest.TestCase):
                 handle.write(b" ")
             self.assertIn("HC-005 producer output digest mismatch", gate.validate_campaign(report, gate.ROOT, root))
 
+    def test_engine_revision_change_disqualifies_selection_and_preserves_observations(self) -> None:
+        engine = gate.ROOT.parent / "franken_engine"
+        revision = gate.reproduce._revision
+        reads = iter(["1" * 40, "2" * 40])
+
+        def moving_engine(path: Path) -> str | None:
+            return next(reads) if path == engine else revision(path)
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(gate.reproduce, "_revision", moving_engine):
+            root = Path(tmpdir) / "changed"
+            report = gate.reproduce.run_reproduction(claim_filter="HC-005", output_dir=root)
+            self.assertEqual(report["verdict"], "ERROR")
+            self.assertEqual(report["claims"][0]["procedure_result"], "pass")
+            self.assertEqual(report["claims"][0]["result_kind"], "missing_evidence")
+            self.assertEqual(report["revision_drift"], {"engine_revision": {"start": "1" * 40, "finish": "2" * 40}})
+            self.assertIn("source revision changed during the campaign", gate.validate_report_honesty(report))
+            self.assertEqual(gate.validate_evidence_artifacts(report, project_root=root), [])
+
     def test_report_and_transcript_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "evidence"

@@ -978,13 +978,21 @@ def run_reproduction(
         )
         results.append(result)
         execution_log.extend(claim_events)
+    # A long run can span independent commits in either checkout. Retain the
+    # observations, but never publish a passing selection across revisions.
+    changed = {}
+    if campaign is not None:
+        for key, path in (("revision", ROOT), ("engine_revision", ROOT.parent / "franken_engine")):
+            current = _revision(path)
+            if current != campaign[key]:
+                changed[key] = {"start": campaign[key], "finish": current}
     elapsed = time.monotonic() - start
     passed_count = sum(1 for r in results if r["result_kind"] == "pass")
     failed_count = sum(1 for r in results if r["result_kind"] == "fail")
     error_count = sum(1 for r in results if r["result_kind"] == "error")
     missing_count = sum(1 for r in results if r["result_kind"] == "missing_evidence")
 
-    if error_count:
+    if error_count or changed:
         verdict = "ERROR"
     elif failed_count:
         verdict = "FAIL"
@@ -998,6 +1006,7 @@ def run_reproduction(
         "run_mode": "executed",
         "environment": env,
         "campaign": campaign,
+        **({"revision_drift": changed} if changed else {}),
         "claim_filter": claim_filter,
         "claims": results,
         "verdict": verdict,

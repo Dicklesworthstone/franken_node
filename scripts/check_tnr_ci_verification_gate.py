@@ -128,6 +128,8 @@ def validate_report_honesty(
     errors: list[str] = []
     if report.get("schema_version") != REPORT_SCHEMA:
         errors.append(f"report.schema_version must be {REPORT_SCHEMA}")
+    if "revision_drift" in report:
+        errors.append("source revision changed during the campaign")
 
     run_mode = report.get("run_mode")
     verdict = report.get("verdict")
@@ -201,9 +203,12 @@ def validate_report_honesty(
         errors.append("PASS report must have every claim passing and zero failed/error claims")
     if verdict == "FAIL" and failed_count == 0:
         errors.append("FAIL report must contain at least one failed claim")
-    if verdict == "ERROR" and error_count == 0:
+    if verdict == "ERROR" and error_count == 0 and "revision_drift" not in report:
         errors.append("ERROR report must contain at least one error claim")
-    expected_verdict = "ERROR" if error_count else "FAIL" if failed_count else "INCOMPLETE" if missing_count else "PASS"
+    expected_verdict = (
+        "ERROR" if error_count or "revision_drift" in report
+        else "FAIL" if failed_count else "INCOMPLETE" if missing_count else "PASS"
+    )
     if verdict != expected_verdict:
         errors.append(f"claim outcomes require verdict {expected_verdict}")
 
