@@ -848,6 +848,7 @@ mod native {
         .unwrap();
         for (profile, run, runtime, changes) in [
             ("legacy-risky", "run.pub", "runtime.pub", Some(0)),
+            ("LEGACY_RISKY", "run.pub", "runtime.pub", Some(0)),
             ("strict", "run.pub", "runtime.pub", Some(1)),
             ("strict", "foreign.pub", "runtime.pub", None),
             ("strict", "run.pub", "foreign.pub", None),
@@ -876,6 +877,9 @@ mod native {
             assert_eq!(output.status.success(), changes.is_some(), "{output:?}");
             let report: Value = serde_json::from_slice(&output.stdout).unwrap();
             if let Some(count) = changes {
+                let expected_profile = if count == 0 { "legacy-risky" } else { "strict" };
+                assert_eq!(report["policy"], expected_profile);
+                assert_eq!(report["counterfactual_policy"], expected_profile);
                 assert_eq!(
                     report["counterfactual"]["metadata"]["invocation_event_codes"][1],
                     "HOST_POLICY_VERIFIED"
@@ -935,11 +939,12 @@ mod native {
         ]);
         let signed = promote(&args);
         assert!(signed.status.success(), "{signed:?}");
+        let run_key = fixture.run_signer.verifying_key();
         let trust = CounterfactualIncidentTrust {
             expected_baseline_integrity_hash: pin["integrity_hash"].as_str().unwrap(),
             trusted_counterfactual_signer: &operator.verifying_key(),
             trusted_bundle_signer: &fixture.exporter.verifying_key(),
-            trusted_run_signer: Some(&fixture.run_signer.verifying_key()),
+            trusted_run_signer: Some(&run_key),
             trusted_product_root: Some(&fixture.runtime_root),
         };
         let verified = verify_counterfactual_promotion(&baseline, &signed.stdout, &trust).unwrap();

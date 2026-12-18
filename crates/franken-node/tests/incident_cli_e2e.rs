@@ -3717,6 +3717,44 @@ fn inspect_profile_swap(workspace: &Path, bundle: &str, profile: &str) -> serde_
 
 #[cfg(feature = "engine")]
 #[test]
+fn capture_by_id_refuses_substitution_and_duplicate_receipt_fields() {
+    let (workspace, report) = native_replay_workspace(
+        "const fs = require('node:fs'); console.log(fs.readFileSync('input.txt', 'utf8'));",
+    );
+    let root = workspace.path();
+    let id = report["receipt"]["receipt_id"].as_str().unwrap();
+    let path = root.join(report["receipt_path"].as_str().unwrap());
+    let receipt = fs::read_to_string(&path).unwrap();
+    let wrong = "other-registered-receipt";
+    fs::write(path.with_file_name(format!("{wrong}.json")), &receipt).unwrap();
+    // The final ID is genuine and will survive a last-member-wins decoder.
+    let ambiguous = receipt.replacen('{', r#"{"receipt_id":"foreign","#, 1);
+    fs::write(root.join("duplicate.json"), ambiguous).unwrap();
+    for (selector, why) in [
+        (wrong, "identity differs"),
+        ("duplicate.json", "not a run receipt"),
+    ] {
+        let output = run_cli_in_workspace(
+            root,
+            &["incident", "capture", "--from-run", selector, "--json"],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(error["ok"], false);
+        assert!(error["error"].as_str().unwrap().contains(why), "{error}");
+        assert!(error.get("incident_id").is_none());
+    }
+
+    // A user file with the same basename cannot shadow a managed receipt.
+    fs::write(root.join(id), b"unrelated user data").unwrap();
+    let (_, bundle) = capture_native_run_bundle(root, id);
+    assert_eq!(bundle["initial_state_snapshot"]["run_receipt_id"], id);
+    assert_eq!(fs::read(root.join(id)).unwrap(), b"unrelated user data");
+    assert_eq!(fs::read_to_string(path).unwrap(), receipt);
+}
+
+#[cfg(feature = "engine")]
+#[test]
 fn profile_swaps_keep_exact_output_and_refused_neighbor_even_after_guest_failure() {
     for profile in ["strict", "balanced"] {
         for (suffix, success, decisions) in [
@@ -3854,7 +3892,10 @@ fn missing_execution_inputs_warn_about_prior_writes_without_repeating_them() {
     assert_eq!(error["ok"], false);
     let stderr = String::from_utf8_lossy(&human.stderr);
     for message in [stderr.as_ref(), error["error"].as_str().unwrap()] {
-        assert!(message.contains("completed writes=1"), "{message}");
+        assert!(
+            message.contains("completed fs_write operations=1"),
+            "{message}"
+        );
         assert!(message.contains("read-only"), "{message}");
         assert!(message.contains("may duplicate effects"), "{message}");
         assert!(!message.contains("--capture-replay"), "{message}");

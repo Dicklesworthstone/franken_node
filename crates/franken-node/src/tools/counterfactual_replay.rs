@@ -559,7 +559,10 @@ impl ProductionProfileExecutor {
         bundle: &ReplayBundle,
         recorded: crate::config::Profile,
         alternate: crate::config::Profile,
-        runtime_verified: bool,
+        verified_origins: Option<(
+            &frankenengine_verifier_sdk::incident_bundle::VerifiedRunOrigin,
+            &frankenengine_verifier_sdk::incident_bundle::VerifiedRuntimeOrigin,
+        )>,
     ) -> anyhow::Result<Self> {
         use crate::config::Profile;
         use crate::ops::engine_dispatcher::{
@@ -571,13 +574,14 @@ impl ProductionProfileExecutor {
         let record_json = bundle.initial_state_snapshot["run_origin"]["record_json"]
             .as_str()
             .context("production replay requires the original run record")?;
-        let record: Value = serde_json::from_str(record_json)?;
+        let record = frankenengine_verifier_sdk::incident_bundle::decode_evidence_json(
+            record_json.as_bytes(),
+        )?;
         let receipt = &record["receipt_snapshot"];
         anyhow::ensure!(
             receipt["profile"] == recorded.to_string()
                 && receipt["policy_mode"] == bundle.policy_version
-                && receipt["receipt_hash"].is_string()
-                && receipt["receipt_hash"] == bundle.initial_state_snapshot["run_receipt_hash"],
+                && receipt["policy_mode"] == record["policy_mode"],
             "recorded receipt conflicts with the bundle profile or identity"
         );
         let policy: Option<HostPolicyReport> =
@@ -586,6 +590,8 @@ impl ProductionProfileExecutor {
             serde_json::from_value(receipt["filesystem_write_policy"].clone())?;
         let scoped_writes = writes.as_ref().is_some_and(|scope| scope.granted);
         if let Some(scope) = &writes {
+            crate::config::validate_filesystem_write_scope(&scope.roots, &scope.files)
+                .map_err(|_| anyhow::anyhow!("invalid recorded filesystem write scope"))?;
             anyhow::ensure!(
                 (!scope.roots.is_empty() || !scope.files.is_empty())
                     && policy
@@ -618,11 +624,7 @@ impl ProductionProfileExecutor {
             }
         }
         let mut admitted = BTreeSet::new();
-        for event in &bundle.timeline {
-            if event.payload.get("effect_receipt_chain_entry").is_none() {
-                continue;
-            }
-            let entry = recorded_effect_entry(event).context("invalid recorded effect")?;
+        for entry in checked_run_effects(bundle, &record)? {
             if !matches!(entry.receipt.policy_outcome, PolicyOutcome::Denied { .. }) {
                 let tag = required_capability(&entry.receipt);
                 anyhow::ensure!(
@@ -667,17 +669,41 @@ impl ProductionProfileExecutor {
             );
         }
         let mut executor = Self::new(table);
-        let origin = if runtime_verified {
+        let record_sha256 = hex::encode(Sha256::digest(record_json.as_bytes()));
+        let origin = if let Some((run, runtime)) = verified_origins {
+            use crate::security::constant_time::ct_eq;
+
+            let identity = &bundle.initial_state_snapshot["runtime_evidence_identity_capture"];
+            let signature = &record["host_effect_ledger"]["signature"];
+            let matches_text = |value: &Value, expected: &str| {
+                value.as_str().is_some_and(|text| ct_eq(text, expected))
+            };
+            anyhow::ensure!(
+                ct_eq(&run.record_sha256, &record_sha256)
+                    && matches_text(&receipt["receipt_id"], &run.receipt_id)
+                    && matches_text(&receipt["receipt_hash"], &run.receipt_hash)
+                    && matches_text(&identity["session_nonce"], &runtime.session_nonce)
+                    && matches_text(
+                        &identity["product_root_key_id"],
+                        &runtime.product_root_key_id
+                    )
+                    && matches_text(&signature["producer_id"], &runtime.producer_id)
+                    && matches_text(
+                        &signature["key_provenance"]["key_id"],
+                        &runtime.evidence_key_id
+                    )
+                    && signature["signed_epoch"].as_u64() == Some(runtime.signed_epoch),
+                "verified origins do not identify this run record and session"
+            );
             "runtime_verified"
         } else {
             "export_only"
         };
-        let record_sha256 = hex::encode(Sha256::digest(record_json.as_bytes()));
         executor.invocation = Some(InvocationEvidence {
             description: format!(
                 "origin={origin} record_sha256={record_sha256} scoped_writes={scoped_writes} environment_snapshot={environment} fixed=recorded_requests_and_gates"
             ),
-            complete: policy.is_some() && runtime_verified,
+            complete: policy.is_some() && verified_origins.is_some(),
         });
         Ok(executor)
     }
@@ -696,7 +722,11 @@ fn required_capability(receipt: &EffectReceipt) -> &'static str {
         PolicyOutcome::Denied { .. } => None,
     };
     if let Some(capability_ref) = capability_ref {
-        if capability_ref.starts_with("process-spawn:") {
+        if capability_ref
+            .strip_prefix("process-spawn:")
+            .and_then(|value| value.split_once('@'))
+            .is_some_and(|(token, subject)| !token.is_empty() && !subject.is_empty())
+        {
             return "process_spawn";
         }
         if let Some(host_io) = capability_ref.strip_prefix("host-io:") {
@@ -709,6 +739,9 @@ fn required_capability(receipt: &EffectReceipt) -> &'static str {
                 _ => "unknown",
             };
         }
+        // Only a denial lacks a capability reference. Inferring an admission
+        // from the effect kind would hide an unrecognized grant.
+        return "unknown";
     }
     effect_capability(receipt.effect_kind)
 }
@@ -751,13 +784,99 @@ fn recorded_effect_entry(event: &TimelineEvent) -> Option<EffectReceiptChainEntr
     serde_json::from_value(entry.clone()).ok()
 }
 
-/// Count admitted writes without disclosing paths or rerunning the guest.
-/// Host failures may have produced partial effects and are kept separate.
+/// Check the declared run and chain even in exporter-only mode. These
+/// consistency checks cannot establish the run signer or runtime identity.
+fn checked_run_effects(
+    bundle: &ReplayBundle,
+    record: &Value,
+) -> anyhow::Result<Vec<EffectReceiptChainEntry>> {
+    use crate::runtime::effect_receipt::EffectReceiptChain;
+    use anyhow::Context;
+
+    let initial = &bundle.initial_state_snapshot;
+    for (field, reference) in [
+        ("receipt_id", "run_receipt_id"),
+        ("receipt_hash", "run_receipt_hash"),
+    ] {
+        anyhow::ensure!(
+            record[field].as_str().is_some_and(|text| !text.is_empty())
+                && record[field] == record["receipt_snapshot"][field]
+                && record[field] == initial[reference],
+            "recorded run identity differs from the incident"
+        );
+    }
+    let ledger = &record["host_effect_ledger"];
+    let raw = ledger["entries"]
+        .as_array()
+        .context("missing recorded effect entries")?;
+    anyhow::ensure!(
+        raw.len() <= bundle.timeline.len(),
+        "recorded effects exceed the incident timeline"
+    );
+    let mut timeline = bundle
+        .timeline
+        .iter()
+        .filter_map(|event| event.payload.get("effect_receipt_chain_entry"));
+    let mut entries = Vec::with_capacity(raw.len());
+    let mut allowed = 0_usize;
+    let mut denied = 0_usize;
+    let mut failed = 0_usize;
+    for item in raw {
+        anyhow::ensure!(
+            timeline.next() == Some(item),
+            "incident differs from the recorded effect chain"
+        );
+        let entry: EffectReceiptChainEntry = serde_json::from_value(item.clone())?;
+        anyhow::ensure!(
+            entry.receipt.seq == entry.index && ledger["trace_id"] == entry.receipt.trace_id,
+            "recorded effect has a conflicting trace or sequence"
+        );
+        match &entry.receipt.policy_outcome {
+            PolicyOutcome::Allowed { .. } => allowed += 1,
+            PolicyOutcome::Denied { .. } => denied += 1,
+            PolicyOutcome::Failed { .. } => failed += 1,
+        }
+        entries.push(entry);
+    }
+    anyhow::ensure!(
+        timeline.next().is_none(),
+        "incident has additional effect entries"
+    );
+    EffectReceiptChain::verify_entries_integrity(&entries)
+        .map_err(|_| anyhow::anyhow!("invalid recorded effect chain"))?;
+    let head = entries.last().map_or_else(
+        || EffectReceiptChain::new().head_hash(),
+        |entry| entry.chain_hash.clone(),
+    );
+    anyhow::ensure!(
+        ledger["chain_head_hash"] == head && initial["host_effect_chain_head"] == head,
+        "recorded effect chain head mismatch"
+    );
+    for (name, count) in [
+        ("effect_count", entries.len()),
+        ("allowed_count", allowed),
+        ("denied_count", denied),
+        ("failed_count", failed),
+    ] {
+        anyhow::ensure!(
+            ledger[name] == count && initial[name] == count,
+            "recorded effect count mismatch"
+        );
+    }
+    Ok(entries)
+}
+
+/// Count operations requiring fs_write, including metadata operations.
+/// Missing or malformed evidence must never produce an apparent zero.
 #[must_use]
-pub fn recorded_write_counts(bundle: &ReplayBundle) -> (usize, usize) {
+pub fn recorded_write_counts(bundle: &ReplayBundle) -> Option<(usize, usize)> {
+    let original = bundle.initial_state_snapshot["run_origin"]["record_json"].as_str()?;
+    let record =
+        frankenengine_verifier_sdk::incident_bundle::decode_evidence_json(original.as_bytes())
+            .ok()?;
     let mut completed = 0;
     let mut failed = 0;
-    for entry in bundle.timeline.iter().filter_map(recorded_effect_entry) {
+    for entry in checked_run_effects(bundle, &record).ok()? {
         if entry.receipt.effect_kind == EffectKind::FsWrite {
             match entry.receipt.policy_outcome {
                 PolicyOutcome::Allowed { .. } => completed += 1,
@@ -766,7 +885,7 @@ pub fn recorded_write_counts(bundle: &ReplayBundle) -> (usize, usize) {
             }
         }
     }
-    (completed, failed)
+    Some((completed, failed))
 }
 
 impl SandboxedExecutor for ProductionProfileExecutor {
@@ -2319,6 +2438,21 @@ mod tests {
     }
 
     #[test]
+    fn malformed_grant_does_not_inherit_the_effect_capability() {
+        for (kind, grant) in [
+            (EffectKind::FsRead, "unrecognized:fs_read"),
+            (EffectKind::Spawn, "process-spawn:"),
+            (EffectKind::Spawn, "process-spawn:token@"),
+        ] {
+            assert_eq!(required_capability(&allowed(0, kind, grant)), "unknown");
+        }
+        assert_eq!(
+            required_capability(&denied(0, EffectKind::FsRead, "no grant")),
+            "fs_read"
+        );
+    }
+
+    #[test]
     fn events_without_recorded_effects_are_not_re_decided() {
         let executor = ProductionProfileExecutor::new(grant_table());
         let event = TimelineEvent {
@@ -2350,6 +2484,7 @@ mod tests {
         let mut bundle = generate_replay_bundle("INC-RUN-ENV", &[event]).unwrap();
         let mut receipt = json!({
             "profile": "balanced", "policy_mode": "balanced", "receipt_hash": "test-run",
+            "receipt_id": "test-receipt",
             "host_policy": {
                 "capabilities": ["env_read"],
                 "environment_names_sha256": "22".repeat(32),
@@ -2357,12 +2492,22 @@ mod tests {
             }
         });
         let mut prepare = |snapshot: &Value| {
-            let record = json!({"receipt_snapshot": snapshot});
+            let record = json!({
+                "receipt_id": "test-receipt", "receipt_hash": "test-run",
+                "receipt_snapshot": snapshot, "policy_mode": "balanced",
+                "host_effect_ledger": {
+                    "trace_id": "trace-prod-cf", "entries": entries,
+                    "chain_head_hash": entries[0].chain_hash, "effect_count": 1,
+                    "allowed_count": 1, "denied_count": 0, "failed_count": 0
+                }
+            });
             bundle.initial_state_snapshot = json!({
                 "run_origin": {"record_json": record.to_string()},
-                "run_receipt_hash": "test-run"
+                "run_receipt_id": "test-receipt", "run_receipt_hash": "test-run",
+                "host_effect_chain_head": entries[0].chain_hash, "effect_count": 1,
+                "allowed_count": 1, "denied_count": 0, "failed_count": 0
             });
-            ProductionProfileExecutor::from_run(&bundle, Profile::Balanced, Profile::Strict, false)
+            ProductionProfileExecutor::from_run(&bundle, Profile::Balanced, Profile::Strict, None)
         };
         let original = receipt.clone();
         let request = &effect_events(&entries)[0];
@@ -2382,6 +2527,14 @@ mod tests {
         receipt = original.clone();
         receipt["host_policy"]["publisher_ceiling_sha256"] = json!("invalid");
         assert!(prepare(&receipt).is_err());
+        receipt = original.clone();
+        receipt["filesystem_write_policy"] = json!({
+            "granted": false, "roots": [], "files": ["../outside"]
+        });
+        assert!(prepare(&receipt).is_err());
+        receipt = original.clone();
+        receipt["receipt_id"] = json!("different-run");
+        assert!(prepare(&receipt).is_err());
         receipt = original;
         receipt["host_policy"] = Value::Null;
         let historical = prepare(&receipt).unwrap();
@@ -2392,8 +2545,24 @@ mod tests {
                 .decision,
             "allow"
         );
-        receipt["profile"] = json!("legacy-risky");
-        assert!(prepare(&receipt).is_err());
+        let mut wrong_profile = receipt.clone();
+        wrong_profile["profile"] = json!("legacy-risky");
+        assert!(prepare(&wrong_profile).is_err());
+        assert!(prepare(&receipt).is_ok());
+        // The chain is a valid read-only record. A missing, extra or
+        // contradictory entry is not another example of a zero-write run.
+        assert_eq!(recorded_write_counts(&bundle), Some((0, 0)));
+        let mut missing = bundle.clone();
+        missing.timeline.clear();
+        assert_eq!(recorded_write_counts(&missing), None);
+        let mut extra = bundle.clone();
+        extra.timeline.push(bundle.timeline[0].clone());
+        assert_eq!(recorded_write_counts(&extra), None);
+        let mut altered = bundle.clone();
+        altered.initial_state_snapshot["effect_count"] = json!(2);
+        assert_eq!(recorded_write_counts(&altered), None);
+        bundle.timeline[0].payload["effect_receipt_chain_entry"] = Value::Null;
+        assert_eq!(recorded_write_counts(&bundle), None);
     }
 
     #[test]

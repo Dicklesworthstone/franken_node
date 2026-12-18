@@ -2094,9 +2094,6 @@ pub fn collect_workspace_operational_telemetry(
     if let Ok(entries) = fs::read_dir(&deployments_dir) {
         for entry in entries.flatten() {
             let dep_path = entry.path();
-            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
             let Some(dep_name) = dep_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -2105,18 +2102,44 @@ pub fn collect_workspace_operational_telemetry(
             else {
                 continue;
             };
-            // Committed transactions are retained. The mere presence of a
-            // journal cannot distinguish a pending intent from a completed one.
-            let journal = dep_path.join("transactions");
-            let journal_exists = match fs::symlink_metadata(&journal) {
-                Ok(meta) if meta.is_dir() => true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => {}
+                Ok(kind) if !kind.is_symlink() => continue,
                 _ => {
                     pending_set.insert(format!("deploy:{dep_name}:unverified-history"));
                     continue;
                 }
-            };
-            if journal_exists {
+            }
+            // A pointer, activation or recovery may survive a lost transaction
+            // journal. Let the signed store validate the whole history even in
+            // that case. Do not follow redirected history directories.
+            let mut has_history = false;
+            let mut invalid_history = false;
+            for component in [
+                "transactions",
+                "activations",
+                "recoveries",
+                "active.json",
+                "releases",
+            ] {
+                match fs::symlink_metadata(dep_path.join(component)) {
+                    Ok(meta) => {
+                        has_history |= component != "releases";
+                        invalid_history |= if component == "active.json" {
+                            !meta.is_file()
+                        } else {
+                            !meta.is_dir()
+                        };
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => invalid_history = true,
+                }
+            }
+            if invalid_history {
+                pending_set.insert(format!("deploy:{dep_name}:unverified-history"));
+                continue;
+            }
+            if has_history {
                 let Some(status) = authority.and_then(|key| store.activation_status(key).ok())
                 else {
                     pending_set.insert(format!("deploy:{dep_name}:unverified-history"));
@@ -2138,14 +2161,18 @@ pub fn collect_workspace_operational_telemetry(
                     continue;
                 }
             }
-            let has_releases = dep_path.join("releases").is_dir();
-            let has_active_pointer = dep_path.join("current.json").is_file()
-                || dep_path.join("active.json").is_file()
-                || dep_path.join("activations").is_dir();
             if dep_path.join("transaction.json").is_file() {
                 pending_set.insert(format!("deploy:{dep_name}:incomplete-activation-txn"));
-            } else if has_releases && !has_active_pointer {
-                pending_set.insert(format!("deploy:{dep_name}:staged-unactivated"));
+            } else if !dep_path.join("current.json").is_file() {
+                match store.release_ids() {
+                    Ok(ids) if !ids.is_empty() => {
+                        pending_set.insert(format!("deploy:{dep_name}:staged-unactivated"));
+                    }
+                    Err(_) => {
+                        pending_set.insert(format!("deploy:{dep_name}:unverified-history"));
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -3226,5 +3253,41 @@ mod tests {
             assert!(snapshot.pending_activations.is_empty());
             assert_eq!(fs::read(&record).unwrap(), b"{}");
         }
+    }
+
+    #[test]
+    fn doctor_checks_remaining_history_when_the_transaction_directory_is_absent() {
+        let project = tempfile::tempdir().unwrap();
+        let deployments = project
+            .path()
+            .join(crate::runtime::deployment::DEPLOYMENTS_RELATIVE_DIR);
+        for path in [
+            "east/active.json",
+            "north/activations/0000000001.json",
+            "south/recoveries/0000000001.json",
+            "west/releases/1.0.0.json",
+        ] {
+            let record = deployments.join(path);
+            fs::create_dir_all(record.parent().unwrap()).unwrap();
+            fs::write(record, b"{}").unwrap();
+        }
+        fs::create_dir_all(deployments.join("empty/releases")).unwrap();
+        fs::create_dir_all(deployments.join("west/activations")).unwrap();
+        let key = crate::runtime::deployment::DeploymentAuthority::new(
+            ed25519_dalek::SigningKey::from_bytes(&[8; 32]),
+        );
+        let snapshot =
+            collect_workspace_operational_telemetry(project.path(), Utc::now(), Some(&key));
+        assert_eq!(
+            snapshot.pending_operations,
+            [
+                "deploy:east:unverified-history",
+                "deploy:north:unverified-history",
+                "deploy:south:unverified-history",
+                "deploy:west:staged-unactivated",
+            ]
+        );
+        assert!(snapshot.pending_activations.is_empty());
+        assert!(!deployments.join("east/deployment.lock").exists());
     }
 }

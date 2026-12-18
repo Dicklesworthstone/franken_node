@@ -465,8 +465,14 @@ fn recovery_guidance<'a>(
                     .and_then(|op| op.split_once(':'))
                     && runtime::deployment::validate_identifier("deployment", name).is_ok()
                 {
-                    if condition == "unverified-history" {
+                    if condition == "unverified-history"
+                        || (condition == "incomplete-activation-txn"
+                            && !state.pending_activations.contains_key(name))
+                    {
                         reason = "DEPLOYMENT_HISTORY_UNVERIFIED";
+                        // Status takes a deployment lock. Do not direct it at
+                        // an untrusted or redirected store.
+                        continue;
                     }
                     inspect("deploy", "status", Some(name));
                 }
@@ -629,7 +635,7 @@ fn print_expected_loss_actions_human(
         response.recommendation_id
     );
     if let Some(warning) = &response.degraded_warning {
-        println!("  WARNING: {}", warning.message);
+        println!("  WARNING: {}", warning.message.escape_debug());
     }
     if response.recommendations.is_empty() {
         println!("  No actions ranked for this observation.");
@@ -640,7 +646,7 @@ fn print_expected_loss_actions_human(
             "  {}. [VoI {:.2}] {} -- dominant: {} loss",
             rank + 1,
             rec.voi_score,
-            rec.display_name,
+            rec.display_name.escape_debug(),
             rec.expected_loss.dominant_dimension(),
         );
         println!("     {}", rec.rationale);

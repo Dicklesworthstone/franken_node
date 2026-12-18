@@ -15,7 +15,7 @@ use frankenengine_node::config::Profile;
 #[cfg(test)]
 use frankenengine_node::tools::replay_bundle::{fixture_incident_events, generate_replay_bundle};
 use frankenengine_node::{
-    bounded_read, bounded_read_to_string,
+    bounded_read,
     cli::{self, IncidentCommand},
     config::{self, CliOverrides},
     ops,
@@ -750,22 +750,21 @@ pub(crate) fn handle_incident_capture_command(args: &cli::IncidentCaptureArgs) -
         );
     }
     let project_root = std::env::current_dir().context("failed resolving the project directory")?;
-    let receipt_path = {
-        let as_path = Path::new(selector);
-        if as_path.is_file() {
-            as_path.to_path_buf()
-        } else {
-            validate_run_receipt_id(selector)?;
-            find_dated_record(
-                &project_root.join(".franken-node/state/execution-receipts"),
-                selector,
-                true,
-            )?
-            .ok_or_else(|| anyhow::anyhow!("no run receipt `{selector}` in this project"))?
-        }
+    // A guest file named after a receipt must not redirect an ID lookup.
+    // An explicit path (including ./<id>) can still select a copied receipt.
+    let by_id = validate_run_receipt_id(selector).is_ok();
+    let receipt_path = if by_id {
+        find_dated_record(
+            &project_root.join(".franken-node/state/execution-receipts"),
+            selector,
+            true,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("no run receipt `{selector}` in this project"))?
+    } else {
+        PathBuf::from(selector)
     };
-    let receipt: serde_json::Value = serde_json::from_str(
-        &bounded_read_to_string(&receipt_path, MAX_GENERAL_FILE_BYTES)
+    let receipt = frankenengine_verifier_sdk::incident_bundle::decode_evidence_json(
+        &bounded_read(&receipt_path, MAX_GENERAL_FILE_BYTES)
             .with_context(|| format!("failed reading run receipt {}", receipt_path.display()))?,
     )
     .with_context(|| format!("{} is not a run receipt", receipt_path.display()))?;
@@ -780,6 +779,10 @@ pub(crate) fn handle_incident_capture_command(args: &cli::IncidentCaptureArgs) -
         .ok_or_else(|| anyhow::anyhow!("run receipt has no receipt_id"))?
         .to_string();
     validate_run_receipt_id(&receipt_id)?;
+    anyhow::ensure!(
+        !by_id || receipt_id == selector,
+        "stored receipt identity differs from the requested run"
+    );
     let receipt_hash = receipt["receipt_hash"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("run receipt has no receipt_hash"))?
@@ -796,8 +799,9 @@ pub(crate) fn handle_incident_capture_command(args: &cli::IncidentCaptureArgs) -
     let ledger = &record.host_effect_ledger;
     if ledger.entries.is_empty() && record.native_replay.is_none() {
         anyhow::bail!(
-            "run {receipt_id} recorded no host effects or native replay inputs; \
-             run with --capture-replay to retain a pure program's execution"
+            "run {receipt_id} has no recorded host entries or native replay inputs. \
+             Inspect the saved receipt. External effects remain unknown. \
+             A new run cannot recover the original execution and may duplicate effects."
         );
     }
     let severity_declared_explicitly = args.severity.is_some();
@@ -1140,11 +1144,17 @@ pub(crate) fn attach_incident_run_origin(
             "run {receipt_id} has no original receipt available to authenticate its incident export"
         )
     })?;
-    let receipt: serde_json::Value = serde_json::from_slice(
+    let receipt = frankenengine_verifier_sdk::incident_bundle::decode_evidence_json(
         &bounded_read(&receipt_path, MAX_GENERAL_FILE_BYTES)
             .with_context(|| format!("failed reading {}", receipt_path.display()))?,
     )
     .context("original run receipt is not valid JSON")?;
+    anyhow::ensure!(
+        receipt["receipt_id"] == receipt_id
+            && receipt["receipt_hash"].is_string()
+            && receipt["receipt_hash"] == evidence.initial_state_snapshot["run_receipt_hash"],
+        "original receipt identity differs from the captured incident"
+    );
     let authenticated = load_authenticated_run_ledger_record(&project_root, &receipt)?;
     evidence.initial_state_snapshot["run_origin"] = serde_json::json!({
         "schema_version": INCIDENT_RUN_ORIGIN_SCHEMA,
@@ -1529,11 +1539,16 @@ pub(crate) fn incident_replay_cli_summary(
             .initial_state_snapshot
             .get("native_replay")
             .ok_or_else(|| {
-                let (writes, failed_writes) =
-                    tools::counterfactual_replay::recorded_write_counts(&bundle);
+                let operations = tools::counterfactual_replay::recorded_write_counts(&bundle)
+                    .map_or_else(
+                        || "Recorded fs_write operation counts are unknown.".to_owned(),
+                        |(completed, failed)| format!(
+                            "Recorded completed fs_write operations={completed}, host errors={failed}."
+                        ),
+                    );
                 anyhow::anyhow!(
                     "this bundle has no captured native execution inputs. The recorded trace matched. \
-                     Recorded completed writes={writes}, admitted writes with host errors={failed_writes}. \
+                     {operations} \
                      Current file contents and unrecorded effects are unknown. Inspect the trace read-only \
                      with incident replay using the same bundle and keys, omitting --execute, \
                      --require-policy-equivalence, --robot and --native-tick. A new run cannot recover \
@@ -2234,15 +2249,15 @@ impl std::fmt::Debug for IncidentCounterfactualCliSummary {
 /// profile with the run path's own capability table (`--model production`).
 #[cfg(feature = "engine")]
 pub(crate) fn production_counterfactual_output(
-    bundle: &tools::replay_bundle::ReplayBundle,
+    authenticated: &AuthenticatedIncidentBundle,
     policy: &str,
-    runtime_verified: bool,
 ) -> Result<(CounterfactualSimulationOutput, bool)> {
     use tools::counterfactual_replay::{
         ProductionProfileExecutor, ReplayExecutionBounds, SimulationMode,
         production_decidable_effect_count,
     };
 
+    let bundle = &authenticated.bundle;
     let counterfactual: Profile = policy.trim().parse().map_err(|_| {
         anyhow::anyhow!(
             "--model production re-decides effects under a runtime profile; `{policy}` is not one \
@@ -2264,8 +2279,11 @@ pub(crate) fn production_counterfactual_output(
             bundle.bundle_id
         );
     }
-    let executor =
-        ProductionProfileExecutor::from_run(bundle, recorded, counterfactual, runtime_verified)?;
+    let origins = authenticated
+        .run_origin
+        .as_ref()
+        .zip(authenticated.runtime_origin.as_ref());
+    let executor = ProductionProfileExecutor::from_run(bundle, recorded, counterfactual, origins)?;
     let verified = executor.has_verified_scope();
     let engine = CounterfactualReplayEngine::new(executor, ReplayExecutionBounds::default())
         .with_engine_version("production-profile-v2");
@@ -2302,9 +2320,8 @@ pub(crate) fn production_counterfactual_output(
 
 #[cfg(not(feature = "engine"))]
 pub(crate) fn production_counterfactual_output(
-    _bundle: &tools::replay_bundle::ReplayBundle,
+    _authenticated: &AuthenticatedIncidentBundle,
     _policy: &str,
-    _runtime_verified: bool,
 ) -> Result<(CounterfactualSimulationOutput, bool)> {
     anyhow::bail!(
         "--model production needs the run path's capability table, which requires the `engine` feature"
@@ -2332,32 +2349,28 @@ pub(crate) fn incident_counterfactual_cli_summary(
         origin_keys.map(|(run, _)| run),
         origin_keys.map(|(_, runtime)| runtime),
     )?;
-    let bundle = authenticated.bundle;
     let (executor, output, verified_host_policy) = if production {
-        let (output, verified) = production_counterfactual_output(
-            &bundle,
-            policy,
-            authenticated.runtime_origin.is_some(),
-        )
-        .with_context(|| {
-            format!(
-                "production counterfactual replay failed for bundle {}",
-                bundle_path.display()
-            )
-        })?;
+        let (output, verified) = production_counterfactual_output(&authenticated, policy)
+            .with_context(|| {
+                format!(
+                    "production counterfactual replay failed for bundle {}",
+                    bundle_path.display()
+                )
+            })?;
         (
             tools::counterfactual_replay::EXECUTOR_KIND_PRODUCTION.to_string(),
             output,
             verified,
         )
     } else {
-        let baseline_policy = PolicyConfig::from_bundle(&bundle);
+        let bundle = &authenticated.bundle;
+        let baseline_policy = PolicyConfig::from_bundle(bundle);
         let mode = PolicyConfig::from_cli_spec(policy, &baseline_policy)
             .with_context(|| format!("invalid policy override spec `{policy}`"))?;
         let engine = CounterfactualReplayEngine::default();
         let executor = engine.executor_kind().to_string();
         let output = engine
-            .simulate(&bundle, &baseline_policy, mode)
+            .simulate(bundle, &baseline_policy, mode)
             .with_context(|| {
                 format!(
                     "counterfactual replay failed for bundle {}",
@@ -2366,6 +2379,7 @@ pub(crate) fn incident_counterfactual_cli_summary(
             })?;
         (executor, output, false)
     };
+    let bundle = authenticated.bundle;
     let (total_decisions, changed_decisions, severity_delta) = summarize_output(&output);
     let canonical_json = counterfactual_to_json(&output)
         .context("failed encoding counterfactual output to canonical json")?;
@@ -2959,11 +2973,23 @@ pub(crate) fn handle_incident_counterfactual_command(
             );
         }
     };
+    // The evaluator accepts profile aliases. Commit the same canonical name
+    // to the report and promotion that the evaluator puts in the policy diff.
+    let policy = if production {
+        args.policy
+            .parse::<config::Profile>()
+            .map_err(|_| {
+                anyhow::anyhow!("--model production requires strict, balanced or legacy-risky")
+            })?
+            .to_string()
+    } else {
+        args.policy.clone()
+    };
     if !args.json {
         eprintln!(
             "franken-node incident counterfactual: bundle={} policy={} model={}",
             args.bundle.display(),
-            args.policy,
+            policy,
             args.model
         );
     }
@@ -2987,7 +3013,7 @@ pub(crate) fn handle_incident_counterfactual_command(
     let summary = incident_counterfactual_cli_summary(
         &args.bundle,
         &trusted_key_ids,
-        &args.policy,
+        &policy,
         production,
         keys.as_ref().map(|(run, runtime)| (run, runtime)),
     )?;
@@ -3012,7 +3038,7 @@ pub(crate) fn handle_incident_counterfactual_command(
     if args.json || args.promote {
         let report_json = incident_counterfactual_report_json(
             &summary,
-            &args.policy,
+            &policy,
             promotion_signing_material.as_ref(),
             args.operator_id.as_deref(),
         )?;
@@ -3020,7 +3046,7 @@ pub(crate) fn handle_incident_counterfactual_command(
     } else {
         println!(
             "incident counterfactual: policy={} executor={} total_decisions={} changed_decisions={} severity_delta={}",
-            args.policy,
+            policy,
             summary.executor,
             summary.total_decisions,
             summary.changed_decisions,

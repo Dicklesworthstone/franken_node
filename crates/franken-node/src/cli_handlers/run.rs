@@ -1811,9 +1811,9 @@ enum FailedRunEffects {
         record_sha256: String,
         chain_head_hash: String,
         recorded_entries: usize,
-        completed_writes: usize,
-        denied_writes: usize,
-        failed_writes: usize,
+        completed_fs_write_operations: usize,
+        denied_fs_write_operations: usize,
+        failed_fs_write_operations: usize,
     },
     Unknown {
         reason_code: &'static str,
@@ -1847,7 +1847,8 @@ fn failed_run_effects(
     ) else {
         return unknown("RECEIPT_UNREADABLE");
     };
-    let Ok(receipt) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(receipt) = frankenengine_verifier_sdk::incident_bundle::decode_evidence_json(&bytes)
+    else {
         return unknown("RECEIPT_INVALID");
     };
     if serde_json::to_value(&output.receipt).as_ref().ok() != Some(&receipt) {
@@ -1860,10 +1861,12 @@ fn failed_run_effects(
         return unknown("CONFLICTING_LEDGER_COPIES");
     }
     #[cfg(feature = "engine")]
-    if serde_json::to_value(&output.dispatch.runtime_evidence_identity_capture)
-        .ok()
-        .as_ref()
-        != Some(&authenticated.runtime_evidence_identity_capture)
+    if output.dispatch.runtime_evidence_identity_capture_path
+        != authenticated.record.runtime_evidence_identity_capture_path
+        || serde_json::to_value(&output.dispatch.runtime_evidence_identity_capture)
+            .ok()
+            .as_ref()
+            != Some(&authenticated.runtime_evidence_identity_capture)
     {
         return unknown("SESSION_IDENTITY_MISMATCH");
     }
@@ -1873,15 +1876,15 @@ fn failed_run_effects(
     else {
         return unknown("SESSION_IDENTITY_UNAVAILABLE");
     };
-    let mut completed_writes = 0;
-    let mut denied_writes = 0;
-    let mut failed_writes = 0;
+    let mut completed_fs_write_operations = 0;
+    let mut denied_fs_write_operations = 0;
+    let mut failed_fs_write_operations = 0;
     for entry in &ledger.entries {
         if entry.receipt.effect_kind == EffectKind::FsWrite {
             match &entry.receipt.policy_outcome {
-                PolicyOutcome::Allowed { .. } => completed_writes += 1,
-                PolicyOutcome::Denied { .. } => denied_writes += 1,
-                PolicyOutcome::Failed { .. } => failed_writes += 1,
+                PolicyOutcome::Allowed { .. } => completed_fs_write_operations += 1,
+                PolicyOutcome::Denied { .. } => denied_fs_write_operations += 1,
+                PolicyOutcome::Failed { .. } => failed_fs_write_operations += 1,
             }
         }
     }
@@ -1893,9 +1896,9 @@ fn failed_run_effects(
         record_sha256: hex::encode(sha2::Sha256::digest(authenticated.record_json.as_bytes())),
         chain_head_hash: ledger.chain_head_hash.clone(),
         recorded_entries: ledger.entries.len(),
-        completed_writes,
-        denied_writes,
-        failed_writes,
+        completed_fs_write_operations,
+        denied_fs_write_operations,
+        failed_fs_write_operations,
     }
 }
 
@@ -1923,6 +1926,7 @@ pub(crate) fn emit_failed_run_effect_evidence(
     if json {
         let mut evidence = serde_json::json!({
             "schema_version": RUN_FAILURE_EFFECT_EVIDENCE_SCHEMA,
+            "success": false,
             "error": error,
             "captured_output": {
                 "stdout": guest_output.stdout,
@@ -1933,7 +1937,6 @@ pub(crate) fn emit_failed_run_effect_evidence(
             "external_state": "unobserved",
         });
         if let Some((_, output)) = persisted {
-            evidence["success"] = serde_json::Value::Bool(false);
             if let Some(stage) = output
                 .dispatch
                 .invocation_settings
@@ -1976,12 +1979,12 @@ pub(crate) fn emit_failed_run_effect_evidence(
     match effects {
         FailedRunEffects::VerifiedLedger {
             recorded_entries,
-            completed_writes,
-            denied_writes,
-            failed_writes,
+            completed_fs_write_operations,
+            denied_fs_write_operations,
+            failed_fs_write_operations,
             ..
         } => println!(
-            "Verified run ledger entries={recorded_entries}, completed writes={completed_writes}, denied writes={denied_writes}, writes with host errors={failed_writes}."
+            "Verified run ledger entries={recorded_entries}, completed fs_write operations={completed_fs_write_operations}, denied={denied_fs_write_operations}, host errors={failed_fs_write_operations}."
         ),
         FailedRunEffects::Unknown { reason_code } => {
             println!("Failed-run effects unknown ({reason_code}).");
@@ -1989,6 +1992,9 @@ pub(crate) fn emit_failed_run_effect_evidence(
     }
     println!("External state unobserved. Check for prior effects before retrying.");
     if let Some(ledger) = ledger {
+        if matches!(effects, FailedRunEffects::Unknown { .. }) {
+            println!("Unverified dispatch data follows.");
+        }
         println!("{}", render_host_effect_ledger_human(ledger));
     }
     if let Some(error) = persistence_error {

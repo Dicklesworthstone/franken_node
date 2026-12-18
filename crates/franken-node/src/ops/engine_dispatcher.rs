@@ -8239,6 +8239,15 @@ fn validate_host_effect_ledger(
             ledger.entries.len()
         ));
     }
+    // The effect chain authenticates each receipt's bytes and position.
+    // Also require the receipt itself to name this trace and that position.
+    if ledger
+        .entries
+        .iter()
+        .any(|entry| entry.receipt.trace_id != ledger.trace_id || entry.receipt.seq != entry.index)
+    {
+        return Err("native-session ledger receipt trace or sequence was inconsistent".to_string());
+    }
     // Each count must equal the entries it summarizes, not merely sum to the
     // total: a failure relabelled as a denial (or the reverse) is refused.
     let count_outcomes = |label: &str| {
@@ -18639,12 +18648,13 @@ impl EngineDispatcher {
                         },
                     };
                     // File and environment reads commit the observed state.
-                    // For a successful FsWrite, args_hash commits to the path.
-                    // pre_state_hash, result_hash and post_state_hash all
-                    // commit to the submitted payload. None hashes the old or
-                    // resulting file, its length or whether it existed. An
-                    // append and an overwrite can have identical commitments.
-                    // Count entries by sequence, never by these digests.
+                    // For HostIoRequest::FsWrite, args_hash commits to the
+                    // path and the three state/result hashes commit to the
+                    // submitted bytes. EffectKind::FsWrite also includes
+                    // FsMeta operations. Their args hash covers operation,
+                    // path and arguments, pre_hash covers input data, and
+                    // result/post hash the typed result. Neither form proves
+                    // final file contents. Count entries by sequence.
                     // Round trips, entropy, receives and metadata keep a
                     // distinct commitment to their consumed request bytes.
                     let pre_hash = match response {
@@ -32573,6 +32583,28 @@ exec "$2" pinned-worker-image"#,
         );
         validate_host_effect_ledger(&ledger, &evidence_identity)
             .expect("real native-run ledger signature verifies against its runtime identity");
+        for foreign_trace in [true, false] {
+            let mut altered = ledger.clone();
+            let mut chain = crate::runtime::effect_receipt::EffectReceiptChain::new();
+            for mut entry in altered.entries {
+                if entry.index == 1 {
+                    if foreign_trace {
+                        entry.receipt.trace_id.push_str("-other");
+                    } else {
+                        entry.receipt.seq = 0;
+                    }
+                }
+                chain.append(entry.receipt).unwrap();
+            }
+            chain.verify_integrity().unwrap();
+            altered.chain_head_hash = chain.head_hash();
+            altered.entries = chain.entries().to_vec();
+            assert!(
+                validate_host_effect_ledger(&altered, &evidence_identity)
+                    .unwrap_err()
+                    .contains("trace or sequence")
+            );
+        }
 
         // The ledger auto-surfaces in `run --json` via the dispatch report.
         let report = EngineDispatcher::build_dispatch_report(DispatchReportInputs {

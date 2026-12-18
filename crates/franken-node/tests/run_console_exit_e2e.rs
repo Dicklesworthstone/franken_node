@@ -4056,17 +4056,31 @@ fn ordinary_failure_preserves_prior_writes_and_never_treats_the_ledger_as_file_s
     let mut sessions = std::collections::BTreeSet::new();
     let mut runs = std::collections::BTreeSet::new();
     const APPEND: &str = "fs.appendFileSync('result.txt','x');";
-    for (body, contents, denied) in [
-        ("throw new Error('stop');".to_owned(), None, 0),
-        (format!("{APPEND}throw new Error('stop');"), Some("x"), 0),
+    for (body, contents, completed, denied) in [
+        ("throw new Error('stop');".to_owned(), None, 0, 0),
+        (format!("{APPEND}throw new Error('stop');"), Some("x"), 1, 0),
         (
             format!("{APPEND}{APPEND}throw new Error('stop');"),
             Some("xx"),
+            2,
+            0,
+        ),
+        (
+            "fs.writeFileSync('result.txt','abc');fs.writeFileSync('result.txt','abc');throw new Error('stop');".to_owned(),
+            Some("abc"),
+            2,
+            0,
+        ),
+        (
+            "fs.appendFileSync('result.txt','');throw new Error('stop');".to_owned(),
+            Some(""),
+            1,
             0,
         ),
         (
             format!("{APPEND}fs.appendFileSync('neighbor.txt','y');"),
             Some("x"),
+            1,
             1,
         ),
     ] {
@@ -4093,9 +4107,10 @@ fn ordinary_failure_preserves_prior_writes_and_never_treats_the_ledger_as_file_s
         if let Some(expected) = contents {
             assert_eq!(std::fs::read_to_string(observed).unwrap(), expected);
             assert!(record.is_some());
-            assert_eq!(summary["completed_writes"], expected.len());
-            assert_eq!(summary["denied_writes"], denied);
-            assert_eq!(summary["failed_writes"], 0);
+            assert_eq!(summary["completed_fs_write_operations"], completed);
+            assert_eq!(summary["recorded_entries"], completed + denied);
+            assert_eq!(summary["denied_fs_write_operations"], denied);
+            assert_eq!(summary["failed_fs_write_operations"], 0);
             assert!(sessions.insert(summary["session_nonce"].as_str().unwrap().to_owned()));
             assert!(runs.insert(summary["receipt_id"].as_str().unwrap().to_owned()));
         } else if record.is_some() {
@@ -4123,7 +4138,7 @@ fn ordinary_failure_preserves_prior_writes_and_never_treats_the_ledger_as_file_s
             assert_eq!(output.stdout, "kept\n");
             assert!(!output.stderr.contains("External state"));
         } else {
-            assert!(output.stdout.contains("completed writes=1"));
+            assert!(output.stdout.contains("completed fs_write operations=1"));
             assert!(output.stdout.contains("External state unobserved"));
             assert!(!output.stdout.contains("complete for the attempt"));
         }
@@ -4412,10 +4427,10 @@ fn receipt_persistence_failure_preserves_the_guest_error_and_console() {
     );
     assert!(
         evidence["effect_evidence"]
-            .get("completed_writes")
+            .get("completed_fs_write_operations")
             .is_none()
     );
-    assert_ne!(evidence["success"], true);
+    assert_eq!(evidence["success"], false);
     assert_eq!(
         std::fs::read(&receipts_root).expect("obstruction remains a regular file"),
         OBSTRUCTION,

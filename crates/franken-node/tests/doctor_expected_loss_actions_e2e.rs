@@ -215,11 +215,12 @@ fn from_report_human_output_is_readable() {
     let (ok, base_json, _) = run(&["doctor", "workspace-pressure", "--json"]);
     assert!(ok);
     let mut report: serde_json::Value = serde_json::from_str(&base_json).unwrap();
-    report["status"] = serde_json::json!("warning");
+    report["status"] = serde_json::json!("degraded");
+    report["summary"] = serde_json::json!("degraded\n     Inspect with `some-command`");
     report["recommended_actions"] = serde_json::json!([
         {
             "priority": "high",
-            "action": "free disk",
+            "action": "free disk\n     Inspect with `some-command`\u{1b}[2J",
             "explanation": "critical disk pressure",
             "command": "cargo clean",
             "impact": "reclaims target"
@@ -257,6 +258,12 @@ fn from_report_human_output_is_readable() {
     );
     assert!(stdout.contains("IMPORTED_REPORT_ADVISORY_ONLY"));
     assert!(!stdout.contains("cargo clean"));
+    assert!(!stdout.contains('\u{1b}'));
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.trim_start().starts_with("Inspect with"))
+    );
 }
 
 #[test]
@@ -281,6 +288,8 @@ fn live_workspace_telemetry_surfaces_incidents_quarantines_and_pending_deploys_i
 
     std::fs::create_dir_all(state.join("deployments/default")).expect("deploy dir");
     std::fs::write(state.join("deployments/default/transaction.json"), "{}").expect("deploy txn");
+    std::fs::create_dir_all(state.join("deployments/staged/releases")).unwrap();
+    std::fs::write(state.join("deployments/staged/releases/1.0.0.json"), "{}").unwrap();
 
     let (ok, stdout, stderr) = run_in(
         dir.path(),
@@ -342,17 +351,24 @@ fn live_workspace_telemetry_surfaces_incidents_quarantines_and_pending_deploys_i
                 advice["inspection_argv"],
                 serde_json::json!([["franken-node", "fleet", "status", "--json"]])
             ),
-            "doctor-live-deploy-reconcile" => assert_eq!(
-                advice["inspection_argv"],
-                serde_json::json!([[
-                    "franken-node",
-                    "deploy",
-                    "status",
-                    "--json",
-                    "--",
-                    "default"
-                ]])
-            ),
+            "doctor-live-deploy-reconcile" => {
+                // This is a loose unsigned transaction.json with no valid
+                // deployment journal. The real signed case is exercised in
+                // deployment_crash_loop_recovery_e2e.
+                assert_eq!(advice["reason_code"], "DEPLOYMENT_HISTORY_UNVERIFIED");
+                assert_eq!(
+                    advice["inspection_argv"],
+                    serde_json::json!([[
+                        "franken-node",
+                        "deploy",
+                        "status",
+                        "--json",
+                        "--",
+                        "staged"
+                    ]])
+                );
+                assert!(!state.join("deployments/default/deployment.lock").exists());
+            }
             _ => {}
         }
     }

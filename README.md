@@ -1859,7 +1859,7 @@ receipt signing key, and emit `franken-node/deploy-cli/v1` with `--json`
 | `franken-node ops operator-console` | Run the interactive `frankentui::Model` operator console over live workspace `doctor` and `fleet` stores (`--keys` event script or `--interactive-stdin` event loop). Flags: `--workspace`, `--zone`, `--keys`, `--interactive-stdin`, `--width`, `--height`, `--structured-logs-jsonl`, `--json`. |
 | `franken-node ops contract-and-transport-audit` | Audit live operator JSON output contracts alongside W3C trace correlation, anti-amplification bounds, control-frame decode guardrails, pre-staging budgets, and strict loop checkpoint guards. Flags: `--workspace`, `--trace-id`, `--json`. |
 | `franken-node doctor workspace-pressure` | Probe local disk, memory, RCH slots, and build counts; apply balanced/conservative/permissive pressure policy. Default human report is stdout. `--human-output <path>` writes that report to a file (not a boolean flag). Flags: `--json`, `--output`, `--human-output`, `--conservative`, `--permissive` (failures `franken-node/doctor-error-cli/v1`). |
-| `franken-node doctor expected-loss-actions` | Rank live observations or a saved `doctor workspace-pressure --json` report (`--from-report`) by value of information. Match `recovery_guidance` to each recommendation by `action_id`. The reason explains why rollback is unavailable. Each `inspection_argv` entry is a read-only command. Doctor never runs it. Imported reports supply no commands. Options include `--top-k` (default 5), `--operator`, `--conservative`, `--permissive` and `--json`. |
+| `franken-node doctor expected-loss-actions` | Rank live observations or a saved `doctor workspace-pressure --json` report (`--from-report`) by value of information. Match `recovery_guidance` to each recommendation by `action_id`. The reason explains why rollback is unavailable. Doctor never executes `inspection_argv`. Running a status command yourself can take a lock. Imported reports supply no commands, and doctor withholds deployment commands for unverifiable history. Options include `--top-k` (default 5), `--operator`, `--conservative`, `--permissive` and `--json`. |
 | `franken-node doctor close-condition` | Emit dual-oracle close-condition receipt. Human output names declared L1 `pass_rate`, `node_canonical_observation_passes`, `node_canonical_unscored_fail_ids`, and `child_process_native_eval_aborts` (those remain fail; not recategorized as pass). Flags: `--json` (failures `franken-node/doctor-error-cli/v1`). |
 | `franken-node doctor evidence-readiness` | Report evidence readiness from an `--input` snapshot (not a live broker). `--input` is handler-required so `--json` failures emit `franken-node/doctor-error-cli/v1` instead of a human clap error. Flags: `--json`. |
 | `franken-node doctor process-spawn-readiness` | Securely resolve (or accept `--bubblewrap-path` for) a root-owned, non-setuid, non-writable Bubblewrap binary and run a bounded functional user/PID/cgroup/IPC/UTS namespace probe. Returns non-zero with `unavailable` or `unsupported`; readiness by itself does not grant `process_spawn` or replace the signed opt-in. Flags: `--bubblewrap-path`, `--json` (failures `franken-node/doctor-error-cli/v1`). |
@@ -2981,7 +2981,12 @@ metadata and engine ledger under a product record signature. Capture verifies
 this record and the engine's session identity, signature, and effect chain.
 Editing both advertised receipt hashes or substituting receipt metadata cannot
 satisfy that binding. Existing unsigned run records must be recreated by a
-fresh run before they can supply authenticated runtime capture.
+fresh run before they can supply authenticated runtime capture. A fresh run
+can repeat effects and cannot establish the history of the original attempt.
+
+For `incident capture --from-run`, a bare receipt ID selects the matching
+record in the project's active or archived receipt store. Use an explicit
+path such as `./copy` to select a file whose name also looks like an ID.
 
 Native execution failures with a recovered dispatch report pass through the same
 SSRF quarantine, Sentinel enforcement, receipt persistence, and automatic incident
@@ -3009,11 +3014,16 @@ terminal file write denials, `receipt.write_refusal.stage` distinguishes a
 `capability_gate` refusal before admission from a `recorded_denial` with
 its own host effect sequence number.
 
-The CLI reports `external_state` as `unobserved`. For a successful file
-write, `args_hash` commits to the target path. The pre-state, result and
-post-state hashes commit to the submitted bytes. They cannot establish
-whether a file existed, what it contained, or how many identical appends
-are visible now. Check the destination independently before retrying.
+The CLI reports `external_state` as `unobserved`. The counters
+`completed_fs_write_operations`, `denied_fs_write_operations` and
+`failed_fs_write_operations` count requests requiring write authority.
+They include operations such as rename and truncate. A successful direct
+write commits to the target path in `args_hash` and the submitted bytes in
+the pre-state, result and post-state hashes. For a metadata operation,
+the arguments include the operation and path, the pre-state hash covers
+input data, and the result and post-state hashes cover the typed response.
+These hashes cannot establish the resulting file contents or how many
+identical appends are visible now. Check the destination before retrying.
 
 Native timeouts also retain an execution receipt. Its `interruption_evidence`
 binds the parent-observed write-ahead journal before receipt identity and hashing.
