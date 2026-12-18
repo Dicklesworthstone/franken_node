@@ -4,7 +4,9 @@
 
 **Keep release qualification red.** A developer can run a small native application, revoke its admission, capture a denial and verify the resulting signed bundle. Default permissions still prevent most of the selected project workloads from producing their expected files. Two incident decisions need immediate attention. The production counterfactual reported a change when the operator selected the **same policy**. Safe-mode diagnostics labeled an unavailable recovery command as validated. Start R.121 and R.106 in parallel. The [fourth revision](#fourth-revision--check-what-survives-a-failed-command) adds a third decision. Before advising a retry, establish which effects have already happened.
 
-**Zero of seven outcomes has release-qualified evidence on this cut.** The seven are the union of [charter §5](../PRODUCT_CHARTER.md) and [program §13](../plans/PLAN_TO_CREATE_FRANKEN_NODE.md). An unmeasured improvement remains unknown. Only the narrow successful paths below merit a working label. The December 12 entry and earlier entries describe other versions. The [second review](#second-review-of-the-fourth-revision-at-2367c7b8c) found eight completed runs that passed original-policy replay but received an incorrect exact denial when the production model evaluated the unchanged profile.
+**Zero of seven outcomes has release-qualified evidence on this cut.** The seven are the union of [charter §5](../PRODUCT_CHARTER.md) and [program §13](../plans/PLAN_TO_CREATE_FRANKEN_NODE.md). An unmeasured improvement remains unknown. Only the narrow successful paths below merit a working label. The December 12 entry and earlier entries describe other versions.
+
+The [second review](#second-review-of-the-fourth-revision-at-2367c7b8c) found eight completed runs that passed original-policy replay but received an incorrect exact denial when the production model evaluated the unchanged profile. The [third review](#third-review-of-the-fourth-revision-at-b6743710a) found two authenticated traces without native replay inputs after an append. Inspect prior effects before requesting a fresh capture. Missing evidence also limits the build diagnostic to 23 of 36 distinguishable pairs.
 
 ### Versions and scope
 
@@ -273,7 +275,7 @@ All 16 ungranted product attempts exited 1 and left no file. The before-throw pr
 
 * **Recovery.** Ten additional reads of the local safe-mode state repeated the false rollback flag. For one known inverse, check seven predicates in order. Require a typed inverse, authorized actor and scope, signed prior target, fresh epoch, applicable approval, compatible holds and unused nonce. Only mask `0x7f` can qualify under the finite assumptions. Removing each check admits one extra missing-bit case. Separately prove that a real transition consumes authorization once and reaches the intended healthy state. Preserve inspection on exhaustion. The direct table check and the search over possible recovery paths have different bounds.
 * **Replay.** The same-policy report counted one change out of one. Its outer labels were deny to deny while the recorded write and counterfactual effect were allow to deny. This count follows the event-level rule in `tools/counterfactual_replay.rs`. The unpreserved grant explains the substantive disagreement. A strict write with scope succeeds and the same program captured without scope refuses. Given only the profile, both histories are possible. Separate recorded fact, reconstructed baseline and intervention. Require authenticated dependencies or return the two conflicting histories and the missing fact. Stop exact claims after divergence.
-* **Compatibility.** Across three batches of the three product builds and three policies, four yes/no probes distinguished 36 of 36 pairs. Three bits can encode only eight possibilities. Of eight columns, two minimum sets used the inert scanner, loopback HTTP and ungranted write plus either assertion or resolution. Both missed the failing stream. The minimum distance was one even with all eight columns. Treat differing or missing evidence as a reason to run the full investigation. Keep all original release checks.
+* **Compatibility.** The descriptive calculation encoded every failed guest and unsupported scanner command as zero. Across three batches of three builds and three profiles that encoding separated 36 of 36 pairs. Three bits can encode only eight possibilities. Of eight columns, two minimum sets used the inert scanner, loopback HTTP and ungranted write plus either assertion or resolution. Both omitted the failing stream. Minimum distance was one even with all eight columns. With missing native provenance and unsupported scans treated as unknown, **no subset separates all nine configurations**. Withhold identification, investigate the missing evidence and keep all original release checks.
 
 The diagnostic used 189 clean guest runs, 42 live reference runs and 27 separate scanner attempts. The first 189 product attempts placed protected storage inside the guest and were excluded as setup refusals. In a separate 56-run reduction, only the one-chunk, two-transform strict cases on local and enterprise failed, three times apiece. All six printed `x` before the depth error. Empty input and fewer transforms completed. Changing the sink to a scoped write left the file in all three local strict failures. Enterprise and published rejected that grant option. Preserve the strict depth limit and test actual guest recursion separately.
 
@@ -369,6 +371,55 @@ Use fresh receiving directories, changed synthetic variables and all three trust
 The revised reader also rejected 13 alterations to the new observations and acceptance tests. It checks consistency of the recorded evidence offline. Signature verification required the original bundles and keys. These checks do not qualify a release.
 
 R.106, .107, .144, .145, .156 and .157 gained acceptance tests. Only those six lists and update times changed. All 23 records remain open and passed lint. The 4,714-record graph retained every blocking dependency, 40 ready and 177 dependency-blocked according to `br`, with zero cycles including closed issues. The independent verification tasks remain outstanding.
+
+#### Third review of the fourth revision at b6743710a
+
+**What an operator can safely conclude.** A verified trace can survive a failed run that already changed a file, even when the guest cannot be re-executed offline. In both strict pipeline cases below, the command had already used `--capture-replay`. The [incident handler](../../crates/franken-node/src/cli_handlers/incident.rs) correctly refuses `--execute` without native inputs, then suggests recording a supported run with that flag. I confirmed the same advice in two additional human-output checks. A new run cannot recover the old execution. On this workload a second live invocation can append again. Show the prior admitted write and the unavailable replay scope, offer recorded-trace inspection and require reconciliation before a retry. Preserve the refusal tested in [incident_cli_e2e.rs](../../crates/franken-node/tests/incident_cli_e2e.rs).
+
+**Control for capture and output mode.** I used the same older product, Node, Bun and standalone verifier hashes as above. The 20 GiB build preflight still failed. For each of six CommonJS guests, I ran strict and balanced in separate initialized projects with `--grant-output result.txt` under five modes. These were JSON alone, JSON with frozen modules, JSON with capture, console only, and console only with capture. I also ran each guest directly under Node and Bun. That gives 60 product launches and 12 references. Exit, guest stdout and final file bytes agreed across the five modes within each guest and profile. This comparison does not imply that capture preserves arbitrary module loading.
+
+| Guest with initially absent result.txt | Strict | Balanced | Node and Bun |
+|---|---|---|---|
+| Append x, then throw | 1, x | 1, x | 1, x |
+| Append empty string, then throw | 1, empty file | 1, empty file | 1, empty file |
+| Write x twice with replacement, then throw | 1, x | 1, x | 1, x |
+| Append x, then load literal `node:path` | 0, x | 0, x | 0, x |
+| Same source except require uses the result of `["node","path"].join(":")` | 1, absent | 1, absent | 0, x |
+| Two identity transforms and append sink | 1, x | 0, x | 0, x |
+
+The computed load failed module admission before any append, even though the append appeared first in the source. Its literal control printed `q` from `basename("p/q")`. Check the actual admission stage. Source order alone cannot establish the executed prefix.
+
+**All 24 requests for replay capture.** I reopened the persisted receipt for each capture-enabled run, used `incident capture --from-run` and exported each available bundle with verification enabled. The standalone reader authenticated all 20 exports using same-installation public keys obtained after execution. Each export then received four queries in separate empty directories. Recorded-trace verification matched all 20, native execution matched 18 and original-policy equivalence matched six. The production same-profile query answered all 20 and incorrectly called the first admitted write an exact denial in every case. The four second overwrites were marked `path_assumed`. No recipient contained result.txt after exit.
+
+| Outcome | Cases | Evidence limit |
+|---|---:|---|
+| Computed load refused | 4 | Run receipt, no persisted host ledger, incident capture refused. Distinct from a signed empty ledger. |
+| Strict pipeline overflow | 2 | Authenticated trace, one admitted append and no native payload. Both execution requests refused. |
+| Throw after writes | 12 | Authenticated native failure prefix. Policy equivalence refused. |
+| Literal load or balanced pipeline completed | 6 | Completed authenticated native execution with matching original policy. |
+
+**What the receipt hashes cover.** In 12 extra strict projects I crossed three throwing guests with four independent starting states. Linux `strace -f -yy` followed the target descriptor. I joined split records by thread and operation and checked return values. Within each guest, the first receipt's argument, pre-state, result and post-state hashes stayed identical across starting states. In the [dispatcher](../../crates/franken-node/src/ops/engine_dispatcher.rs), filesystem operations commit request targets, input bytes and operation responses. Those four fields cannot reconstruct the pre-existing or final file by themselves. This result concerns the selected fields only.
+
+| Operation before throw | Initially absent | Initially empty | Initially P | Initially Q | Completed calls on the target per launch |
+|---|---|---|---|---|---|
+| Append x | x | x | Px | Qx | Open for append and write one byte |
+| Append empty string | Empty file | Empty file | P | Q | One append open with creation enabled, no positive-byte write |
+| Overwrite with x twice | x | x | x | x | Two opens, two truncates and two one-byte writes. Two allowed receipts with distinct sequence numbers. |
+
+**Rechecking the build diagnostic.** I joined all 189 product attempts and 42 reference attempts to their original inputs, stdout digests and exits. Of the 189, 36 published failures reported native errors in text but omitted the structured runtime and fallback fields. Nine published `migrate kit-plan` requests out of 27 rejected the subcommand. A separate set of 27 `scan-sources --help` checks supplies no API counts. For each batch, I tested all 255 nonempty subsets of eight probes. A pair has a witness only when some selected column has known, opposite values on both sides.
+
+| Missing fields treated as unknown | Pairs with a witness out of 36 | Unresolved | Minimum separating sets for all nine |
+|---|---:|---:|---|
+| Neither, historical failure encoding | 36 | 0 | Two sets of four |
+| Unsupported scanner only | 36 | 0 | Two sets of four |
+| Missing native provenance only | 28 | 8 | None |
+| Both | 23 | 13 | None |
+
+All three batches agreed. In the last row, the six complete configurations account for 15 pairs. Eight additional pairs have a witness involving a partially observed configuration. All 13 unresolved pairs involve the published build. Missingness cannot be used to identify a runtime or route a release.
+
+**Recovery limit.** The 432-state model has 32 provider-fence transitions. From their destinations, 24 distinct states are reachable, including the destinations themselves. Every one retains the spent reservation. No subsequent reservation is possible in that model. R.143/.153–155 still need a positive, separately authorized recovery after a definitive no-effect result, alongside the duplicate-prevention tests.
+
+R.106, .107, .146, .147, .151, .152, .156 and .157 gained acceptance tests. All 23 reviewed issues remain open and passed lint. The 4,714-issue export changed only those eight acceptance lists and timestamps. All blocking links, readiness and status counts are unchanged. Both graph tools found zero cycles. The offline checker rejected 19 new alterations to this review. These are consistency checks on stored observations. Independent product verification and release qualification remain open.
 
 ## Comprehensive reality check — 2026-12-12 America/New_York
 
