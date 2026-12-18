@@ -697,7 +697,7 @@ pub(crate) mod workspace_selection {
         Ok(current)
     }
 
-    fn identity(metadata: &Metadata) -> (u64, u64, u64, u32, i64, i64, i64, i64) {
+    pub(super) fn identity(metadata: &Metadata) -> (u64, u64, u64, u32, i64, i64, i64, i64) {
         (
             metadata.dev(),
             metadata.ino(),
@@ -1837,66 +1837,130 @@ pub fn read_project_metadata(
     relative_path: &Path,
     limit: u64,
 ) -> ModuleResolutionGraphResult<String> {
-    use std::path::Component;
-    let components: Vec<_> = relative_path.components().collect();
-    if components.is_empty()
-        || components.len() > 64
-        || components
-            .iter()
-            .any(|part| !matches!(part, Component::Normal(_)))
-    {
+    let Some(name) = relative_path.file_name() else {
         return invalid_metadata("metadata path must be bounded and project-relative");
-    }
-    let path = project_root.join(relative_path);
-    let read = || -> std::io::Result<String> {
-        // An absolute root has already selected an authority. Do not
-        // canonicalize it again: a replacement symlink must be refused,
-        // not followed into a different project. Relative callers select
-        // their authority once from the current working directory.
+    };
+    let directory = relative_path.parent().unwrap_or(Path::new(""));
+    MetadataDirectory::open(project_root, directory)?.read(name, limit)
+}
+
+/// One lockfile and manifest observation. Never share a handle across
+/// preflight, admission or the worker's independent live checks.
+struct MetadataDirectory<'a> {
+    path: PathBuf,
+    relative: &'a Path,
+    #[cfg(unix)]
+    directory: std::fs::File,
+    #[cfg(unix)]
+    before: std::fs::Metadata,
+}
+
+impl<'a> MetadataDirectory<'a> {
+    fn open(project_root: &Path, relative: &'a Path) -> ModuleResolutionGraphResult<Self> {
+        use std::path::Component;
+        // The file name consumes the last of the 64 allowed components.
+        if relative
+            .components()
+            .enumerate()
+            .any(|(index, part)| index >= 63 || !matches!(part, Component::Normal(_)))
+        {
+            return invalid_metadata("metadata path must be bounded and project-relative");
+        }
+        // Select a relative root once. Never canonicalize a selected
+        // absolute authority or follow a replaced ancestor.
         let root = if project_root.is_absolute() {
             project_root.to_path_buf()
         } else {
-            project_root.canonicalize()?
+            project_root
+                .canonicalize()
+                .map_err(|source| ModuleResolutionGraphError::Io {
+                    path: project_root.to_owned(),
+                    source,
+                })?
         };
         if root
             .components()
             .any(|part| matches!(part, Component::ParentDir))
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "metadata authority must not contain parent traversal",
-            ));
+            return Err(ModuleResolutionGraphError::Io {
+                path: root,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "metadata authority must not contain parent traversal",
+                ),
+            });
         }
+        let path = root.join(relative);
+        #[cfg(unix)]
+        let directory = workspace_selection::open_root(&path)?;
+        #[cfg(unix)]
+        let before = directory
+            .metadata()
+            .map_err(|source| ModuleResolutionGraphError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        Ok(Self {
+            path,
+            relative,
+            #[cfg(unix)]
+            directory,
+            #[cfg(unix)]
+            before,
+        })
+    }
+
+    fn read(
+        &self,
+        name: impl AsRef<std::ffi::OsStr>,
+        limit: u64,
+    ) -> ModuleResolutionGraphResult<String> {
+        let name = name.as_ref();
+        if Path::new(name).file_name() != Some(name) {
+            return invalid_metadata("metadata name must be a single path component");
+        }
+        self.read_leaf(name, limit)
+            .map_err(|source| ModuleResolutionGraphError::Io {
+                path: self.path.join(name),
+                source,
+            })
+    }
+
+    /// Detect a renamed parent or newly introduced lock authority, even
+    /// when a lookup through the original descriptor still succeeded.
+    fn verify(self) -> ModuleResolutionGraphResult<()> {
+        #[cfg(unix)]
+        {
+            let current = workspace_selection::open_root(&self.path)?;
+            let after = current
+                .metadata()
+                .map_err(|source| ModuleResolutionGraphError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+            if workspace_selection::identity(&self.before) != workspace_selection::identity(&after)
+            {
+                return invalid_metadata("metadata directory changed during dependency capture");
+            }
+        }
+        Ok(())
+    }
+
+    fn read_leaf(&self, name: &std::ffi::OsStr, limit: u64) -> std::io::Result<String> {
         #[cfg(unix)]
         let file = {
-            use rustix::fs::{Mode, OFlags, open, openat};
-            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let mut directory = std::fs::File::from(open("/", flags, Mode::empty())?);
-            for part in root.components() {
-                if let Component::Normal(name) = part {
-                    directory =
-                        std::fs::File::from(openat(&directory, name, flags, Mode::empty())?);
-                }
-            }
-            for part in &components[..components.len() - 1] {
-                directory = std::fs::File::from(openat(
-                    &directory,
-                    part.as_os_str(),
-                    flags,
-                    Mode::empty(),
-                )?);
-            }
+            use rustix::fs::{Mode, OFlags, openat};
             std::fs::File::from(openat(
-                &directory,
-                components.last().expect("nonempty path").as_os_str(),
+                &self.directory,
+                name,
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
             )?)
         };
         #[cfg(not(unix))]
         let file = {
-            let mut checked = std::path::PathBuf::new();
-            for part in root.components().chain(components.iter().copied()) {
+            let mut checked = PathBuf::new();
+            for part in self.path.join(name).components() {
                 checked.push(part.as_os_str());
                 if std::fs::symlink_metadata(&checked)?.is_symlink() {
                     return Err(std::io::Error::new(
@@ -1945,8 +2009,7 @@ pub fn read_project_metadata(
             ));
         }
         Ok(raw)
-    };
-    read().map_err(|source| ModuleResolutionGraphError::Io { path, source })
+    }
 }
 
 pub fn build_canonical_module_resolution_graph(
@@ -1969,7 +2032,8 @@ fn build_graph_parts(
         });
     }
 
-    let captured_lockfile = capture_package_lock(project_root)?;
+    let root_metadata = MetadataDirectory::open(project_root, Path::new(""))?;
+    let captured_lockfile = capture_package_lock(project_root, &root_metadata)?;
     let bun = captured_lockfile.as_ref().is_some_and(|lock| lock.bun);
     // Capture each manifest once. File-directory dependencies, Bun and root
     // overrides use these same values for authority binding, never a second
@@ -1977,7 +2041,7 @@ fn build_graph_parts(
     let mut captured_manifests = Some(CapturedManifests::default());
     let root_manifest = parse_manifest(
         project_root,
-        &root_manifest_path,
+        root_metadata,
         false,
         captured_manifests.as_mut(),
     )?;
@@ -2013,9 +2077,15 @@ fn build_graph_parts(
     let mut manifests = Vec::new();
     manifests.push(root_manifest);
     for manifest_path in workspace_manifest_paths {
+        let directory = manifest_path
+            .parent()
+            .and_then(|path| path.strip_prefix(project_root).ok())
+            .ok_or_else(|| ModuleResolutionGraphError::InvalidMetadata {
+                detail: "package manifest escaped its project root".into(),
+            })?;
         manifests.push(parse_manifest(
             project_root,
-            &manifest_path,
+            MetadataDirectory::open(project_root, directory)?,
             true,
             captured_manifests.as_mut(),
         )?);
@@ -2198,20 +2268,15 @@ pub fn recompute_module_resolution_graph_hash(
 
 fn parse_manifest(
     project_root: &Path,
-    manifest_path: &Path,
+    directory: MetadataDirectory<'_>,
     workspace: bool,
     mut captured: Option<&mut CapturedManifests>,
 ) -> ModuleResolutionGraphResult<ParsedManifest> {
-    let relative_path = manifest_path.strip_prefix(project_root).map_err(|_| {
-        ModuleResolutionGraphError::InvalidMetadata {
-            detail: "package manifest escaped its project root".into(),
-        }
-    })?;
-    refuse_unsupported_dependency_authorities(
-        project_root,
-        relative_path.parent().unwrap_or(Path::new("")),
-    )?;
-    let raw = read_project_metadata(project_root, relative_path, MAX_PACKAGE_JSON_BYTES)?;
+    let manifest = project_root.join(directory.relative).join("package.json");
+    let manifest_path = manifest.as_path();
+    refuse_unsupported_dependency_authorities(&directory)?;
+    let raw = directory.read("package.json", MAX_PACKAGE_JSON_BYTES)?;
+    directory.verify()?;
     if let Some(captured) = captured.as_mut() {
         captured.bytes = captured.bytes.saturating_add(raw.len());
         enforce_len(
@@ -2881,7 +2946,7 @@ fn capture_npm_file_manifests(
                 )?;
                 let mut local = parse_manifest(
                     project_root,
-                    &project_root.join(&target).join("package.json"),
+                    MetadataDirectory::open(project_root, Path::new(&target))?,
                     true,
                     Some(&mut *captured),
                 )?;
@@ -2902,9 +2967,9 @@ fn capture_npm_file_manifests(
                 );
             }
             bound.insert(pin.package_path.clone());
+            let directory = MetadataDirectory::open(project_root, Path::new(&target))?;
             for name in ["package-lock.json", "npm-shrinkwrap.json", "bun.lock"] {
-                let path = Path::new(&target).join(name);
-                match read_project_metadata(project_root, &path, 0) {
+                match directory.read(name, 0) {
                     Err(ModuleResolutionGraphError::Io { source, .. })
                         if source.kind() == std::io::ErrorKind::NotFound => {}
                     _ => {
@@ -2914,6 +2979,7 @@ fn capture_npm_file_manifests(
                     }
                 }
             }
+            directory.verify()?;
         }
     }
     Ok(bound)
@@ -3008,21 +3074,19 @@ pub(crate) const UNSUPPORTED_DEPENDENCY_AUTHORITY_FILES: &[&str] = &[
 ];
 
 fn refuse_unsupported_dependency_authorities(
-    project_root: &Path,
-    directory: &Path,
+    directory: &MetadataDirectory<'_>,
 ) -> ModuleResolutionGraphResult<()> {
     for name in UNSUPPORTED_DEPENDENCY_AUTHORITY_FILES {
-        let path = directory.join(name);
         // A zero-byte probe rejects every present entry without decoding an
         // unsupported format. The shared reader also refuses links, devices,
         // directories and FIFOs before reading; only absence may proceed.
-        match read_project_metadata(project_root, &path, 0) {
+        match directory.read(name, 0) {
             Err(ModuleResolutionGraphError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound => {}
             _ => {
                 return invalid_metadata(format!(
                     "unsupported dependency authority {}; select a reviewed npm or Bun text-lock project before trust admission",
-                    path.display()
+                    directory.relative.join(name).display()
                 ));
             }
         }
@@ -3032,11 +3096,12 @@ fn refuse_unsupported_dependency_authorities(
 
 fn capture_package_lock(
     project_root: &Path,
+    directory: &MetadataDirectory<'_>,
 ) -> ModuleResolutionGraphResult<Option<CapturedLockfile>> {
     // A binary lock cannot silently turn a Bun project into a manifest-only
     // trust inventory. Probe with a zero byte budget: no binary is allocated
     // or decoded, and links/devices remain refused by the shared reader.
-    match read_project_metadata(project_root, Path::new("bun.lockb"), 0) {
+    match directory.read("bun.lockb", 0) {
         Err(ModuleResolutionGraphError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound => {}
         _ => {
@@ -3050,7 +3115,7 @@ fn capture_package_lock(
     // dependency tree that omits a revoked transitive package.
     let mut captured = None;
     for name in ["npm-shrinkwrap.json", "package-lock.json"] {
-        match read_project_metadata(project_root, Path::new(name), MAX_LOCKFILE_BYTES) {
+        match directory.read(name, MAX_LOCKFILE_BYTES) {
             Ok(raw) => {
                 captured = Some(CapturedLockfile {
                     path: project_root.join(name),
@@ -3064,7 +3129,7 @@ fn capture_package_lock(
             Err(error) => return Err(error),
         }
     }
-    match read_project_metadata(project_root, Path::new("bun.lock"), MAX_LOCKFILE_BYTES) {
+    match directory.read("bun.lock", MAX_LOCKFILE_BYTES) {
         Ok(raw) => {
             if captured.is_some() {
                 return invalid_metadata(
@@ -3677,6 +3742,53 @@ mod tests {
         assert!(read_project_metadata(tmp.path(), Path::new("../package.json"), 1024).is_err());
         let graph = build_canonical_module_resolution_graph(tmp.path()).unwrap();
         assert_eq!(graph.dependency_edges.len(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn metadata_observation_cannot_combine_a_lock_and_a_replaced_manifest_directory() {
+        let project = tempdir().unwrap();
+        let root = project.path();
+        let member = root.join("member");
+        std::fs::create_dir(&member).unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"original"}"#).unwrap();
+        let group = MetadataDirectory::open(root, Path::new("member")).unwrap();
+        assert!(capture_package_lock(&member, &group).unwrap().is_none());
+        std::fs::rename(&member, root.join("previous")).unwrap();
+        std::fs::create_dir(&member).unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"replacement"}"#).unwrap();
+        std::fs::write(member.join("yarn.lock"), "").unwrap();
+
+        assert_eq!(
+            group.read("package.json", 128).unwrap(),
+            r#"{"name":"original"}"#
+        );
+        assert!(group.verify().is_err());
+        let error = build_canonical_module_resolution_graph(&member).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported dependency authority yarn.lock")
+        );
+    }
+
+    #[test]
+    fn metadata_observation_keeps_leaf_and_depth_bounds() {
+        let project = tempdir().unwrap();
+        let root = project.path();
+        let nested = PathBuf::from_iter(std::iter::repeat_n("child", 63));
+        std::fs::create_dir_all(root.join(&nested).join("deeper")).unwrap();
+        let file = nested.join("package.json");
+        std::fs::write(root.join(&file), "{}").unwrap();
+        std::fs::write(root.join(&nested).join("deeper/package.json"), "{}").unwrap();
+        assert_eq!(read_project_metadata(root, &file, 2).unwrap(), "{}");
+        assert!(read_project_metadata(root, &nested.join("deeper/package.json"), 2).is_err());
+        let group = MetadataDirectory::open(root, &nested).unwrap();
+        for invalid in ["", ".", "..", "deeper/package.json", "/package.json"] {
+            assert!(group.read(invalid, 2).is_err(), "{invalid}");
+        }
+        assert_eq!(group.read("package.json", 2).unwrap(), "{}");
+        group.verify().unwrap();
     }
 
     #[test]
