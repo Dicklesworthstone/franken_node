@@ -67,25 +67,24 @@ Neither check executes the eight procedures.
 
 ## 3. Benchmark execution
 
-First run the migration check. It should take seconds. A passing pathway
-inspection returns `overall_passed = true` and `procedure_result = pass`.
-The headline still requires a migration with data-integrity measurements,
-so the expected report is `INCOMPLETE` (exit 1). Continue to the integrity
+Select the prepared binary before both runs. First run the migration check.
+It should take seconds. A passing pathway inspection returns
+`overall_passed = true` and `procedure_result = pass`. The installed
+probe below determines the headline result. Continue to the integrity
 check even when the runner exits 1.
 
 ```bash
+export FRANKEN_NODE_BIN="${FRANKEN_NODE_BIN:-$PWD/target/release-local/franken-node}"
 python3 scripts/reproduce.py --claim HC-004 --output-dir "$RUN/migration" --json
 python3 scripts/check_tnr_ci_verification_gate.py --report "$RUN/migration/reproduction_report.json" --json
 ```
 
-For the aggregate, select your prepared binary. The default below uses the
-local release build. Allow minutes for the comparison and additional time
+For the aggregate, keep the same binary. Allow minutes for the comparison and additional time
 for any Rust jobs. The default deadline per procedure is 300 seconds.
 With no `sbh`, no `rch`, or failed disk admission, module checks are
 recorded as skipped and remain unqualified.
 
 ```bash
-export FRANKEN_NODE_BIN="${FRANKEN_NODE_BIN:-$PWD/target/release-local/franken-node}"
 python3 scripts/reproduce.py --skip-install --json --output-dir "$RUN/all"
 python3 scripts/check_tnr_ci_verification_gate.py --report "$RUN/all/reproduction_report.json" --json
 ```
@@ -103,13 +102,25 @@ The registry supplies `procedure_ref`, `harness_kind`, `measurement_key`,
 | Claim | Successful procedure measurement | What it checks |
 |---|---|---|
 | HC-001 | `verdict = PASS` | Recorded compatibility corpus and floors. Current runtime coverage still needs a fresh corpus. |
-| HC-002 | `verdict = PASS` | Trust-card structure and checked-in evidence. |
+| HC-002 | `verdict = PASS` | Trust-card structure plus installed admission, signature tamper rejection and revocation. |
 | HC-003 | `verdict = PASS` | Live six-workload comparison with Node.js and Bun in the same invocation. |
-| HC-004 | `overall_passed = true` | Migration pathway documents and evidence structure. |
+| HC-004 | `overall_passed = true` | Pathway structure plus installed rewrite, restart, guest output and exact rollback. |
 | HC-005 | `verdict = PASS` | Security doctrine checks. |
 | HC-006 | `verdict = PASS` | Health and rollout module checks. The 50 ms budget needs a separate timing measurement. |
 | HC-007 | `verdict = PASS` | Fencing module checks. Identical-input replay still needs an independent observation. |
 | HC-008 | `verdict = PASS` | Health and rollout module checks. The complete transition matrix still needs verification. |
+
+Inspect `runtime_measurement` and `artifacts/tnr/HC-002.runtime.json` or
+`artifacts/tnr/HC-004.runtime.json` for the additional checks. Both run
+generated projects in private temporary directories. HC-002 checks the HMAC
+of each card, corrupts a copy of the active card, then revokes the original
+and reopens it in a fresh process. HC-004 compares every application file,
+including the lockfile, and checks that both generated configuration files
+remain unchanged. The reserved state and backup directories are excluded.
+It requires the two declared tests on Node, Bun and the native runtime, the
+same journal across processes and matching guest output after restoration.
+These probes cover the named scenarios only. The observations omit keys,
+guest output and project contents.
 
 HC-003 interleaves 30 measured runs after five warmups per runtime and workload,
 using the minimum counts in `perf/budgets.toml`. Each workload must
@@ -125,8 +136,10 @@ Keep the same executables in place during validation. An embedded signature
 checks consistency under the included key. It does not identify a trusted owner.
 
 For an executed `erp-report.v3` report, check `procedure_result` separately
-from `result_kind`. A successful structural, recorded or module procedure
-leaves `missing_evidence`. An error takes precedence over a failed threshold,
+from `result_kind`. Structural, recorded or module success alone leaves
+`missing_evidence`. A missing binary or mismatched build pins cannot earn
+a pass. A measured failure stays visible even on an older build.
+An error takes precedence over a failed threshold,
 which takes precedence over missing evidence. The runner returns 1 for
 `ERROR`, `FAIL` or `INCOMPLETE`. Only a fully passing selection returns
 0 for execution. Check `claim_filter` before using any aggregate.

@@ -9000,6 +9000,9 @@ Run `python3 scripts/reproduce.py --dry-run --json` to check the eight
 offline. The [reproduction playbook](docs/reproduction_playbook.md) shows
 how to run a single procedure or a full campaign in a fresh directory.
 The v3 report distinguishes a successful procedure from evidence for its claim.
+Set `FRANKEN_NODE_BIN` to the build under test. HC-002 exercises signed
+admission and revocation. HC-004 checks a real migration and rollback.
+Both use generated projects and retain redacted observations.
 
 ---
 

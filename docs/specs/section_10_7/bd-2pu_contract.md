@@ -63,11 +63,16 @@ claim with:
 | `harness_kind` | Adapter used to execute the claim (`procedure`, `cargo_test`, `cargo_bench`, `cli`, or `python`) |
 | `measurement_key` | Stable result field compared against `acceptance_threshold` |
 | `evidence_kind` | Scope of the producer, including structural, recorded corpus, module tests or live comparison |
+| `runtime_probe` | Mandatory additional installed measurement for trust cards and migration pathways |
 | `inputs` | Required project-relative files whose bytes must match the committed tree |
 
 The registry is the authoritative dispatch table for external reproduction.
 The automation layer must resolve a claim through these mapping fields instead
 of embedding claim-specific shortcuts in `scripts/reproduce.py`.
+For each installed probe retain the ordered commands, durations, exits,
+binary and input hashes, redacted observations and the digest of that file.
+Replay must recompute the required inventory and outcomes. Missing evidence
+cannot earn a pass or erase an observed failure.
 
 ### Reproduction Report
 

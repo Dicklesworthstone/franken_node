@@ -168,7 +168,8 @@ def validate_report_honesty(
             if claim.get("result_kind") != "not_run":
                 errors.append(f"{claim_id} planned report claim must use result_kind=not_run")
             if any(k in claim for k in ("exit_code", "measured_value", "procedure_result",
-                                         "stdout_sha256", "stderr_sha256", "duration_seconds")):
+                                         "stdout_sha256", "stderr_sha256", "duration_seconds",
+                                         "runtime_measurement", "runtime_sha256")):
                 errors.append(f"{claim_id} planned claim contains a measurement")
         return errors
 
@@ -430,6 +431,10 @@ def validate_campaign(report: dict[str, Any], project_root: Path, evidence: Path
             for key, value in expected.items():
                 if not _same(row.get(key), value):
                     errors.append(f"{cid} mismatched {key}")
+            if "runtime_probe" not in mapping and any(
+                k in row for k in ("runtime_probe", "runtime_measurement", "runtime_sha256")
+            ):
+                errors.append(f"{cid} unexpected runtime probe")
             # Never execute a command taken from a report.
             if not isinstance(row.get("command"), str):
                 return [f"{cid} missing command"]
@@ -465,6 +470,11 @@ def validate_campaign(report: dict[str, Any], project_root: Path, evidence: Path
             payload = reproduce.read_output(raw)
             derived = reproduce.assess_output(mapping, payload, row["exit_code"],
                                                row["started_at"], row["finished_at"], project_root)
+            if "runtime_probe" in mapping:
+                probe = reproduce._local_file(str(reproduce.ARTIFACT_DIR_REL / f"{cid}.runtime.json"), evidence)
+                derived = reproduce.assess_runtime(
+                    mapping, derived, probe.read_bytes(), row["started_at"], elapsed, project_root,
+                )
             for key, value in derived.items():
                 if not _same(row.get(key), value):
                     errors.append(f"{cid} producer output contradicts {key}")

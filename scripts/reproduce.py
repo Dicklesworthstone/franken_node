@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from scripts.lib import reproduction_runtime as runtime
 from scripts.lib.test_logger import configure_test_logging
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -340,6 +341,7 @@ def _base_claim_result(claim: dict[str, Any]) -> dict[str, Any]:
         "harness_kind": claim.get("harness_kind", ""),
         "measurement_key": claim.get("measurement_key", ""),
         "evidence_kind": claim.get("evidence_kind", "measurement"),
+        **({"runtime_probe": claim["runtime_probe"]} if "runtime_probe" in claim else {}),
         "profile": claim.get("campaign", {}).get("profile", "unspecified"),
     }
 
@@ -375,6 +377,11 @@ def _claim_command(claim: dict[str, Any], *, root: Path | None = None) -> tuple[
     key = claim["measurement_key"]
     _parse_threshold(claim["acceptance_threshold"], key)
     kind = claim.get("evidence_kind")
+    probe = runtime.PROBES.get(procedure_ref)
+    if claim.get("runtime_probe") != probe or (probe and (
+        kind != "structural" or "scripts/lib/reproduction_runtime.py" not in claim.get("inputs", [])
+    )):
+        raise ValueError(f"missing or incompatible runtime probe for {procedure_ref}")
     command = [sys.executable, str(resolved), "--json"]
     if kind is not None:
         contract = PROCEDURES.get(procedure_ref)
@@ -695,6 +702,24 @@ def _finished_event(result: dict[str, Any]) -> dict[str, Any]:
     )}
 
 
+def assess_runtime(
+    claim: dict, structural: dict, raw: bytes, started: str, duration: float, root: Path,
+) -> dict:
+    """Keep structural failures and observed runtime losses even on stale builds."""
+    campaign = dict(claim["campaign"], revision=_revision(root),
+                    engine_revision=_revision(root.parent / "franken_engine"))
+    measurement = runtime.assess(read_output(raw), claim["runtime_probe"], campaign, started, duration)
+    result = dict(structural, runtime_measurement=measurement, runtime_sha256=hashlib.sha256(raw).hexdigest())
+    if result["procedure_result"] == "pass":
+        kind = measurement["result_kind"]
+        result.update(result_kind=kind, detail={
+            "pass": "structural and installed checks passed on the pinned candidate",
+            "fail": "installed checks failed: " + ", ".join(measurement["failures"]),
+            "missing_evidence": "runtime pins unavailable or different: " + ", ".join(measurement["pin_mismatches"]),
+        }[kind])
+    return result
+
+
 def verify_claim(
     claim: dict[str, Any],
     *,
@@ -734,7 +759,6 @@ def verify_claim(
             timeout=timeout_seconds,
             cwd=str(ROOT),
         )
-        result["finished_at"] = _utc_now_iso()
         result["exit_code"] = completed.returncode
         result["execution_state"] = "executed"
         result["stdout_sha256"] = hashlib.sha256(completed.stdout).hexdigest()
@@ -744,12 +768,20 @@ def verify_claim(
             output.parent.mkdir(parents=True, exist_ok=True)
             with output.open("xb") as handle:
                 handle.write(completed.stdout)
+        payload = read_output(completed.stdout)
+        derived = assess_output(claim, payload, completed.returncode, result["started_at"], _utc_now_iso(), ROOT)
+        if "runtime_probe" in claim:
+            observation = runtime.measure(
+                claim["runtime_probe"], result["profile"], result["started_at"], start + timeout_seconds,
+            )
+            raw = (json.dumps(observation, sort_keys=True, allow_nan=False) + "\n").encode()
+            if destination is not None:
+                with (destination / ARTIFACT_DIR_REL / f"{claim_id}.runtime.json").open("xb") as handle:
+                    handle.write(raw)
+            derived = assess_runtime(claim, derived, raw, result["started_at"], time.monotonic() - start, ROOT)
         if result["procedure_sha256"] != _sha256(resolved) or result["inputs_sha256"] != input_hashes(claim, ROOT):
             raise ValueError("procedure or inputs changed during execution")
-        payload = read_output(completed.stdout)
-        result.update(assess_output(
-            claim, payload, completed.returncode, result["started_at"], result["finished_at"], ROOT,
-        ))
+        result.update(derived)
     except subprocess.TimeoutExpired:
         result["detail"] = f"procedure timed out after {timeout_seconds}s"
     except (AttributeError, KeyError, OSError, ValueError, TypeError, OverflowError, RuntimeError,
@@ -771,7 +803,8 @@ def campaign_pins(claims: list[dict[str, Any]], root: Path) -> dict[str, Any]:
     hashes = input_hashes(
         {"inputs": ["rust-toolchain.toml", "packaging/source-siblings.tsv", "Cargo.lock",
                     "scripts/bootstrap_source.sh", "scripts/lib/test_logger.py",
-                    "scripts/reproduce.py", "docs/headline_claims.toml", *PROCEDURES]}, root,
+                    "scripts/reproduce.py", "scripts/lib/reproduction_runtime.py",
+                    "docs/headline_claims.toml", *PROCEDURES]}, root,
     )
     return {
         **claims[0]["campaign"],
@@ -897,6 +930,7 @@ def run_reproduction(
         if (report_path.exists() or artifact_dir.is_symlink() or artifact_dir.parent.is_symlink()
                 or any((artifact_dir / name).exists() for name in (
                     TRANSCRIPT_FILENAME, METRICS_FILENAME, *(f"{c['claim_id']}.json" for c in claims),
+                    *(f"{c['claim_id']}.runtime.json" for c in claims if "runtime_probe" in c),
                 ))):
             raise FileExistsError("prior evidence exists, supply a new --output-dir")
     env = environment_fingerprint()

@@ -16,6 +16,7 @@
 #   procedure_ref        - Public procedure or evidence-bundle path resolved before execution
 #   harness_kind         - Adapter used to execute the claim (procedure, cargo_test, cargo_bench, cli, python)
 #   measurement_key      - Stable result field compared against acceptance_threshold
+#   runtime_probe        - Additional installed measurement required by its named producer
 #
 # Dry-run / planning output is non-evidence-bearing:
 #   run_mode             - `plan` for dry-run, `executed` for real verification
@@ -57,7 +58,9 @@ test_reference = "scripts/check_trust_card.py"
 category = "trust"
 procedure_ref = "scripts/check_trust_card.py"
 evidence_kind = "structural"
+runtime_probe = "card_signature_and_revocation"
 inputs = [
+    "scripts/lib/reproduction_runtime.py",
     "crates/franken-node/src/supply_chain/trust_card.rs",
     "crates/franken-node/src/supply_chain/certification.rs",
     "crates/franken-node/src/supply_chain/mod.rs",
@@ -107,7 +110,13 @@ test_reference = "scripts/check_migration_pathways.py"
 category = "migration"
 procedure_ref = "scripts/check_migration_pathways.py"
 evidence_kind = "structural"
+runtime_probe = "migrated_tree_and_rollback"
 inputs = [
+    "scripts/lib/reproduction_runtime.py",
+    "crates/franken-node/src/migration/mod.rs",
+    "crates/franken-node/src/migration/verified_rewrite.rs",
+    "crates/franken-node/src/migration/product_oracle.rs",
+    "crates/franken-node/src/migration/rewrite_transaction.rs",
     "docs/specs/section_13/bd-2f43_contract.md",
     "docs/policy/migration_pathways.md",
     "artifacts/section_13/bd-2f43/verification_evidence.json",

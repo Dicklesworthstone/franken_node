@@ -215,7 +215,11 @@ remaining claims.
 The [headline claims registry](../headline_claims.toml) contains one
 `[campaign]` table and eight distinct `[[claim]]` tables. For example,
 HC-004 measures the boolean `overall_passed` against `overall_passed = true`.
-The registry binds this observation to a structural procedure.
+The registry binds this observation to a structural procedure and requires
+the installed `migrated_tree_and_rollback` probe. HC-002 additionally requires
+`card_signature_and_revocation`. Both procedures must pass their original
+checks and their installed probes with matching build pins. Preserve the
+per-claim `.runtime.json` observation alongside the procedure output.
 
 ### 6.2 Required Fields
 
