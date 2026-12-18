@@ -8995,10 +8995,11 @@ franken-node incident counterfactual --bundle ./INC-2026-0007.fnbundle \
     --policy strict --json
 ```
 
-The full reproduction playbook for headline claims is at
-[`docs/reproduction_playbook.md`](docs/reproduction_playbook.md), and
-checked-in fixture inputs live under
-[`fixtures/`](fixtures/) at the repo root.
+Run `python3 scripts/reproduce.py --dry-run --json` to check the eight
+[headline claim mappings and tracked inputs](docs/headline_claims.toml)
+offline. The [reproduction playbook](docs/reproduction_playbook.md) shows
+how to run a single procedure or a full campaign in a fresh directory.
+The v3 report distinguishes a successful procedure from evidence for its claim.
 
 ---
 

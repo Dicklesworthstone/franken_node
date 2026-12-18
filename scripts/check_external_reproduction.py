@@ -11,12 +11,17 @@ Usage:
 """
 
 import json
+import re
+import shlex
+import subprocess
 import sys
+import tomllib
 from pathlib import Path
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from scripts import reproduce
 from scripts.lib.test_logger import configure_test_logging
-from pathlib import Path
 
 
 SPEC_PATH = ROOT / "docs" / "specs" / "section_10_7" / "bd-2pu_contract.md"
@@ -312,8 +317,8 @@ def check_claims_entries() -> int:
         return 0
     text = CLAIMS_PATH.read_text()
     entry_count = text.count("[[claim]]")
-    ok = entry_count >= 5
-    _check("claims_entries:count", ok, f"{entry_count} claims (minimum 5)")
+    ok = entry_count == len(reproduce.PUBLIC_IDS)
+    _check("claims_entries:count", ok, f"{entry_count} claims (expected all eight)")
     return 1 if ok else 0
 
 
@@ -335,12 +340,86 @@ def check_claims_ids() -> int:
         _check("claims_ids:present", False, "claims registry missing")
         return 0
     text = CLAIMS_PATH.read_text()
-    ids = ["HC-001", "HC-002", "HC-003", "HC-004", "HC-005"]
     ok = 0
-    for cid in ids:
+    for cid in sorted(reproduce.PUBLIC_IDS):
         if _check(f"claims_id:{cid}", cid in text, cid):
             ok += 1
     return ok
+
+
+def _playbook_invocations(text: str) -> None:
+    """Parse documented commands without executing shell text from Markdown."""
+    plan = None
+    runs = {}
+    checked = set()
+    for block in re.findall(r"^```bash\n(.*?)^```$", text, re.M | re.S):
+        for line in block.splitlines():
+            argv = shlex.split(line, comments=True)
+            if argv[:2] == ["python3", "scripts/reproduce.py"]:
+                if ">" in argv:
+                    pos = argv.index(">")
+                    if len(argv) != pos + 2:
+                        raise ValueError(f"invalid plan redirection: {line}")
+                    plan = argv[pos + 1]
+                    argv = argv[:pos]
+                args = reproduce.argument_parser().parse_args(argv[2:])
+                if not args.json or args.timeout_seconds <= 0:
+                    raise ValueError(f"expected a JSON invocation with a positive timeout: {line}")
+                if args.dry_run:
+                    if args.claim or not plan or args.output_dir:
+                        raise ValueError("expected an eight-row plan with separate stdout")
+                    checked.add((plan, True))
+                else:
+                    if not args.output_dir or args.claim in runs:
+                        raise ValueError(f"missing destination or repeated selection: {line}")
+                    runs[args.claim] = args.output_dir
+                    checked.add((str(args.output_dir / "reproduction_report.json"), False))
+            elif argv[:2] == ["python3", "scripts/check_tnr_ci_verification_gate.py"]:
+                options = argv[2:]
+                if len(options) < 3 or options[:1] != ["--report"] or options[2:] not in (
+                    ["--json"], ["--allow-planned", "--json"],
+                ):
+                    raise ValueError(f"invalid report check: {line}")
+                key = (options[1], "--allow-planned" in options)
+                if key not in checked:
+                    raise ValueError(f"report check has no matching invocation: {line}")
+                checked.remove(key)
+    if not plan or set(runs) != {"HC-004", None} or len(set(runs.values())) != 2 or checked:
+        raise ValueError("expected checked plan, HC-004 and aggregate runs in distinct destinations")
+
+
+def check_public_campaign() -> None:
+    """Resolve the actual public campaign, including every local input."""
+    try:
+        claims = reproduce._parse_claims_toml(CLAIMS_PATH)
+        pins = reproduce.campaign_pins(claims, ROOT)
+        text = PLAYBOOK_PATH.read_text(encoding="utf-8")
+        with (ROOT / "rust-toolchain.toml").open("rb") as handle:
+            channel = tomllib.load(handle)["toolchain"]["channel"]
+        _check("campaign:registry", True, pins["registry_sha256"])
+        sources = re.findall(r"https://github\.com/[\w.-]+/franken_node(?:\.git)?", text)
+        _check("campaign:source", set(sources) == {"https://github.com/Dicklesworthstone/franken_node.git"},
+               str(sources))
+        _check("campaign:toolchain", set(re.findall(r"nightly-\d{4}-\d{2}-\d{2}", text)) == {channel}, channel)
+        for key in ("profile", "node_version", "bun_version"):
+            _check(f"campaign:{key}", pins[key] in text, pins[key])
+        refs = set(re.findall(r"(?:scripts|tests/fixtures|docs|packaging|perf)/[\w./-]+\.[a-z0-9]+", text))
+        for ref in sorted(refs):
+            reproduce._local_file(ref, ROOT)
+        required = {"packaging/source-siblings.tsv", "scripts/bootstrap_source.sh", "docs/headline_claims.toml"}
+        _check("campaign:references", required <= refs and "--engine-ref" in text and "--verify-only" in text,
+               str(sorted(refs)))
+        _playbook_invocations(text)
+        _check("campaign:commands", True, "plan, single claim, aggregate and matching integrity checks")
+        for claim in claims:
+            cid = claim["claim_id"]
+            command, _ = reproduce._claim_command(claim)
+            hashes = reproduce.input_hashes(claim, ROOT)
+            documented = f"| {cid} | `{claim['acceptance_threshold']}` |" in text
+            _check(f"campaign:{cid}", documented,
+                   f"{claim['evidence_kind']}, {len(hashes)} tracked inputs, {shlex.join(command)}")
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError, SystemExit) as exc:
+        _check("campaign:resolution", False, str(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -420,6 +499,7 @@ def run_all() -> dict:
     check_claims_entries()
     check_claims_categories()
     check_claims_ids()
+    check_public_campaign()
     check_script_features()
     check_script_report_fields()
     check_script_env_fingerprint()

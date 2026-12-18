@@ -1,336 +1,154 @@
-# franken_node External Reproduction Playbook
+# franken_node external reproduction playbook
 
-This playbook enables any competent engineer to independently reproduce
-franken_node's headline claims using only publicly available tools and
-fixtures. No insider knowledge or access to internal CI systems is required.
+Use a prepared checkout to inspect all eight headline claims or run one
+procedure offline. The runner needs no private credentials. A recorded
+failure, an incomplete result and an invalid report mean different things.
 
-## 1. Environment Setup
+## 1. Environment setup
 
-### 1.1 Operating System
+Start in the root of your canonical Git checkout. The public `git clone`
+source is https://github.com/Dicklesworthstone/franken_node.git. Use the
+product and engine commits recorded in the campaign you are checking.
+For an exploratory run, record the current revisions. Keep the same shell
+and working directory for the commands below.
 
-| Platform | Minimum Version |
-|----------|----------------|
-| Linux x86_64 | Ubuntu 22.04 / Fedora 38 / Debian 12 |
-| macOS ARM64 | macOS 14.0 (Sonoma) |
-
-### 1.2 Toolchain Installation
-
-Install the following tools with the exact pinned versions:
-
-| Tool | Version | Install Command |
-|------|---------|-----------------|
-| Rust (nightly) | `1.82.0-nightly` | `rustup install nightly-2026-02-15 && rustup default nightly-2026-02-15` |
-| Node.js | `v22.3.0` | `nvm install 22.3.0 && nvm use 22.3.0` |
-| Python | `3.11+` | System package or `pyenv install 3.11.9` |
-| Cargo | `1.82.0-nightly` | Installed with Rust toolchain |
-
-### 1.3 System Dependencies
+Use Linux x86_64 or macOS arm64 with Git, Bash and Python 3.11 or newer
+(includes `tomllib`). For a full run, provision at least four CPU cores,
+8 GB RAM and 20 GB free disk plus space for the build cache. Use rustup with
+the per-project Rust channel `nightly-2026-09-21` from `rust-toolchain.toml`.
+The balanced campaign uses Node.js `v26.15.0` and Bun `1.4.5`. Provide
+a prebuilt franken-node for the comparison and Python's `cryptography`
+package for Ed25519 signatures. The script uses the prepared
+environment and never installs dependencies.
 
 ```bash
-# Ubuntu/Debian
-sudo apt-get install -y build-essential pkg-config libssl-dev
-
-# Fedora
-sudo dnf install -y gcc gcc-c++ openssl-devel
-
-# macOS
-xcode-select --install
-brew install openssl@3
+RUN=$(mktemp -d)
+git remote get-url origin
+git rev-parse HEAD
+python3 --version
+rustup show active-toolchain
+node --version
+bun --version
 ```
 
-### 1.4 Resource Requirements
-
-| Resource | Minimum |
-|----------|---------|
-| CPU cores | 4 |
-| RAM | 8 GB |
-| Disk space | 10 GB |
-| Network | Required for initial setup; offline after fixtures are downloaded |
-
-### 1.5 Clone and Prepare
+For source qualification, check the three locked sibling revisions in
+`packaging/source-siblings.tsv` and the selected engine. This read-only
+bootstrap check expects clean repositories and writes its receipt outside
+the checkout. If preparing a new environment, the same bootstrap script
+without `--verify-only` can fetch absent siblings at the selected revisions.
+A refusal leaves the public inspection and local measurement steps available.
+Keep the refusal with those results and exclude them from source qualification.
 
 ```bash
-git clone https://github.com/nicholasgasior/franken_node.git
-cd franken_node
+ENGINE_REF=$(git -C ../franken_engine rev-parse HEAD)
+bash scripts/bootstrap_source.sh --workspace "$PWD" --engine-ref "$ENGINE_REF" --receipt "$RUN/source.json" --verify-only
 ```
 
-## 2. Fixture Download
+## 2. Fixture download and offline checksums
 
-### 2.1 Fixture Location
-
-Test fixtures are stored in the repository under `tests/fixtures/`. For large
-fixtures that are not checked in, use the generation scripts:
+The checkout supplies the fixtures. Each `inputs` list in
+`docs/headline_claims.toml` names the tracked files needed by that procedure.
+The runner compares local bytes to the committed Git blobs and records
+SHA-256 digests in `inputs_sha256`, `procedure_sha256` and the campaign.
+A missing file, redirected path, or changed byte invalidates that mapping.
+Use the committed inputs for the selected revision. There is no separate
+fixture generator or network download during planning.
 
 ```bash
-python3 scripts/generate_fixtures.py
+python3 scripts/check_external_reproduction.py --json
+python3 scripts/reproduce.py --dry-run --json > "$RUN/plan.json"
+python3 scripts/check_tnr_ci_verification_gate.py --report "$RUN/plan.json" --allow-planned --json
 ```
 
-### 2.2 Fixture Checksums
+Expect eight rows with `run_mode = plan`, `execution_state = planned` and
+`result_kind = not_run`. Only the explicit planning check accepts a valid
+`PLANNED` report. The external playbook check validates mappings and commands.
+Neither check executes the eight procedures.
 
-After downloading or generating fixtures, verify their integrity:
+## 3. Benchmark execution
+
+First run the migration check. It should take seconds. A passing pathway
+inspection returns `overall_passed = true` and `procedure_result = pass`.
+The headline still requires a migration with data-integrity measurements,
+so the expected report is `INCOMPLETE` (exit 1). Continue to the integrity
+check even when the runner exits 1.
 
 ```bash
-python3 scripts/verify_fixture_checksums.py
+python3 scripts/reproduce.py --claim HC-004 --output-dir "$RUN/migration" --json
+python3 scripts/check_tnr_ci_verification_gate.py --report "$RUN/migration/reproduction_report.json" --json
 ```
 
-Expected checksums are recorded in `tests/fixtures/checksums.sha256`.
-
-### 2.3 Fixture Generation Fallback
-
-If network access is unavailable, all fixtures can be generated locally from
-deterministic seeds:
+For the aggregate, select your prepared binary. The default below uses the
+local release build. Allow minutes for the comparison and additional time
+for any Rust jobs. The default deadline per procedure is 300 seconds.
+With no `sbh`, no `rch`, or failed disk admission, module checks are
+recorded as skipped and remain unqualified.
 
 ```bash
-python3 scripts/generate_fixtures.py --offline --seed=franken_node_v1
+export FRANKEN_NODE_BIN="${FRANKEN_NODE_BIN:-$PWD/target/release-local/franken-node}"
+python3 scripts/reproduce.py --skip-install --json --output-dir "$RUN/all"
+python3 scripts/check_tnr_ci_verification_gate.py --report "$RUN/all/reproduction_report.json" --json
 ```
 
-The generated fixtures produce byte-identical outputs regardless of platform.
+Each execution creates a new directory. Preserve its `reproduction_report.json`
+and `artifacts/tnr/` together. The latter holds per-procedure JSON stdout,
+`reproduction_transcript.jsonl` and `reproduction_metrics_snapshot.json`.
+Start again with a fresh `RUN` to repeat the campaign.
 
-## 3. Benchmark Execution
+## 4. Result comparison
 
-### 3.1 Running All Verification Suites
+The registry supplies `procedure_ref`, `harness_kind`, `measurement_key`,
+`evidence_kind` and the pass/fail threshold. These are the current scopes.
 
-The automation script handles everything:
+| Claim | Successful procedure measurement | What it checks |
+|---|---|---|
+| HC-001 | `verdict = PASS` | Recorded compatibility corpus and floors. Current runtime coverage still needs a fresh corpus. |
+| HC-002 | `verdict = PASS` | Trust-card structure and checked-in evidence. |
+| HC-003 | `verdict = PASS` | Live six-workload comparison with Node.js and Bun in the same invocation. |
+| HC-004 | `overall_passed = true` | Migration pathway documents and evidence structure. |
+| HC-005 | `verdict = PASS` | Security doctrine checks. |
+| HC-006 | `verdict = PASS` | Health and rollout module checks. The 50 ms budget needs a separate timing measurement. |
+| HC-007 | `verdict = PASS` | Fencing module checks. Identical-input replay still needs an independent observation. |
+| HC-008 | `verdict = PASS` | Health and rollout module checks. The complete transition matrix still needs verification. |
 
-```bash
-python3 scripts/reproduce.py --skip-install
-```
+HC-003 interleaves 30 measured runs after five warmups per runtime and workload,
+using the minimum counts in `perf/budgets.toml`. Each workload must
+agree on output and exit successfully. To account for variance, the upper
+95% bootstrap bound of the candidate to Node median latency ratio must be
+at most 1.10 on every workload. Keep failures even when pins differ.
+Check `runtime_pins` and `pin_mismatches` before attributing measurements
+to a revision. Read `cold_start_verdict` for the separate `ci_dev`
+budget. Both the first launch of `hello` and its subsequent median must be
+at most 200 ms. Either duration at or above 160 ms triggers a warning.
+A passing cold-start check cannot offset a lost comparison.
+Keep the same executables in place during validation. An embedded signature
+checks consistency under the included key. It does not identify a trusted owner.
 
-For operator-facing command/status detail during a real run:
+For an executed `erp-report.v3` report, check `procedure_result` separately
+from `result_kind`. A successful structural, recorded or module procedure
+leaves `missing_evidence`. An error takes precedence over a failed threshold,
+which takes precedence over missing evidence. The runner returns 1 for
+`ERROR`, `FAIL` or `INCOMPLETE`. Only a fully passing selection returns
+0 for execution. Check `claim_filter` before using any aggregate.
 
-```bash
-python3 scripts/reproduce.py --claim HC-001 --verbose
-```
-
-### 3.2 Individual Claim Verification
-
-To verify a specific headline claim:
-
-```bash
-python3 scripts/reproduce.py --claim HC-001
-```
-
-The claim registry is the dispatch table for this command. Each claim maps to a
-public procedure plus a harness adapter through:
-
-- `procedure_ref`
-- `harness_kind`
-- `measurement_key`
-
-The reproduction script must resolve those fields before execution rather than
-special-casing claim IDs in code.
-
-### 3.3 Dry-Run Planning Output
-
-`--dry-run` is a planning surface only. It previews the resolved claim
-mappings, but it does not produce evidence-bearing results.
-
-Example planning payload:
-
-```json
-{
-  "schema_version": "erp-report.v2",
-  "run_mode": "plan",
-  "verdict": "PLANNED",
-  "claims": [
-    {
-      "claim_id": "HC-001",
-      "execution_state": "planned",
-      "result_kind": "not_run",
-      "procedure_ref": "scripts/check_compatibility_corpus_pass_gate.py",
-      "harness_kind": "python",
-      "measurement_key": "verdict",
-      "command": "python3 scripts/check_compatibility_corpus_pass_gate.py --json",
-      "resolved_procedure_ref": "scripts/check_compatibility_corpus_pass_gate.py",
-      "detail": "claim mapped successfully; execution not requested"
-    }
-  ],
-  "execution_log": [
-    {
-      "phase": "planning",
-      "event": "claim_planned",
-      "claim_id": "HC-001",
-      "result_kind": "not_run"
-    }
-  ]
-}
-```
-
-An unexecuted claim must never be shown as `PASS`.
-
-### 3.4 Expected Duration
-
-| Suite | Approximate Duration |
-|-------|---------------------|
-| Compatibility tests | 5-15 minutes |
-| Security verification | 2-5 minutes |
-| Performance benchmarks | 10-30 minutes |
-| Full reproduction | 20-60 minutes |
-
-Duration varies by hardware. The automation script reports actual wall-clock
-time for each phase.
-
-### 3.5 Resource Usage During Execution
-
-- Peak memory: ~4 GB during compilation, ~2 GB during test execution.
-- CPU: All available cores used during compilation; benchmarks use controlled
-  core counts for reproducibility.
-
-## 4. Result Comparison
-
-### 4.1 Pass/Fail Criteria
-
-Each headline claim has a defined acceptance threshold in
-`docs/headline_claims.toml`. A claim passes if the measured value meets or
-exceeds the threshold.
-
-### 4.2 Acceptable Variance
-
-| Claim Type | Acceptable Variance |
-|------------|-------------------|
-| Compatibility (pass rate) | 0% (must be exact) |
-| Security (pass rate) | 0% (must be exact) |
-| Performance (latency) | +/- 10% of reference value |
-| Performance (throughput) | +/- 10% of reference value |
-
-### 4.3 Report Interpretation
-
-The reproduction report (`reproduction_report.json`) contains:
-
-```json
-{
-  "schema_version": "erp-report.v2",
-  "run_mode": "executed",
-  "environment": { "os": "...", "cpu": "...", "memory_gb": 64, "rust_version": "...", "node_version": "...", "python_version": "..." },
-  "claims": [
-    {
-      "claim_id": "HC-001",
-      "execution_state": "executed",
-      "result_kind": "pass",
-      "procedure_ref": "scripts/check_compatibility_corpus_pass_gate.py",
-      "harness_kind": "python",
-      "measurement_key": "verdict",
-      "command": "python3 scripts/check_compatibility_corpus_pass_gate.py --json",
-      "resolved_procedure_ref": "scripts/check_compatibility_corpus_pass_gate.py",
-      "measured_value": "PASS",
-      "acceptance_threshold": "verdict = PASS",
-      "detail": "procedure executed successfully and met threshold"
-    }
-  ],
-  "execution_log": [
-    {
-      "phase": "claim",
-      "event": "claim_execution_finished",
-      "claim_id": "HC-001",
-      "result_kind": "pass"
-    }
-  ],
-  "verdict": "PASS",
-  "timestamp": "2026-02-20T12:00:00Z",
-  "duration_seconds": 1234
-}
-```
-
-- `run_mode`: `plan` for dry-run output, `executed` for evidence-bearing runs.
-- `verdict`: `PLANNED` for dry-run output; PASS if all executed claims pass; FAIL if any executed claim fails.
-- `claims`: Per-claim breakdown with mapping metadata, resolved command/path detail, execution state, and measured vs. threshold values.
-- `environment`: Full fingerprint for traceability.
-- `execution_log`: Ordered structured events that show whether a claim was merely planned or actually executed.
-- `result_kind = error` with `execution_state = executed`: The harness ran, but the execution path failed operationally and must not be treated as a passing verification.
-
-### 4.4 Sharing Results
-
-Send the `reproduction_report.json` to the franken_node team for inclusion in
-the external reproduction evidence log.
-
-### 4.5 CI Evidence-Honesty Gate
-
-The TNR CI verification gate treats executed reproduction output as evidence
-only when the report and companion artifacts agree:
-
-- `reproduction_report.json` must use `run_mode = executed` before any claim can
-  be reported as `result_kind = pass`.
-- `artifacts/tnr/reproduction_transcript.jsonl` must contain the ordered
-  execution log rows from the report.
-- `artifacts/tnr/reproduction_metrics_snapshot.json` must match the report
-  counts and include the report digest.
-- `scripts/check_tnr_ci_verification_gate.py` fails the merge if a PASS claim is
-  planned, skipped, missing an executed zero-exit event, or backed by missing or
-  mismatched artifacts.
-
-Dry-run output is still useful in CI, but it must be checked with
-`--allow-planned` and must remain `PLANNED` / `not_run`.
+The TNR gate checks consistency against this checkout, captured producer
+output, ordered events, counters and report digest. Its own `PASS` means
+the data agree. Read `reproduction_verdict` for the outcome. A local
+consistency check cannot authenticate a producer or qualify a release.
+Keep earlier report versions for historical comparison only.
 
 ## 5. Troubleshooting
 
-### 5.1 Rust Nightly Not Found
-
-If the pinned nightly version is unavailable:
-
-```bash
-rustup install nightly
-rustup default nightly
-```
-
-Note: Using a different nightly may produce minor differences in compiler
-output. Record the actual version in your reproduction report.
-
-### 5.2 Node.js Version Mismatch
-
-The `nvm` tool manages multiple Node.js versions:
-
-```bash
-nvm install 22.3.0
-nvm use 22.3.0
-node --version  # Should print v22.3.0
-```
-
-### 5.3 OpenSSL Linking Errors
-
-On macOS with Homebrew OpenSSL:
-
-```bash
-export OPENSSL_DIR=$(brew --prefix openssl@3)
-export PKG_CONFIG_PATH="$OPENSSL_DIR/lib/pkgconfig"
-```
-
-### 5.4 Insufficient Memory
-
-If compilation fails with OOM:
-
-```bash
-# Reduce parallel jobs
-cargo build --jobs 2
-```
-
-Or increase swap space.
-
-### 5.5 Platform-Specific Test Failures
-
-Some tests exercise platform-specific behavior. Known platform differences are
-documented in the divergence ledger (`docs/divergence_ledger.md`). If a test
-fails only on your platform, check the ledger before filing a bug.
-
-### 5.6 Fixture Checksum Mismatch
-
-If fixture checksums do not match after download, regenerate from seed:
-
-```bash
-python3 scripts/generate_fixtures.py --offline --seed=franken_node_v1 --force
-```
-
-If regeneration also fails, file an issue with your environment fingerprint.
-
-### 5.7 Benchmark Variance Exceeds Threshold
-
-Performance benchmarks are sensitive to system load. For best results:
-
-- Close other applications.
-- Disable CPU frequency scaling if possible.
-- Run benchmarks multiple times and take the median.
-
-```bash
-for run in 1 2 3 4 5; do
-  python3 scripts/reproduce.py --claim HC-003 --json > "reproduction-hc003-${run}.json"
-done
-```
+- If Rust is unavailable, check the pinned channel and components. Never
+  substitute an unpinned nightly for a campaign.
+- For a checksum failure, check the selected commit and local edits to the
+  named input. Preserve the observed bytes and obtain the committed version
+  before repeating. The compatibility procedure also reads the Beads ledger.
+- For a missing runtime, compare executable paths, versions and compiled
+  revisions. An absent binary cannot yield a latency measurement.
+- For low disk space or an unavailable worker, retain the recorded reason.
+  Retry only after build admission succeeds. For a timeout, use a fresh
+  directory and a larger positive `--timeout-seconds` value.
+- If the report fails integrity checks, verify the product and engine
+  revisions, selected procedures and companion files together. Never
+  reconstruct missing producer output from a summary.

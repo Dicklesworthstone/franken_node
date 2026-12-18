@@ -4,6 +4,7 @@
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -271,11 +272,55 @@ class TestClaimsCategories(unittest.TestCase):
 
 
 class TestClaimsIds(unittest.TestCase):
-    def test_five_ids(self):
+    def test_all_eight_ids(self):
         checker.RESULTS.clear()
         checker.check_claims_ids()
         checks = [r for r in checker.RESULTS if r["name"].startswith("claims_id:")]
-        self.assertEqual(len(checks), 5)
+        self.assertEqual({r["detail"] for r in checks}, {f"HC-{i:03d}" for i in range(1, 9)})
+
+
+class TestCampaign(unittest.TestCase):
+    def test_broken_instructions_fail_even_when_all_sections_are_present(self):
+        source = checker.PLAYBOOK_PATH.read_text()
+        for before, after in (
+            ("Dicklesworthstone/", "nicholasgasior/"),
+            ("nightly-2026-09-21", "nightly-2026-02-15"),
+            ("v26.15.0", "v22.3.0"),
+            ("offline checksums", "offline checksums in tests/fixtures/checksums.sha256"),
+            ("offline checksums", "offline checksums from scripts/generate_fixtures.py"),
+            ("--claim HC-004", "--claim HC-009"),
+            ("--allow-planned", "--no-artifacts"),
+            ("$RUN/migration", "$RUN/all"),
+            ("$RUN/all/reproduction_report.json", "$RUN/all/wrong.json"),
+            ("HC-004 | `overall_passed = true`", "HC-004 | `verdict = PASS`"),
+        ):
+            with self.subTest(after=after), tempfile.TemporaryDirectory() as tmp:
+                self.assertIn(before, source)
+                path = Path(tmp) / "playbook.md"
+                path.write_text(source.replace(before, after))
+                with patch.object(checker, "PLAYBOOK_PATH", path):
+                    checker.RESULTS.clear()
+                    self.assertEqual(checker.check_playbook_sections(), 5)
+                    checker.check_public_campaign()
+                    self.assertTrue(any(not row["pass"] for row in checker.RESULTS))
+
+    def test_malformed_campaign_fails_with_all_legacy_tokens_intact(self):
+        source = checker.CLAIMS_PATH.read_text()
+        for before, after in (
+            ('"HC-008"', '"HC-007"'),
+            ('measurement_key = "overall_passed"', 'measurement_key = "verdict"'),
+            ('evidence_kind = "structural"', 'evidence_kind = "live_comparison"'),
+            ('"perf/budgets.toml"', '"perf/absent.toml"'),
+        ):
+            with self.subTest(after=after), tempfile.TemporaryDirectory() as tmp:
+                self.assertIn(before, source)
+                path = Path(tmp) / "claims.toml"
+                path.write_text(source.replace(before, after))
+                with patch.object(checker, "CLAIMS_PATH", path):
+                    checker.RESULTS.clear()
+                    self.assertEqual(checker.check_claims_entries(), 1)
+                    checker.check_public_campaign()
+                    self.assertTrue(any(not row["pass"] for row in checker.RESULTS))
 
 
 class TestScriptFeatures(unittest.TestCase):
@@ -337,7 +382,7 @@ class TestJsonOutput(unittest.TestCase):
     def test_json_flag(self):
         result = subprocess.run(
             [sys.executable, "scripts/check_external_reproduction.py", "--json"],
-            capture_output=True, text=True, cwd=str(checker.ROOT),
+            capture_output=True, text=True, cwd=str(checker.ROOT), timeout=30,
         )
         self.assertEqual(result.returncode, 0)
         data = json.loads(result.stdout)
@@ -347,7 +392,7 @@ class TestJsonOutput(unittest.TestCase):
     def test_human_output(self):
         result = subprocess.run(
             [sys.executable, "scripts/check_external_reproduction.py"],
-            capture_output=True, text=True, cwd=str(checker.ROOT),
+            capture_output=True, text=True, cwd=str(checker.ROOT), timeout=30,
         )
         self.assertEqual(result.returncode, 0)
         self.assertIn("bd-2pu", result.stdout)
@@ -356,7 +401,7 @@ class TestJsonOutput(unittest.TestCase):
     def test_self_test_flag(self):
         result = subprocess.run(
             [sys.executable, "scripts/check_external_reproduction.py", "--self-test"],
-            capture_output=True, text=True, cwd=str(checker.ROOT),
+            capture_output=True, text=True, cwd=str(checker.ROOT), timeout=30,
         )
         self.assertEqual(result.returncode, 0)
         self.assertIn("self_test: OK", result.stdout)

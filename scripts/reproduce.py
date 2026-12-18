@@ -257,7 +257,10 @@ def _parse_claims_toml(path: Path) -> list[dict[str, Any]]:
         raise ValueError("invalid claim id")
     if len(set(ids)) != len(ids):
         raise ValueError("duplicate claim id")
-    if "campaign" not in data and any(str(c.get("procedure_ref")) in PROCEDURES for c in claims):
+    if "campaign" not in data and (
+        (path == CLAIMS_PATH and (ROOT / "Cargo.toml").is_file())
+        or any(str(c.get("procedure_ref")) in PROCEDURES for c in claims)
+    ):
         raise ValueError("public procedures require a pinned campaign")
     if "campaign" in data:
         campaign = data["campaign"]
@@ -288,24 +291,24 @@ def environment_fingerprint() -> dict[str, str]:
             ["rustc", "--version"], capture_output=True, text=True, timeout=15, cwd=ROOT,
         )
         fp["rust_version"] = result.stdout.strip() if result.returncode == 0 else "not found"
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
         fp["rust_version"] = "not found"
     try:
         result = subprocess.run(
             ["rch", "exec", "--", "cargo", "--version"], capture_output=True, text=True, timeout=15, cwd=ROOT,
         )
         fp["cargo_version"] = result.stdout.strip() if result.returncode == 0 else "not found"
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
         fp["cargo_version"] = "not found"
 
-    # Node version
-    try:
-        result = subprocess.run(
-            ["node", "--version"], capture_output=True, text=True, timeout=15, cwd=ROOT,
-        )
-        fp["node_version"] = result.stdout.strip() if result.returncode == 0 else "not found"
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        fp["node_version"] = "not found"
+    for runtime in ("node", "bun"):
+        try:
+            result = subprocess.run(
+                [runtime, "--version"], capture_output=True, text=True, timeout=15, cwd=ROOT,
+            )
+            fp[f"{runtime}_version"] = result.stdout.strip() if result.returncode == 0 else "not found"
+        except (OSError, subprocess.TimeoutExpired):
+            fp[f"{runtime}_version"] = "not found"
 
     # Memory
     try:
@@ -341,6 +344,17 @@ def _base_claim_result(claim: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _comparison_schedule(root: Path) -> tuple[int, int]:
+    with _local_file("perf/budgets.toml", root).open("rb") as handle:
+        meta = tomllib.load(handle).get("meta")
+    if not isinstance(meta, dict):
+        raise ValueError("missing benchmark budgets")
+    runs, warmup = meta.get("min_iterations"), meta.get("warmup_iterations")
+    if type(runs) is not int or runs < 30 or type(warmup) is not int or warmup < 5:
+        raise ValueError("invalid comparison schedule")
+    return runs, warmup
+
+
 def _claim_command(claim: dict[str, Any], *, root: Path | None = None) -> tuple[list[str], Path]:
     root = root or ROOT
     procedure_ref = claim.get("procedure_ref")
@@ -371,9 +385,11 @@ def _claim_command(claim: dict[str, Any], *, root: Path | None = None) -> tuple[
         ):
             raise ValueError("invalid campaign measurement or threshold")
         if kind == "live_comparison":
-            command.extend(["--require-bun", "--policy", claim["campaign"]["profile"]])
-            if candidate := os.environ.get("FRANKEN_NODE_BIN"):
-                command.extend(["--bin", str(Path(candidate).resolve())])
+            runs, warmup = _comparison_schedule(root)
+            command.extend(["--require-bun", "--policy", claim["campaign"]["profile"],
+                            "--runs", str(runs), "--warmup", str(warmup), "--budget-profile", "ci_dev"])
+            # The benchmark inherits the selected executable from the local
+            # environment. Its absolute path and digest are checked on replay.
     return command, resolved
 
 
@@ -388,8 +404,23 @@ def _invalid_constant(value: str) -> None:
     raise ValueError(f"invalid JSON number {value}")
 
 
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"nonfinite JSON number {token}")
+    return value
+
+
+def strict_json(raw: bytes | str) -> Any:
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_invalid_constant,
+                          parse_float=_finite_float)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting exceeds parser limit") from exc
+
+
 def read_output(raw: bytes | str) -> dict[str, Any]:
-    value = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_invalid_constant)
+    value = strict_json(raw)
     if not isinstance(value, dict):
         raise ValueError("expected a JSON object")
     if value.get("run_mode", "executed") != "executed" or value.get("execution_state", "executed") != "executed":
@@ -526,6 +557,8 @@ def _comparison(
             or not isinstance(host, dict) or not isinstance(workloads, dict)
             or workloads.keys() != bench.WORKLOADS.keys()):
         raise ValueError("incomplete or incompatible live comparison")
+    if "signature" in payload and not bench.verify_report_ed25519(payload):
+        raise ValueError("invalid benchmark signature")
     generated = datetime.fromisoformat(str(payload.get("generated_at_utc")))
     if not datetime.fromisoformat(started).replace(microsecond=0) <= generated <= datetime.fromisoformat(finished):
         raise ValueError("benchmark predates or follows this attempt")
@@ -536,20 +569,36 @@ def _comparison(
     hashes = [pins[k] for k in pins if k.endswith("_sha256")]
     if any(not re.fullmatch(r"sha256:[a-f0-9]{64}", str(h)) for h in hashes) or len(set(hashes)) != 3:
         raise ValueError("missing or duplicate runtime hashes")
+    # Resolve exclusively from the local invocation. Never open a path supplied
+    # by an untrusted report, even when it carries a self-signed digest.
+    candidate = bench.resolve_binary(bench.default_binary_path())
+    if candidate is None or str(candidate) != host.get("franken_node_binary"):
+        raise ValueError("missing or different local candidate")
+    for runtime, path in (("franken_node", candidate), ("node", shutil.which("node")),
+                          ("bun", bench.resolve_bun("bun"))):
+        if not path or bench.sha256_file(Path(path)) != pins[f"{runtime}_sha256"]:
+            raise ValueError(f"{runtime} executable differs from the measured runtime")
     mismatches = [k for k in ("node_version", "bun_version") if pins[k] != campaign[k]]
     for key, path in (("franken_node_commit", root), ("franken_engine_commit", root.parent / "franken_engine")):
         if not pins[key] or pins[key] != _revision(path):
             mismatches.append(key)
+    runs, warmup = _comparison_schedule(root)
     verdicts = {}
     for name, row in workloads.items():
         if not isinstance(row, dict):
             raise ValueError(f"invalid workload {name}")
-        if row.get("verdict") == "INVALID":
+        exits = [row.get(f"{runtime}_exit_code") for runtime in ("franken", "node", "bun")]
+        outputs = [row.get(f"{runtime}_stdout") for runtime in ("franken", "node", "bun")]
+        if not all(type(v) is int for v in exits) or not all(isinstance(s, str) for s in outputs):
+            raise ValueError(f"missing runtime output or exit for {name}")
+        if row.get("verdict") == "INVALID" and row.get("detail"):
             verdicts[name] = "INVALID"
             continue
+        if any(exits) or len(set(outputs)) != 1 or not outputs[0]:
+            raise ValueError(f"runtime output or exit disagrees for {name}")
         if (row.get("interleave_mode") != "randomized_triad" or row.get("interleave_seed") != bench.INTERLEAVE_SEED
-                or type(row.get("runs")) is not int or row["runs"] != 10
-                or type(row.get("warmup")) is not int or row["warmup"] != 1):
+                or type(row.get("runs")) is not int or row["runs"] != runs
+                or type(row.get("warmup")) is not int or row["warmup"] != warmup):
             raise ValueError(f"unexpected measurement schedule for {name}")
         samples = [row.get(f"{runtime}_samples_ms") for runtime in ("franken", "node", "bun")]
         for series in samples:
@@ -559,11 +608,21 @@ def _comparison(
                 raise ValueError(f"invalid samples for {name}")
         interval = bench.bootstrap_ratio_ci(samples[0], samples[1])
         verdicts[name] = bench.workload_verdict(interval[1])
-        if row.get("ratio_ci95") != list(interval) or row.get("verdict") != verdicts[name]:
+        if (row.get("ratio_ci95") != list(interval) or row.get("verdict") != verdicts[name]
+                or row.get("franken_vs_bun_ratio_ci95") != list(bench.bootstrap_ratio_ci(samples[0], samples[2]))
+                or row.get("median_ratio") != round(bench.median_ratio(samples[0], samples[1]), 4)
+                or row.get("franken_vs_bun_median_ratio") != round(bench.median_ratio(samples[0], samples[2]), 4)):
             raise ValueError(f"workload verdict or interval mismatch for {name}")
     if payload["verdict"] != bench.overall_verdict(list(verdicts.values())):
         raise ValueError("benchmark verdict does not match workloads")
-    return {"runtime_pins": pins, "pin_mismatches": mismatches, "workload_verdicts": verdicts}
+    cold = bench.evaluate_cold_start_budget(
+        workloads, bench.load_perf_budgets(root / "perf/budgets.toml"), "ci_dev", runs, warmup,
+    )
+    if cold != payload.get("cold_start_budget"):
+        raise ValueError("cold-start budget differs from measurements")
+    return {"runtime_pins": pins, "binary_path": str(candidate),
+            "pin_mismatches": mismatches, "workload_verdicts": verdicts,
+            "signature_verified": "signature" in payload, "cold_start_verdict": cold["verdict"]}
 
 
 def assess_output(
@@ -573,6 +632,8 @@ def assess_output(
     """Separate producer success from evidence for the headline claim."""
     key = claim["measurement_key"]
     value = _extract_measurement(payload, key)
+    if key == "verdict" and value == "ERROR":
+        raise ValueError(f"procedure error: {payload.get('detail', 'no detail supplied')}")
     passed = _evaluate_threshold(value, claim["acceptance_threshold"], key)
     fields = {"measured_value": value, "procedure_result": "pass" if passed else "fail"}
     if "result_kind" in payload and payload["result_kind"] != fields["procedure_result"]:
@@ -623,6 +684,8 @@ def assess_output(
                     detail=f"{kind} procedure passed, current headline measurement missing")
     if fields.get("pin_mismatches"):
         return dict(fields, result_kind="missing_evidence", detail="runtime pins differ from the campaign")
+    if fields.get("signature_verified") is False:
+        return dict(fields, result_kind="missing_evidence", detail="benchmark signature unavailable")
     return dict(fields, result_kind="pass", detail="procedure executed successfully and met threshold")
 
 
@@ -689,7 +752,8 @@ def verify_claim(
         ))
     except subprocess.TimeoutExpired:
         result["detail"] = f"procedure timed out after {timeout_seconds}s"
-    except (OSError, ValueError, TypeError, OverflowError, subprocess.SubprocessError) as exc:
+    except (AttributeError, KeyError, OSError, ValueError, TypeError, OverflowError, RuntimeError,
+            subprocess.SubprocessError) as exc:
         result["detail"] = str(exc)
     finally:
         result.setdefault("finished_at", _utc_now_iso())
@@ -704,17 +768,18 @@ def campaign_pins(claims: list[dict[str, Any]], root: Path) -> dict[str, Any]:
     revision = _revision(root)
     if not revision:
         raise ValueError("unable to identify committed source")
+    hashes = input_hashes(
+        {"inputs": ["rust-toolchain.toml", "packaging/source-siblings.tsv", "Cargo.lock",
+                    "scripts/bootstrap_source.sh", "scripts/lib/test_logger.py",
+                    "scripts/reproduce.py", "docs/headline_claims.toml", *PROCEDURES]}, root,
+    )
     return {
         **claims[0]["campaign"],
         "revision": revision,
         "engine_revision": _revision(root.parent / "franken_engine"),
-        "registry_sha256": _sha256(root / "docs/headline_claims.toml"),
-        "runner_sha256": _sha256(root / "scripts/reproduce.py"),
-        "bootstrap_sha256": input_hashes(
-            {"inputs": ["rust-toolchain.toml", "packaging/source-siblings.tsv", "Cargo.lock",
-                        "scripts/bootstrap_source.sh", "scripts/lib/test_logger.py",
-                        "docs/headline_claims.toml", *PROCEDURES]}, root,
-        ),
+        "registry_sha256": hashes["docs/headline_claims.toml"],
+        "runner_sha256": hashes["scripts/reproduce.py"],
+        "bootstrap_sha256": hashes,
     }
 
 
@@ -786,6 +851,7 @@ def run_reproduction(
 
     if dry_run:
         planned_claims = [_planned_claim(claim) for claim in claims]
+        plan_verdict = "PLANNED" if all("command" in c for c in planned_claims) else "ERROR"
         steps = dry_run_steps(claims)
         for claim in planned_claims:
             _append_execution_log(
@@ -803,13 +869,13 @@ def run_reproduction(
             execution_log,
             "reporting",
             "plan_completed",
-            verdict="PLANNED",
+            verdict=plan_verdict,
             claim_count=len(claims),
         )
         return {
             "schema_version": SCHEMA_VERSION,
             "run_mode": "plan",
-            "verdict": "PLANNED" if all("command" in c for c in planned_claims) else "ERROR",
+            "verdict": plan_verdict,
             "campaign": campaign,
             "claim_filter": claim_filter,
             "steps": steps,
@@ -939,7 +1005,7 @@ def main() -> None:
             timeout_seconds=args.timeout_seconds,
             output_dir=args.output_dir,
         )
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         report = {"schema_version": SCHEMA_VERSION, "verdict": "ERROR", "error": str(exc)}
 
     if args.json:
@@ -977,7 +1043,8 @@ def main() -> None:
             errors = report.get("error_count", 0)
             print(
                 f"Reproduction verdict: {verdict} "
-                f"({passed}/{total} claims passed, {errors} errors)"
+                f"({passed}/{total} claims passed, {report['failed_count']} failed, "
+                f"{report['missing_evidence_count']} missing evidence, {errors} errors)"
             )
             for claim in report["claims"]:
                 status = claim["result_kind"].upper()
@@ -990,6 +1057,11 @@ def main() -> None:
                     print(f"    execution_state: {claim['execution_state']}")
                     if "measured_value" in claim:
                         print(f"    measured_value: {_stringify_scalar(claim['measured_value'])}")
+                        print(f"    procedure_result: {claim['procedure_result']} ({claim['evidence_kind']})")
+                    if mismatches := claim.get("pin_mismatches"):
+                        print(f"    pin_mismatches: {', '.join(mismatches)}")
+                    if binary := claim.get("binary_path"):
+                        print(f"    binary_path: {binary}")
                     if "exit_code" in claim:
                         print(f"    exit_code: {claim['exit_code']}")
                     if detail := claim.get("detail"):

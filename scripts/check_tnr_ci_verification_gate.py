@@ -38,10 +38,6 @@ def _same(a: Any, b: Any) -> bool:
     return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
-def _strict_json(raw: str) -> Any:
-    return json.loads(raw, object_pairs_hook=reproduce._unique_pairs, parse_constant=reproduce._invalid_constant)
-
-
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -57,7 +53,7 @@ def _load_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.is_file():
         return None, f"missing JSON artifact: {_safe_rel(path)}"
     try:
-        payload = _strict_json(path.read_text(encoding="utf-8"))
+        payload = reproduce.strict_json(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return None, f"invalid JSON artifact {_safe_rel(path)}: {exc}"
     if not isinstance(payload, dict):
@@ -78,7 +74,7 @@ def _load_jsonl(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
         if not line.strip():
             continue
         try:
-            payload = _strict_json(line)
+            payload = reproduce.strict_json(line)
         except ValueError as exc:
             errors.append(f"{_safe_rel(path)}:{line_number} invalid JSONL row: {exc}")
             continue
@@ -162,12 +158,18 @@ def validate_report_honesty(
                 "planned report is non-evidence; pass --allow-planned "
                 "only for dry-run CI checks"
             )
+        if any(k in report for k in ("artifact_paths", "passed_count", "failed_count",
+                                     "missing_evidence_count", "error_count", "environment")):
+            errors.append("planned report contains execution results")
         for claim in claims:
             claim_id = claim.get("claim_id", "unknown")
             if claim.get("execution_state") != "planned":
                 errors.append(f"{claim_id} planned report claim must use execution_state=planned")
             if claim.get("result_kind") != "not_run":
                 errors.append(f"{claim_id} planned report claim must use result_kind=not_run")
+            if any(k in claim for k in ("exit_code", "measured_value", "procedure_result",
+                                         "stdout_sha256", "stderr_sha256", "duration_seconds")):
+                errors.append(f"{claim_id} planned claim contains a measurement")
         return errors
 
     if run_mode != "executed":
@@ -346,6 +348,57 @@ def validate_evidence_artifacts(
     return errors
 
 
+def _validate_events(report: dict[str, Any], registry_size: int) -> list[str]:
+    """Reconstruct the required event sequence independently of the transcript."""
+    events = report["execution_log"]
+    selected = report["claim_filter"]
+    executed = report["run_mode"] == "executed"
+    expected = [
+        ("startup", "run_started", {"run_mode": report["run_mode"], "skip_install": report["skip_install"],
+                                    **({"claim_filter": selected} if selected else {})}),
+        ("startup", "claims_loaded", {"claim_count": registry_size, "claims_path": "docs/headline_claims.toml"}),
+    ]
+    if selected:
+        expected.append(("startup", "claim_filter_applied", {"claim_filter": selected, "claim_count": 1}))
+    if executed:
+        env = report["environment"]
+        keys = {"cpu", "os", "memory_gb", "python_version", "rust_version", "cargo_version",
+                "node_version", "bun_version"}
+        if not isinstance(env, dict) or not all(isinstance(env.get(k), str) and env[k] for k in keys):
+            return ["incomplete environment fingerprint"]
+        expected.append(("environment", "environment_captured", {
+            "fingerprint_keys": sorted(env), "detail": "captured environment fingerprint for executed reproduction",
+        }))
+    summary = {"claim_count": report["claim_count"], "verdict": report["verdict"]}
+    for row in report["claims"]:
+        if executed:
+            expected.append(("claim", "claim_execution_started", {
+                k: row[k] for k in ("claim_id", "harness_kind", "measurement_key")
+            }))
+            expected.append(("claim", "claim_execution_finished", reproduce._finished_event(row)))
+        else:
+            expected.append(("planning", "claim_planned", {
+                k: row[k] for k in ("claim_id", "detail", "execution_state", "result_kind", "command",
+                                    "resolved_procedure_ref")
+            }))
+    if executed:
+        for key in ("passed_count", "failed_count", "error_count", "missing_evidence_count"):
+            summary[key] = report[key]
+        summary["report_path"] = "reproduction_report.json"
+    expected.append(("reporting", "report_ready" if executed else "plan_completed", summary))
+    if len(events) != len(expected):
+        return ["incomplete or extra events for this selection"]
+    previous = None
+    for event, (phase, name, fields) in zip(events, expected, strict=True):
+        when = datetime.fromisoformat(event["timestamp"])
+        if when.tzinfo is None or (previous and when < previous):
+            return [f"{name} has a missing time zone or out-of-order timestamp"]
+        previous = when
+        if not _same(event, {"timestamp": event["timestamp"], "phase": phase, "event": name, **fields}):
+            return [f"mismatched {name} event for {fields.get('claim_id', 'campaign')}"]
+    return []
+
+
 def validate_campaign(report: dict[str, Any], project_root: Path, evidence: Path) -> list[str]:
     """Reconcile the selected registry rows, current inputs and captured producer bytes."""
     project_root = project_root.resolve()
@@ -359,16 +412,13 @@ def validate_campaign(report: dict[str, Any], project_root: Path, evidence: Path
         rows = report["claims"]
         if not mappings or [c["claim_id"] for c in mappings] != [r["claim_id"] for r in rows]:
             return ["report omits, repeats or reorders the selected registry claims"]
-        events = report["execution_log"]
-        if events[0].get("event") != "run_started" or events[0].get("claim_filter") != selected:
-            return ["claim selection differs from the original invocation"]
+        errors.extend(_validate_events(report, len(registry)))
         executed = report["run_mode"] == "executed"
-        finished = _finished_events(report)
-        expected_names = ["claim_execution_started", "claim_execution_finished"] if executed else ["claim_planned"]
-        actual = [(e.get("claim_id"), e["event"]) for e in events if e.get("phase") in ("claim", "planning")]
-        if actual != [(c["claim_id"], name) for c in mappings for name in expected_names]:
-            return ["claim events do not match the ordered invocation"]
-        for index, (mapping, row) in enumerate(zip(mappings, rows, strict=True)):
+        if executed:
+            total = report["duration_seconds"]
+            if type(total) not in (int, float) or not math.isfinite(total) or total < 0:
+                return ["invalid report duration"]
+        for mapping, row in zip(mappings, rows, strict=True):
             cid = mapping["claim_id"]
             command, procedure = reproduce._claim_command(mapping, root=project_root)
             expected = reproduce._base_claim_result(mapping)
@@ -380,27 +430,23 @@ def validate_campaign(report: dict[str, Any], project_root: Path, evidence: Path
             for key, value in expected.items():
                 if not _same(row.get(key), value):
                     errors.append(f"{cid} mismatched {key}")
-            # Never execute a command taken from a report. A campaign may have
-            # selected a different absolute candidate with FRANKEN_NODE_BIN.
+            # Never execute a command taken from a report.
+            if not isinstance(row.get("command"), str):
+                return [f"{cid} missing command"]
             argv = shlex.split(row["command"])
-            if "--bin" in command:
-                command = command[:-2]
-            binary = None
-            if (mapping["evidence_kind"] == "live_comparison" and len(argv) > 2
-                    and argv[-2] == "--bin" and Path(argv[-1]).is_absolute()):
-                binary = argv[-1]
-                argv = argv[:-2]
             if argv != command:
                 errors.append(f"{cid} command differs from mapped procedure")
             if not executed:
                 continue
-            event = finished[index]
-            for key, value in reproduce._finished_event(row).items():
-                if not _same(event.get(key), value):
-                    errors.append(f"{cid} completion event differs on {key}")
             elapsed = row["duration_seconds"]
-            if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0:
+            if (type(elapsed) not in (int, float) or not math.isfinite(elapsed)
+                    or not 0 <= elapsed <= total + 0.01):
                 errors.append(f"{cid} invalid elapsed time")
+            started = datetime.fromisoformat(row["started_at"])
+            finished = datetime.fromisoformat(row["finished_at"])
+            if (started.tzinfo is None or not datetime.fromisoformat(report["execution_log"][0]["timestamp"])
+                    <= started <= finished <= datetime.fromisoformat(report["timestamp"])):
+                errors.append(f"{cid} measurement falls outside the reported run")
             if row["execution_state"] == "skipped":
                 if (mapping["evidence_kind"] != "module_tests" or row["result_kind"] != "missing_evidence"
                         or row.get("detail") not in ("missing_sbh", "missing_rch", "disk_preflight_unavailable",
@@ -419,8 +465,6 @@ def validate_campaign(report: dict[str, Any], project_root: Path, evidence: Path
             payload = reproduce.read_output(raw)
             derived = reproduce.assess_output(mapping, payload, row["exit_code"],
                                                row["started_at"], row["finished_at"], project_root)
-            if binary and payload["host"]["franken_node_binary"] != binary:
-                errors.append(f"{cid} binary disagrees with invocation")
             for key, value in derived.items():
                 if not _same(row.get(key), value):
                     errors.append(f"{cid} producer output contradicts {key}")
@@ -487,7 +531,9 @@ def run_checks(
     })
 
     artifact_errors = []
-    if report and require_artifacts:
+    if report and not require_artifacts and report.get("run_mode") == "executed":
+        artifact_errors = ["executed reports require transcript and metrics validation"]
+    elif report and require_artifacts:
         artifact_errors = validate_evidence_artifacts(report, project_root=report_path.resolve().parent)
     checks.append({
         "name": "evidence_artifacts",
@@ -534,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="permit dry-run PLANNED reports",
     )
-    parser.add_argument("--no-artifacts", action="store_true", help="skip artifact validation")
+    parser.add_argument("--no-artifacts", action="store_true", help="only allowed for non-evidence planning")
     parser.add_argument("--no-workflow", action="store_true", help="skip workflow wiring validation")
     parser.add_argument("--json", action="store_true", help="emit JSON")
     args = parser.parse_args(argv)
@@ -562,7 +608,8 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"    - {entry}")
                 else:
                     print(f"    {detail}")
-        print(f"Verdict: {result['verdict']}")
+        print(f"Integrity verdict: {result['verdict']}")
+        print(f"Reproduction verdict: {result['reproduction_verdict']}")
 
     return 0 if result["verdict"] == "PASS" else 1
 

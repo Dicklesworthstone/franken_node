@@ -31,8 +31,8 @@ Every reproduction playbook MUST contain the following five sections
 
 - Use Markdown with clear numbered steps.
 - Every command must be copy-pasteable (no placeholders without default values).
-- All version numbers must be pinned, not floating (e.g., `rustc 1.82.0-nightly`
-  not `rustc nightly`).
+- Pin the Rust channel from `rust-toolchain.toml` and runtime versions
+  from the campaign in `docs/headline_claims.toml`.
 - Resource requirements must include minimum values (CPU cores, RAM, disk space).
 
 ## 3. Automation Requirements
@@ -48,7 +48,8 @@ It MUST:
 - Accept `--verbose` to print resolved command/status details for each claim.
 - Accept `--yes` to skip interactive confirmation prompts.
 - Produce structured JSON output when passed `--json`.
-- Be idempotent: re-running produces the same result.
+- Be idempotent for fixed measurement inputs. Write each execution into a
+  fresh `--output-dir` to preserve prior results.
 
 ### 3.2 Execution Phases
 
@@ -56,8 +57,8 @@ The automation script executes in ordered phases:
 
 1. **Environment Check**: Verify OS, toolchain versions, available resources.
    Emit ERP-003 if any version mismatches the pinned specification.
-2. **Fixture Acquisition**: Download or generate fixtures. Verify SHA-256
-   checksums. Emit ERP-004 on mismatch.
+2. Verify each fixture against the selected commit and record its SHA-256.
+   Emit ERP-004 on mismatch.
 3. **Test Execution**: Run each verification suite referenced by headline
    claims. Capture per-claim results.
 4. **Report Generation**: Assemble the reproduction report with environment
@@ -73,6 +74,8 @@ claim-specific branching inside `scripts/reproduce.py`. The mapping contract is:
 | `procedure_ref` | Public procedure or evidence-bundle path resolved before execution |
 | `harness_kind` | Adapter used to run the claim (`procedure`, `cargo_test`, `cargo_bench`, `cli`, `python`) |
 | `measurement_key` | Stable result field compared against `acceptance_threshold` |
+| `evidence_kind` | Producer scope used to decide whether the result can support a headline |
+| `inputs` | Tracked files resolved relative to the project root |
 
 The automation layer performs: `claim registry -> mapping fields -> harness adapter -> structured result`.
 
@@ -95,7 +98,9 @@ passing result.
 
 - If any phase fails, the script continues to subsequent phases but records
   the failure.
-- The overall verdict is FAIL if any headline claim fails its threshold.
+- In executed reports, ERROR takes precedence over FAIL, then INCOMPLETE
+  when any claim lacks current evidence. Only a fully passing selection
+  may return PASS. Release qualification requires the full selection.
 - All failures are logged with the relevant event code (ERP-001 through
   ERP-004).
 
@@ -107,9 +112,11 @@ Top-level fields:
 
 | Field | Meaning |
 |-------|---------|
-| `schema_version` | Stable report schema identifier |
+| `schema_version` | `erp-report.v3` for the current campaign |
+| `campaign` | Profile, revisions, tool versions and source digests |
+| `claim_filter` | One claim ID, or null for the full selection |
 | `run_mode` | `plan` for `--dry-run`, `executed` for real verification |
-| `verdict` | `PLANNED`, `PASS`, `FAIL`, or `ERROR` |
+| `verdict` | `PLANNED`, `PASS`, `INCOMPLETE`, `FAIL`, or `ERROR` |
 | `execution_log` | Ordered structured events describing plan resolution, claim execution, and report emission |
 
 Per-claim fields:
@@ -117,7 +124,8 @@ Per-claim fields:
 | Field | Meaning |
 |-------|---------|
 | `execution_state` | `planned`, `executed`, `skipped`, or `error` |
-| `result_kind` | `not_run`, `pass`, `fail`, or `error` |
+| `result_kind` | `not_run`, `pass`, `missing_evidence`, `fail`, or `error` |
+| `procedure_result` | Observed threshold outcome. Structural, historical and module checks alone cannot qualify a headline. |
 | `procedure_ref` | Resolved public procedure path |
 | `harness_kind` | Adapter used for this claim |
 | `measurement_key` | Stable metric key used for threshold comparison |
@@ -163,10 +171,11 @@ The environment fingerprint MUST capture:
 | `os` | `Linux 6.17.0-14-generic x86_64` |
 | `cpu` | `AMD EPYC 7R13 48-Core Processor` |
 | `memory_gb` | `64` |
-| `rust_version` | `rustc 1.82.0-nightly (abc1234 2026-02-15)` |
-| `node_version` | `v22.3.0` |
+| `rust_version` | `rustc 1.100.0-nightly (bba531001 2026-09-20)` |
+| `node_version` | `v26.15.0` |
+| `bun_version` | `1.4.5` |
 | `python_version` | `3.11.9` |
-| `cargo_version` | `cargo 1.82.0-nightly` |
+| `cargo_version` | `cargo 1.100.0-nightly (495c385d0 2026-09-16)` |
 
 ### 4.2 Supported Platforms
 
@@ -189,9 +198,9 @@ Every fixture file used in reproduction MUST have:
 
 ### 5.2 Fixture Generation Fallback
 
-If download is unavailable (e.g., network restrictions), the playbook provides
-generation scripts that produce byte-identical fixtures from deterministic
-seeds.
+The current campaign uses committed fixtures available offline in the
+checkout. Any future fixture downloaded separately requires a deterministic
+fallback that generates byte-identical files from documented seeds.
 
 ### 5.3 Checksum Verification
 
@@ -203,17 +212,10 @@ remaining claims.
 
 ### 6.1 Format
 
-The headline claims registry (`docs/headline_claims.toml`) uses TOML format:
-
-```toml
-[[claim]]
-claim_id = "HC-001"
-claim_text = "franken_node passes 100% of the Node.js compatibility test suite"
-verification_method = "test_suite"
-acceptance_threshold = "100% pass rate"
-test_reference = "tests/compatibility/"
-category = "compatibility"
-```
+The [headline claims registry](../headline_claims.toml) contains one
+`[campaign]` table and eight distinct `[[claim]]` tables. For example,
+HC-004 measures the boolean `overall_passed` against `overall_passed = true`.
+The registry binds this observation to a structural procedure.
 
 ### 6.2 Required Fields
 
@@ -227,6 +229,7 @@ In addition to the core descriptive fields, every claim entry MUST carry:
 - `procedure_ref` -- the public procedure or evidence-bundle path used by the harness
 - `harness_kind` -- the adapter that executes the claim
 - `measurement_key` -- the stable report field used for pass/fail comparison
+- `inputs` and `evidence_kind` determine checked files and claim scope
 
 These fields are what make claim-to-check mapping explicit rather than tribal
 knowledge.
@@ -261,9 +264,11 @@ checks:
 
 ### 7.2 Nightly Full Reproduction
 
-A nightly CI job runs the full reproduction flow (`scripts/reproduce.py`) and
-archives the resulting `reproduction_report.json`. Trend analysis compares
-against previous 30 days.
+The nightly /dsr job must run the full reproduction flow and archive
+`reproduction_report.json` with its raw outputs, transcript and metrics.
+Trend analysis compares the previous 30 days. The integrity gate can accept
+an honest FAIL or INCOMPLETE report. A release must separately require
+`reproduction_verdict = PASS` on all eight claims and independent evidence.
 
 ### 7.3 Release Gate
 

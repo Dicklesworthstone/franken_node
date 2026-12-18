@@ -105,7 +105,7 @@ class TestReproductionHelpers(unittest.TestCase):
             reproduce._evaluate_threshold("UNKNOWN", "verdict = PASS", "verdict")
 
     def test_invalid_producer_documents_fail_closed(self) -> None:
-        for raw in ('[]', '{"verdict":"PASS","verdict":"FAIL"}', '{"value":NaN}',
+        for raw in ('[]', '{"verdict":"PASS","verdict":"FAIL"}', '{"value":NaN}', '{"value":1e9999}',
                     '{"run_mode":"plan","verdict":"PASS"}', '{"execution_state":"skipped"}',
                     '{"verdict":"PASS","result_kind":"not_run"}'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
@@ -130,13 +130,13 @@ class TestReproductionHelpers(unittest.TestCase):
             root = Path(tmpdir).resolve()
             path = root / "data"
             path.write_bytes(b"fixture")
-            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
-            subprocess.run(["git", "add", "data"], cwd=root, check=True)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True, timeout=15)
+            subprocess.run(["git", "add", "data"], cwd=root, check=True, timeout=15)
             subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
-                            "commit", "-qm", "pin fixture"], cwd=root, check=True)
+                            "commit", "-qm", "pin fixture"], cwd=root, check=True, timeout=15)
             self.assertEqual(list(reproduce.input_hashes({"inputs": ["data"]}, root)), ["data"])
             path.write_bytes(b"altered")
-            subprocess.run(["git", "add", "data"], cwd=root, check=True)
+            subprocess.run(["git", "add", "data"], cwd=root, check=True, timeout=15)
             (root / "link").symlink_to(path)
             (root / "untracked").write_bytes(b"fixture")
             for name in ("data", "untracked", "link", "../data", str(path)):
@@ -399,6 +399,19 @@ class TestReproductionCliE2E(unittest.TestCase):
         self.assertEqual(human.returncode, 1)
         self.assertIn("unknown claim id", human.stderr)
         self.assertNotIn("Traceback", human.stderr)
+
+    def test_real_timeout_never_emits_a_measurement(self) -> None:
+        self.procedure_path.write_text('import time\ntime.sleep(10)\nprint(\'{"verdict":"PASS"}\')\n')
+        _write_claims(self.claims_path, "scripts/check_claim.py")
+        result = _run_reproduce_cli(self.root, "--json", "--timeout-seconds", "1")
+        self.assertEqual(result.returncode, 1)
+        report = _load_cli_json(result)
+        self.assertEqual(report["verdict"], "ERROR")
+        claim = report["claims"][0]
+        self.assertIn("timed out", claim["detail"])
+        self.assertNotIn("measured_value", claim)
+        self.assertNotIn("exit_code", claim)
+        self.assertEqual(report["execution_log"][-2]["result_kind"], "error")
 
     def test_cli_roots_are_isolated_and_write_once(self) -> None:
         _write_python_procedure(self.procedure_path, {"verdict": "PASS"})

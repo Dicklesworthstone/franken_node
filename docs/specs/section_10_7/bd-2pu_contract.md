@@ -35,8 +35,11 @@ A comprehensive written guide (`docs/reproduction_playbook.md`) covering:
 A single entry point (`scripts/reproduce.py`) that automates the entire
 playbook:
 
-- Installs dependencies (with user confirmation via `--yes` flag).
-- Downloads or generates fixtures.
+- Requires a prepared environment for the current campaign. Dependency
+  installation with explicit confirmation remains a separate requirement.
+- Resolves the fixtures supplied by the selected Git revision and checks
+  their committed bytes before use. Generated inputs require a reproducible
+  generator and checksums before admission.
 - Runs all verification suites.
 - Collects results into a structured reproduction report.
 - Supports `--skip-install` for pre-configured environments.
@@ -59,6 +62,8 @@ claim with:
 | `procedure_ref` | Public procedure or evidence-bundle path the harness resolves before execution |
 | `harness_kind` | Adapter used to execute the claim (`procedure`, `cargo_test`, `cargo_bench`, `cli`, or `python`) |
 | `measurement_key` | Stable result field compared against `acceptance_threshold` |
+| `evidence_kind` | Scope of the producer, including structural, recorded corpus, module tests or live comparison |
+| `inputs` | Required project-relative files whose bytes must match the committed tree |
 
 The registry is the authoritative dispatch table for external reproduction.
 The automation layer must resolve a claim through these mapping fields instead
@@ -71,11 +76,13 @@ The automation script produces a structured JSON report
 
 | Field | Description |
 |-------|-------------|
-| `schema_version` | Report schema identifier for downstream automation |
+| `schema_version` | `erp-report.v3` for current campaigns |
+| `campaign` | Product and engine revisions, profile, Node and Bun pins and source digests |
+| `claim_filter` | Selected claim ID, or null for all eight |
 | `run_mode` | `plan` for `--dry-run`, `executed` for real verification |
 | `environment` | OS, CPU, memory, toolchain versions |
 | `claims` | Per-claim results including mapping metadata, execution state, measurement, and artifact refs |
-| `verdict` | Overall `PLANNED`, `PASS`, `FAIL`, or `ERROR` |
+| `verdict` | Overall `PLANNED`, `PASS`, `INCOMPLETE`, `FAIL`, or `ERROR` |
 | `timestamp` | ISO-8601 UTC timestamp |
 | `duration_seconds` | Total wall-clock duration |
 | `execution_log` | Ordered structured events for plan resolution, claim execution, and report completion |
@@ -83,7 +90,8 @@ The automation script produces a structured JSON report
 Per-claim results must carry:
 
 - `execution_state` — `planned`, `executed`, `skipped`, or `error`
-- `result_kind` — `not_run`, `pass`, `fail`, or `error`
+- `result_kind` — `not_run`, `pass`, `missing_evidence`, `fail`, or `error`
+- `procedure_result` — observed procedure threshold outcome when available
 - `procedure_ref`, `harness_kind`, and `measurement_key`
 - `command`, `resolved_procedure_ref`, and `detail`
 - `measured_value` only when execution actually occurred
@@ -94,6 +102,13 @@ Per-claim results must carry:
 - `verdict` MUST be `PLANNED`
 - each claim MUST emit `execution_state = planned` and `result_kind = not_run`
 - an unexecuted claim MUST NOT be rendered as `PASS`
+
+The integrity gate reads captured producer bytes and recomputes the typed
+outcome, checks the ordered transcript and reconciles the metrics digest.
+Its `integrity_only` verdict is distinct from `reproduction_verdict`.
+Structural, historical and module-level passes alone yield
+`missing_evidence`. A successful migration document inspection must
+never qualify data integrity. Retain earlier reports as historical records.
 
 ## Event Codes
 

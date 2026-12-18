@@ -296,6 +296,45 @@ class TestEvidenceArtifacts(unittest.TestCase):
 
 
 class TestRunChecks(unittest.TestCase):
+    def test_real_plan_never_carries_results_or_counts_as_execution(self) -> None:
+        plan = gate.reproduce.run_reproduction(dry_run=True)
+        self.assertEqual(len(plan["claims"]), 8)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "plan.json"
+            _write_json(path, plan)
+            self.assertEqual(gate.run_checks(report_path=path)["verdict"], "FAIL")
+            allowed = gate.run_checks(report_path=path, allow_planned=True)
+            self.assertEqual(allowed["verdict"], "PASS", allowed)
+            self.assertEqual(allowed["reproduction_verdict"], "PLANNED")
+            for field, value in (("measured_value", True), ("exit_code", 0), ("stdout_sha256", "0" * 64)):
+                with self.subTest(field=field):
+                    changed = json.loads(json.dumps(plan))
+                    changed["claims"][0][field] = value
+                    _write_json(path, changed)
+                    self.assertEqual(gate.run_checks(report_path=path, allow_planned=True)["verdict"], "FAIL")
+
+    def test_executed_report_cannot_skip_companions_or_forge_summary_and_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "observed"
+            report = gate.reproduce.run_reproduction(claim_filter="HC-004", output_dir=root)
+            result = gate.run_checks(report_path=root / "reproduction_report.json", require_artifacts=False)
+            self.assertEqual(result["verdict"], "FAIL")
+            for index, key, value in ((-1, "passed_count", 1), (-2, "exit_code", False),
+                                      (0, "claim_filter", None), (1, "claim_count", 1),
+                                      (-3, "measurement_key", "verdict"), (-3, "timestamp", "no timestamp")):
+                with self.subTest(key=key):
+                    changed = json.loads(json.dumps(report))
+                    changed["execution_log"][index][key] = value
+                    # Recompute the digest and both companions so a comparison
+                    # against those files alone would accept the edited report.
+                    destination = Path(tmpdir) / key
+                    destination.mkdir()
+                    gate.reproduce._write_evidence_artifacts(changed, destination)
+                    _write_json(destination / "reproduction_report.json", changed)
+                    self.assertEqual(gate.validate_evidence_artifacts(changed, project_root=destination), [])
+                    check = gate.run_checks(report_path=destination / "reproduction_report.json")
+                    self.assertEqual(check["verdict"], "FAIL", check)
+
     def test_run_checks_passes_with_valid_report_and_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "evidence"
@@ -333,6 +372,14 @@ class TestRunChecks(unittest.TestCase):
             self.assertEqual(gate.validate_report_honesty(report), [])
             errors = gate.validate_campaign(report, gate.ROOT, root)
             self.assertTrue(any("contradicts result_kind" in e for e in errors), errors)
+            altered = root.parent / "altered"
+            output = Path("artifacts/tnr/HC-004.json")
+            gate.reproduce._write_evidence_artifacts(report, altered)
+            (altered / output).write_bytes((root / output).read_bytes())
+            _write_json(altered / "reproduction_report.json", report)
+            self.assertEqual(gate.validate_evidence_artifacts(report, project_root=altered), [])
+            check = gate.run_checks(report_path=altered / "reproduction_report.json")
+            self.assertEqual(check["verdict"], "FAIL", check)
 
     def test_missing_and_modified_producer_bytes_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
