@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """External reproduction automation script for franken_node.
 
-Automates the full reproduction playbook: environment check, fixture
-acquisition, test execution, and report generation. The script is
-idempotent and can be re-run safely.
+Run registered procedures against locally pinned inputs. Inspection is
+idempotent. Use a new --output-dir for each evidence-bearing invocation.
 
 Usage:
-    python3 scripts/reproduce.py                    # full run
+    python3 scripts/reproduce.py --output-dir run-1 # full run
     python3 scripts/reproduce.py --skip-install     # skip dependency install
     python3 scripts/reproduce.py --dry-run          # list steps only
     python3 scripts/reproduce.py --verbose          # print detailed claim status
@@ -19,13 +18,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,14 +39,15 @@ ROOT = Path(__file__).resolve().parent.parent
 CLAIMS_PATH = ROOT / "docs" / "headline_claims.toml"
 PLAYBOOK_PATH = ROOT / "docs" / "reproduction_playbook.md"
 REPORT_PATH = ROOT / "reproduction_report.json"
-SCHEMA_VERSION = "erp-report.v2"
+SCHEMA_VERSION = "erp-report.v3"
 ARTIFACT_DIR_REL = Path("artifacts") / "tnr"
 TRANSCRIPT_FILENAME = "reproduction_transcript.jsonl"
 METRICS_FILENAME = "reproduction_metrics_snapshot.json"
 DEFAULT_TIMEOUT_SECONDS = 300
 SUPPORTED_HARNESS_KINDS = {"python"}
-EMPTY_CLAIMS: list[dict[str, Any]] = []
 BOOLEAN_THRESHOLD_VALUES = {"true": True, "false": False}
+EVIDENCE_KINDS = {"recorded_corpus", "structural", "live_comparison", "module_tests"}
+PUBLIC_IDS = {f"HC-{i:03d}" for i in range(1, 9)}
 
 
 def _utc_now_iso() -> str:
@@ -58,8 +61,66 @@ def _display_path(path: Path) -> str:
         return str(path)
 
 
-def _artifact_dir() -> Path:
-    return ROOT / ARTIFACT_DIR_REL
+def _sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _revision(root: Path) -> str | None:
+    if not (root / ".git").exists():
+        return None
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, timeout=10,
+    )
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _local_file(ref: str, root: Path) -> Path:
+    if not isinstance(ref, str) or not ref.strip() or Path(ref).is_absolute():
+        raise ValueError(f"expected a project-relative file: {ref!r}")
+    path = root / ref
+    if ".." in Path(ref).parts or path.resolve() != path or not path.is_file():
+        raise ValueError(f"missing or redirected input: {ref}")
+    return path
+
+
+def input_hashes(claim: dict[str, Any], root: Path) -> dict[str, str]:
+    """Compare local bytes to the committed Git blobs, independent of the index."""
+    refs = claim.get("inputs", [])
+    if not isinstance(refs, list) or not all(isinstance(s, str) for s in refs):
+        raise ValueError("inputs must be a list of relative paths")
+    if not refs:
+        if claim.get("evidence_kind"):
+            raise ValueError("missing required inputs")
+        return {}
+    if len(set(refs)) != len(refs):
+        raise ValueError("duplicate input")
+    paths = [_local_file(ref, root) for ref in refs]
+    tree = subprocess.run(
+        ["git", "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", *refs],
+        cwd=root, capture_output=True, check=True, timeout=15,
+    ).stdout
+    blobs = {}
+    for entry in tree.split(b"\0"):
+        if entry:
+            meta, name = entry.split(b"\t", 1)
+            mode, kind, oid = meta.split()
+            if kind == b"blob" and mode in (b"100644", b"100755"):
+                blobs[os.fsdecode(name)] = oid.decode()
+    hashes = {}
+    for ref, path in zip(refs, paths, strict=True):
+        oid = blobs.get(ref)
+        if not oid:
+            raise ValueError(f"untracked input: {ref}")
+        data = path.read_bytes()
+        header = f"blob {len(data)}\0".encode()
+        git_hash = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
+        git_hash.update(header)
+        git_hash.update(data)
+        if git_hash.hexdigest() != oid:
+            raise ValueError(f"ERP-004 input differs from HEAD: {ref}")
+        hashes[ref] = hashlib.sha256(data).hexdigest()
+    return hashes
 
 
 def _report_digest(report: dict[str, Any]) -> str:
@@ -78,7 +139,7 @@ def _report_digest(report: dict[str, Any]) -> str:
 
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
+    with path.open("x", encoding="utf-8") as handle:
         for row in rows:
             handle.write(json.dumps(row, sort_keys=True) + "\n")
 
@@ -109,6 +170,7 @@ def _build_metrics_snapshot(
         "passed_count": report.get("passed_count", 0),
         "failed_count": report.get("failed_count", 0),
         "error_count": report.get("error_count", 0),
+        "missing_evidence_count": report.get("missing_evidence_count", 0),
         "duration_seconds": report.get("duration_seconds", 0),
         "claim_result_counts": result_counts,
         "claim_category_counts": category_counts,
@@ -117,11 +179,11 @@ def _build_metrics_snapshot(
     }
 
 
-def _write_evidence_artifacts(report: dict[str, Any]) -> dict[str, str]:
+def _write_evidence_artifacts(report: dict[str, Any], destination: Path) -> dict[str, str]:
     if report.get("run_mode") != "executed":
         return {}
 
-    artifact_dir = _artifact_dir()
+    artifact_dir = destination / ARTIFACT_DIR_REL
     transcript_path = artifact_dir / TRANSCRIPT_FILENAME
     metrics_path = artifact_dir / METRICS_FILENAME
     transcript_rows = [
@@ -141,14 +203,12 @@ def _write_evidence_artifacts(report: dict[str, Any]) -> dict[str, str]:
         report,
         report_digest_sha256=report_digest_sha256,
     )
-    metrics_path.write_text(
-        json.dumps(metrics, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    with metrics_path.open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(metrics, indent=2, sort_keys=True) + "\n")
 
     return {
-        "transcript_jsonl": _display_path(transcript_path),
-        "metrics_json": _display_path(metrics_path),
+        "transcript_jsonl": str(transcript_path.relative_to(destination)),
+        "metrics_json": str(metrics_path.relative_to(destination)),
     }
 
 
@@ -173,37 +233,32 @@ def _append_execution_log(
 
 
 def _parse_claims_toml(path: Path) -> list[dict[str, Any]]:
-    """Load [[claim]] entries from TOML with a minimal fallback parser."""
+    """Read typed TOML. Malformed or duplicate entries must never disappear."""
     if not path.is_file():
-        return list(EMPTY_CLAIMS)
-    try:
-        import tomllib
-    except ImportError:
-        tomllib = None  # type: ignore[assignment]
-
-    if tomllib is not None:
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
-        claims = data.get("claim", [])
-        if isinstance(claims, list):
-            return [claim for claim in claims if isinstance(claim, dict)]
-
-    text = path.read_text(encoding="utf-8")
-    claims: list[dict[str, Any]] = []
-    current: dict[str, str] = {}
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped == "[[claim]]":
-            if current:
-                claims.append(current)
-            current = {}
-        elif "=" in stripped and not stripped.startswith("#"):
-            key, _, val = stripped.partition("=")
-            key = key.strip()
-            val = val.strip().strip('"')
-            current[key] = val
-    if current:
-        claims.append(current)
+        return []
+    with path.open("rb") as handle:
+        data = tomllib.load(handle)
+    claims = data.get("claim")
+    if not isinstance(claims, list) or not claims or not all(isinstance(c, dict) for c in claims):
+        raise ValueError("expected nonempty [[claim]] array")
+    ids = [c.get("claim_id") for c in claims]
+    if any(not isinstance(i, str) or not re.fullmatch(r"HC-\d{3}", i) for i in ids):
+        raise ValueError("invalid claim id")
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate claim id")
+    if "campaign" in data:
+        campaign = data["campaign"]
+        if not isinstance(campaign, dict) or set(ids) != PUBLIC_IDS:
+            raise ValueError("campaign requires all eight distinct public claims")
+        if campaign.get("profile") not in ("strict", "balanced", "legacy-risky"):
+            raise ValueError("invalid campaign profile")
+        for key, prefix in (("node_version", "v"), ("bun_version", "")):
+            if not re.fullmatch(prefix + r"\d+\.\d+\.\d+", str(campaign.get(key, ""))):
+                raise ValueError(f"missing campaign pin: {key}")
+        for claim in claims:
+            if claim.get("evidence_kind") not in EVIDENCE_KINDS:
+                raise ValueError(f"invalid evidence kind for {claim['claim_id']}")
+            claim["campaign"] = campaign
     return claims
 
 
@@ -257,13 +312,6 @@ def _stringify_scalar(value: Any) -> str:
     return str(value)
 
 
-def _resolve_path(ref: str) -> Path:
-    path = Path(ref)
-    if not path.is_absolute():
-        path = ROOT / path
-    return path.resolve()
-
-
 def _base_claim_result(claim: dict[str, Any]) -> dict[str, Any]:
     return {
         "claim_id": claim.get("claim_id", "unknown"),
@@ -275,27 +323,66 @@ def _base_claim_result(claim: dict[str, Any]) -> dict[str, Any]:
         "procedure_ref": claim.get("procedure_ref", ""),
         "harness_kind": claim.get("harness_kind", ""),
         "measurement_key": claim.get("measurement_key", ""),
+        "evidence_kind": claim.get("evidence_kind", "measurement"),
+        "profile": claim.get("campaign", {}).get("profile", "unspecified"),
     }
 
 
-def _claim_command(claim: dict[str, Any]) -> tuple[list[str], Path]:
-    procedure_ref = str(claim.get("procedure_ref", "")).strip()
-    harness_kind = str(claim.get("harness_kind", "")).strip()
+def _claim_command(claim: dict[str, Any], *, root: Path | None = None) -> tuple[list[str], Path]:
+    root = root or ROOT
+    procedure_ref = claim.get("procedure_ref")
+    harness_kind = claim.get("harness_kind")
     missing = [
         field
-        for field in ("procedure_ref", "harness_kind", "measurement_key")
-        if not str(claim.get(field, "")).strip()
+        for field in ("procedure_ref", "harness_kind", "measurement_key", "acceptance_threshold",
+                      "claim_text", "test_reference", "verification_method", "category")
+        if not isinstance(claim.get(field), str) or not claim[field].strip()
     ]
     if missing:
         raise ValueError(f"missing mapping fields: {', '.join(missing)}")
     if harness_kind not in SUPPORTED_HARNESS_KINDS:
         raise ValueError(f"unsupported harness kind: {harness_kind}")
-    resolved = _resolve_path(procedure_ref)
-    if not resolved.is_file():
-        raise ValueError(f"procedure not found: {procedure_ref}")
-    if harness_kind == "python":
-        return [sys.executable, str(resolved), "--json"], resolved
-    raise ValueError(f"unsupported harness kind: {harness_kind}")
+    resolved = _local_file(procedure_ref, root)
+    if resolved.suffix != ".py" or claim["test_reference"] != procedure_ref:
+        raise ValueError("procedure and test reference disagree")
+    key = claim["measurement_key"]
+    _parse_threshold(claim["acceptance_threshold"], key)
+    kind = claim.get("evidence_kind")
+    command = [sys.executable, str(resolved), "--json"]
+    if kind is not None:
+        if kind not in EVIDENCE_KINDS or "campaign" not in claim:
+            raise ValueError("invalid or unpinned evidence kind")
+        if key not in {"verdict", "overall_passed"} or claim["acceptance_threshold"] != (
+            "overall_passed = true" if key == "overall_passed" else "verdict = PASS"
+        ):
+            raise ValueError("invalid campaign measurement or threshold")
+        if kind == "live_comparison":
+            command.extend(["--require-bun", "--policy", claim["campaign"]["profile"]])
+            if candidate := os.environ.get("FRANKEN_NODE_BIN"):
+                command.extend(["--bin", str(Path(candidate).resolve())])
+    return command, resolved
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate key in JSON")
+    return data
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON number {value}")
+
+
+def read_output(raw: bytes | str) -> dict[str, Any]:
+    value = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_invalid_constant)
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    if value.get("run_mode", "executed") != "executed" or value.get("execution_state", "executed") != "executed":
+        raise ValueError("procedure did not execute")
+    if value.get("result_kind") in ("not_run", "error", "skipped", "planned") or value.get("verdict") == "PLANNED":
+        raise ValueError("procedure did not supply execution evidence")
+    return value
 
 
 def _format_command(command: list[str]) -> str:
@@ -321,24 +408,29 @@ def _coerce_threshold_value(raw: str) -> Any:
     return token
 
 
-def _evaluate_threshold(
-    measured_value: Any,
-    threshold: str,
-    measurement_key: str,
-) -> bool:
-    for operator in ("<=", ">=", "==", "=", "<", ">"):
-        if operator in threshold:
-            lhs, rhs = threshold.split(operator, 1)
-            lhs = lhs.strip()
-            rhs_value = _coerce_threshold_value(rhs)
-            if lhs and lhs != measurement_key:
-                raise ValueError(
-                    f"threshold references '{lhs}' but measurement_key is '{measurement_key}'"
-                )
-            break
-    else:
-        operator = "=="
-        rhs_value = _coerce_threshold_value(threshold)
+def _parse_threshold(threshold: str, measurement_key: str) -> tuple[str, Any]:
+    match = re.fullmatch(r"([\w.]+)\s*(<=|>=|==|=|<|>)\s*([^\s=<>]+)", threshold.strip())
+    if not match or match[1] != measurement_key:
+        raise ValueError(f"invalid threshold for {measurement_key!r}")
+    rhs = _coerce_threshold_value(match[3])
+    if isinstance(rhs, float) and not math.isfinite(rhs):
+        raise ValueError("nonfinite threshold")
+    if match[2] not in ("=", "==") and type(rhs) not in (int, float):
+        raise ValueError("ordered comparison requires a numeric threshold")
+    return match[2], rhs
+
+
+def _evaluate_threshold(measured_value: Any, threshold: str, measurement_key: str) -> bool:
+    operator, rhs_value = _parse_threshold(threshold, measurement_key)
+    numeric = type(rhs_value) in (int, float)
+    if (numeric and type(measured_value) not in (int, float)) or (
+        not numeric and type(measured_value) is not type(rhs_value)
+    ):
+        raise ValueError(f"wrong measurement type for {measurement_key}")
+    if isinstance(measured_value, float) and not math.isfinite(measured_value):
+        raise ValueError("nonfinite measurement")
+    if measurement_key == "verdict" and measured_value not in ("PASS", "FAIL"):
+        raise ValueError(f"unsupported procedure verdict {measured_value!r}")
 
     if operator == "=":
         operator = "=="
@@ -360,7 +452,7 @@ def dry_run_steps(claims: list[dict[str, Any]]) -> list[str]:
     """Return the list of steps that would be executed."""
     steps = [
         "1. Environment check: verify OS, toolchain versions, resources",
-        "2. Fixture acquisition: download/generate fixtures, verify checksums",
+        "2. Verify tracked local fixtures against HEAD and record SHA-256",
     ]
     for i, claim in enumerate(claims, start=3):
         cid = claim.get("claim_id", "unknown")
@@ -379,18 +471,134 @@ def _planned_claim(claim: dict[str, Any]) -> dict[str, Any]:
     result["result_kind"] = "not_run"
     try:
         command, resolved = _claim_command(claim)
+        result["procedure_sha256"] = _sha256(resolved)
+        result["inputs_sha256"] = input_hashes(claim, ROOT)
         result["command"] = _format_command(command)
         result["resolved_procedure_ref"] = _display_path(resolved)
         result["detail"] = "claim mapped successfully; execution not requested"
-    except ValueError as exc:
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
         result["detail"] = f"mapping unresolved: {exc}"
     return result
+
+
+def _module_blocker() -> str | None:
+    """The module checkers themselves start RCH Cargo jobs."""
+    for tool in ("sbh", "rch"):
+        if not shutil.which(tool):
+            return f"missing_{tool}"
+    try:
+        disk = subprocess.run(
+            ["sbh", "check", "--need", "20G", "--json"], cwd=ROOT, timeout=15, capture_output=True,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "disk_preflight_unavailable"
+    return "disk_preflight_refused" if disk.returncode else None
+
+
+def _comparison(
+    payload: dict[str, Any], campaign: dict[str, str], started: str, finished: str, root: Path,
+) -> dict[str, Any]:
+    """Recompute the live comparison from its complete, unrounded samples."""
+    from scripts import bench_runtime_vs_node as bench
+
+    host = payload.get("host")
+    workloads = payload.get("workloads")
+    if (payload.get("schema_version") != bench.SCHEMA_VERSION
+            or payload.get("policy") != campaign["profile"]
+            or payload.get("ratio_ceiling") != bench.RATIO_CEILING
+            or payload.get("active_runtimes") != ["node", "franken-node", "bun"]
+            or not isinstance(host, dict) or not isinstance(workloads, dict)
+            or workloads.keys() != bench.WORKLOADS.keys()):
+        raise ValueError("incomplete or incompatible live comparison")
+    generated = datetime.fromisoformat(str(payload.get("generated_at_utc")))
+    if not datetime.fromisoformat(started).replace(microsecond=0) <= generated <= datetime.fromisoformat(finished):
+        raise ValueError("benchmark predates or follows this attempt")
+    pins = {k: host.get(k) for k in (
+        "franken_node_sha256", "node_sha256", "bun_sha256", "node_version", "bun_version",
+        "franken_node_version", "franken_node_commit", "franken_engine_commit",
+    )}
+    hashes = [pins[k] for k in pins if k.endswith("_sha256")]
+    if any(not re.fullmatch(r"sha256:[a-f0-9]{64}", str(h)) for h in hashes) or len(set(hashes)) != 3:
+        raise ValueError("missing or duplicate runtime hashes")
+    mismatches = [k for k in ("node_version", "bun_version") if pins[k] != campaign[k]]
+    for key, path in (("franken_node_commit", root), ("franken_engine_commit", root.parent / "franken_engine")):
+        if not pins[key] or pins[key] != _revision(path):
+            mismatches.append(key)
+    verdicts = {}
+    for name, row in workloads.items():
+        if not isinstance(row, dict):
+            raise ValueError(f"invalid workload {name}")
+        if row.get("verdict") == "INVALID":
+            verdicts[name] = "INVALID"
+            continue
+        if (row.get("interleave_mode") != "randomized_triad"
+                or row.get("runs") != 10 or row.get("warmup") != 1):
+            raise ValueError(f"unexpected measurement schedule for {name}")
+        samples = [row.get(f"{runtime}_samples_ms") for runtime in ("franken", "node", "bun")]
+        for series in samples:
+            if not isinstance(series, list) or len(series) != row["runs"] or not all(
+                type(v) in (float, int) and math.isfinite(v) and v > 0 for v in series
+            ):
+                raise ValueError(f"invalid samples for {name}")
+        interval = bench.bootstrap_ratio_ci(samples[0], samples[1])
+        verdicts[name] = bench.workload_verdict(interval[1])
+        if row.get("ratio_ci95") != list(interval) or row.get("verdict") != verdicts[name]:
+            raise ValueError(f"workload verdict or interval mismatch for {name}")
+    if payload["verdict"] != bench.overall_verdict(list(verdicts.values())):
+        raise ValueError("benchmark verdict does not match workloads")
+    return {"runtime_pins": pins, "pin_mismatches": mismatches, "workload_verdicts": verdicts}
+
+
+def assess_output(
+    claim: dict[str, Any], payload: dict[str, Any], exit_code: int,
+    started: str, finished: str, root: Path,
+) -> dict[str, Any]:
+    """Separate producer success from evidence for the headline claim."""
+    key = claim["measurement_key"]
+    value = _extract_measurement(payload, key)
+    passed = _evaluate_threshold(value, claim["acceptance_threshold"], key)
+    fields = {"measured_value": value, "procedure_result": "pass" if passed else "fail"}
+    if type(exit_code) is not int or exit_code != (0 if passed else 1):
+        raise ValueError("procedure exited non-zero despite meeting the declared threshold"
+                         if passed else "procedure exit contradicts its failed threshold")
+    kind = claim.get("evidence_kind")
+    if kind == "live_comparison":
+        if payload.get("claim_id") != claim["claim_id"]:
+            raise ValueError("benchmark identifies another claim")
+        fields.update(_comparison(payload, claim["campaign"], started, finished, root))
+    elif kind is not None:
+        checks = payload.get("checks")
+        if not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks):
+            raise ValueError("procedure did not report its checks")
+        if key == "overall_passed":
+            if not all(type(c.get("passed")) is bool for c in checks):
+                raise ValueError("missing typed pathway checks")
+            count = sum(c["passed"] for c in checks)
+            if (payload.get("total_checks") != len(checks) or payload.get("passed") != count
+                    or payload.get("failed") != len(checks) - count or passed != (count == len(checks))):
+                raise ValueError("pathway summary contradicts individual checks")
+        fields["checks_observed"] = len(checks)
+    if not passed:
+        return dict(fields, result_kind="fail", detail="procedure executed but did not meet threshold")
+    if kind in {"structural", "recorded_corpus", "module_tests"}:
+        return dict(fields, result_kind="missing_evidence",
+                    detail=f"{kind} procedure passed, current headline measurement missing")
+    if fields.get("pin_mismatches"):
+        return dict(fields, result_kind="missing_evidence", detail="runtime pins differ from the campaign")
+    return dict(fields, result_kind="pass", detail="procedure executed successfully and met threshold")
+
+
+def _finished_event(result: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in result.items() if k not in (
+        "claim_text", "test_reference", "category", "verification_method",
+    )}
 
 
 def verify_claim(
     claim: dict[str, Any],
     *,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    destination: Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Execute the configured verification procedure for a single claim."""
     result = _base_claim_result(claim)
@@ -408,143 +616,67 @@ def verify_claim(
         measurement_key=result["measurement_key"],
     )
 
+    start = time.monotonic()
+    result["started_at"] = _utc_now_iso()
     try:
         command, resolved = _claim_command(claim)
         result["command"] = _format_command(command)
         result["resolved_procedure_ref"] = _display_path(resolved)
-    except ValueError as exc:
-        result["detail"] = str(exc)
-        _append_execution_log(
-            events,
-            "claim",
-            "claim_execution_finished",
-            detail=result["detail"],
-            claim_id=claim_id,
-            execution_state=result["execution_state"],
-            result_kind=result["result_kind"],
-        )
-        return result, events
-
-    start = time.monotonic()
-    try:
+        result["procedure_sha256"] = _sha256(resolved)
+        result["inputs_sha256"] = input_hashes(claim, ROOT)
+        if claim.get("evidence_kind") == "module_tests" and (reason := _module_blocker()):
+            result.update(execution_state="skipped", result_kind="missing_evidence", detail=reason)
+            return result, events
         completed = subprocess.run(
             command,
             capture_output=True,
-            text=True,
             timeout=timeout_seconds,
             cwd=str(ROOT),
         )
+        result["finished_at"] = _utc_now_iso()
+        result["exit_code"] = completed.returncode
+        result["execution_state"] = "executed"
+        result["stdout_sha256"] = hashlib.sha256(completed.stdout).hexdigest()
+        result["stderr_sha256"] = hashlib.sha256(completed.stderr).hexdigest()
+        if destination is not None:
+            output = destination / ARTIFACT_DIR_REL / f"{claim_id}.json"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with output.open("xb") as handle:
+                handle.write(completed.stdout)
+        if result["procedure_sha256"] != _sha256(resolved) or result["inputs_sha256"] != input_hashes(claim, ROOT):
+            raise ValueError("procedure or inputs changed during execution")
+        payload = read_output(completed.stdout)
+        result.update(assess_output(
+            claim, payload, completed.returncode, result["started_at"], result["finished_at"], ROOT,
+        ))
     except subprocess.TimeoutExpired:
         result["detail"] = f"procedure timed out after {timeout_seconds}s"
-        result["duration_seconds"] = round(time.monotonic() - start, 2)
-        _append_execution_log(
-            events,
-            "claim",
-            "claim_execution_finished",
-            detail=result["detail"],
-            claim_id=claim_id,
-            command=result.get("command"),
-            resolved_procedure_ref=result.get("resolved_procedure_ref"),
-            execution_state=result["execution_state"],
-            result_kind=result["result_kind"],
-            duration_seconds=result["duration_seconds"],
-        )
-        return result, events
-    except OSError as exc:
-        result["detail"] = f"procedure launch failed: {exc}"
-        result["duration_seconds"] = round(time.monotonic() - start, 2)
-        _append_execution_log(
-            events,
-            "claim",
-            "claim_execution_finished",
-            detail=result["detail"],
-            claim_id=claim_id,
-            command=result.get("command"),
-            resolved_procedure_ref=result.get("resolved_procedure_ref"),
-            execution_state=result["execution_state"],
-            result_kind=result["result_kind"],
-            duration_seconds=result["duration_seconds"],
-        )
-        return result, events
-
-    result["duration_seconds"] = round(time.monotonic() - start, 2)
-    result["exit_code"] = completed.returncode
-    stdout = completed.stdout.strip()
-    stderr = completed.stderr.strip()
-    if stderr:
-        result["stderr"] = stderr
-
-    try:
-        payload = json.loads(stdout)
-    except json.JSONDecodeError as exc:
-        result["detail"] = f"procedure output was not valid JSON: {exc}"
-        _append_execution_log(
-            events,
-            "claim",
-            "claim_execution_finished",
-            detail=result["detail"],
-            claim_id=claim_id,
-            command=result.get("command"),
-            resolved_procedure_ref=result.get("resolved_procedure_ref"),
-            execution_state=result["execution_state"],
-            result_kind=result["result_kind"],
-            duration_seconds=result["duration_seconds"],
-            exit_code=result["exit_code"],
-        )
-        return result, events
-
-    measurement_key = str(claim.get("measurement_key", "")).strip()
-    try:
-        measured_value = _extract_measurement(payload, measurement_key)
-        result["measured_value"] = measured_value
-        passed = _evaluate_threshold(
-            measured_value,
-            str(claim.get("acceptance_threshold", "")).strip(),
-            measurement_key,
-        )
-    except ValueError as exc:
+    except (OSError, ValueError, TypeError, OverflowError, subprocess.SubprocessError) as exc:
         result["detail"] = str(exc)
-        _append_execution_log(
-            events,
-            "claim",
-            "claim_execution_finished",
-            detail=result["detail"],
-            claim_id=claim_id,
-            command=result.get("command"),
-            resolved_procedure_ref=result.get("resolved_procedure_ref"),
-            execution_state=result["execution_state"],
-            result_kind=result["result_kind"],
-            duration_seconds=result["duration_seconds"],
-            exit_code=result["exit_code"],
-        )
-        return result, events
-
-    result["execution_state"] = "executed"
-    if completed.returncode == 0 and passed:
-        result["result_kind"] = "pass"
-        result["detail"] = "procedure executed successfully and met threshold"
-    elif not passed:
-        result["result_kind"] = "fail"
-        result["detail"] = "procedure executed but did not meet threshold"
-    else:
-        result["detail"] = (
-            "procedure exited non-zero despite meeting the declared threshold"
-        )
-    _append_execution_log(
-        events,
-        "claim",
-        "claim_execution_finished",
-        detail=result["detail"],
-        claim_id=claim_id,
-        command=result.get("command"),
-        resolved_procedure_ref=result.get("resolved_procedure_ref"),
-        execution_state=result["execution_state"],
-        result_kind=result["result_kind"],
-        duration_seconds=result["duration_seconds"],
-        exit_code=result["exit_code"],
-        measured_value=result.get("measured_value"),
-    )
+    finally:
+        result.setdefault("finished_at", _utc_now_iso())
+        result["duration_seconds"] = round(time.monotonic() - start, 6)
+        _append_execution_log(events, "claim", "claim_execution_finished", **_finished_event(result))
     return result, events
+
+
+def campaign_pins(claims: list[dict[str, Any]], root: Path) -> dict[str, Any]:
+    if not claims or "campaign" not in claims[0]:
+        raise ValueError("missing public campaign")
+    revision = _revision(root)
+    if not revision:
+        raise ValueError("unable to identify committed source")
+    return {
+        **claims[0]["campaign"],
+        "revision": revision,
+        "engine_revision": _revision(root.parent / "franken_engine"),
+        "registry_sha256": _sha256(root / "docs/headline_claims.toml"),
+        "runner_sha256": _sha256(root / "scripts/reproduce.py"),
+        "bootstrap_sha256": input_hashes(
+            {"inputs": ["rust-toolchain.toml", "packaging/source-siblings.tsv", "Cargo.lock",
+                        "scripts/bootstrap_source.sh", "scripts/lib/test_logger.py"]}, root,
+        ),
+    }
 
 
 def run_reproduction(
@@ -553,6 +685,7 @@ def run_reproduction(
     dry_run: bool = False,
     claim_filter: str | None = None,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    output_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the full reproduction flow."""
     start = time.monotonic()
@@ -566,7 +699,12 @@ def run_reproduction(
         skip_install=skip_install,
         claim_filter=claim_filter,
     )
+    if timeout_seconds <= 0:
+        raise ValueError("timeout must be positive")
     claims = _parse_claims_toml(CLAIMS_PATH)
+    if not claims:
+        raise ValueError("empty or missing claim registry")
+    campaign = campaign_pins(claims, ROOT) if "campaign" in claims[0] else None
     _append_execution_log(
         execution_log,
         "startup",
@@ -575,7 +713,7 @@ def run_reproduction(
         claims_path=_display_path(CLAIMS_PATH),
     )
 
-    if claim_filter:
+    if claim_filter is not None:
         claims = [c for c in claims if c.get("claim_id") == claim_filter]
         if not claims:
             detail = f"unknown claim id: {claim_filter}"
@@ -591,6 +729,8 @@ def run_reproduction(
                 "run_mode": run_mode,
                 "verdict": "ERROR",
                 "claim_count": 0,
+                "passed_count": 0,
+                "error_count": 1,
                 "claims": [],
                 "error": detail,
                 "timestamp": _utc_now_iso(),
@@ -630,7 +770,9 @@ def run_reproduction(
         return {
             "schema_version": SCHEMA_VERSION,
             "run_mode": "plan",
-            "verdict": "PLANNED",
+            "verdict": "PLANNED" if all("command" in c for c in planned_claims) else "ERROR",
+            "campaign": campaign,
+            "claim_filter": claim_filter,
             "steps": steps,
             "claims": planned_claims,
             "claim_count": len(claims),
@@ -639,6 +781,19 @@ def run_reproduction(
             "execution_log": execution_log,
         }
 
+    if output_dir is not None:
+        destination = output_dir.absolute()
+        destination.mkdir(mode=0o700, parents=True, exist_ok=False)
+        report_path = destination / "reproduction_report.json"
+    else:
+        report_path = REPORT_PATH
+        destination = report_path.parent
+        artifact_dir = destination / ARTIFACT_DIR_REL
+        if (report_path.exists() or artifact_dir.is_symlink() or artifact_dir.parent.is_symlink()
+                or any((artifact_dir / name).exists() for name in (
+                    TRANSCRIPT_FILENAME, METRICS_FILENAME, *(f"{c['claim_id']}.json" for c in claims),
+                ))):
+            raise FileExistsError("prior evidence exists, supply a new --output-dir")
     env = environment_fingerprint()
     _append_execution_log(
         execution_log,
@@ -649,18 +804,23 @@ def run_reproduction(
     )
     results = []
     for claim in claims:
-        result, claim_events = verify_claim(claim, timeout_seconds=timeout_seconds)
+        result, claim_events = verify_claim(
+            claim, timeout_seconds=timeout_seconds, destination=destination,
+        )
         results.append(result)
         execution_log.extend(claim_events)
     elapsed = time.monotonic() - start
     passed_count = sum(1 for r in results if r["result_kind"] == "pass")
     failed_count = sum(1 for r in results if r["result_kind"] == "fail")
     error_count = sum(1 for r in results if r["result_kind"] == "error")
+    missing_count = sum(1 for r in results if r["result_kind"] == "missing_evidence")
 
     if error_count:
         verdict = "ERROR"
     elif failed_count:
         verdict = "FAIL"
+    elif missing_count:
+        verdict = "INCOMPLETE"
     else:
         verdict = "PASS"
 
@@ -668,6 +828,8 @@ def run_reproduction(
         "schema_version": SCHEMA_VERSION,
         "run_mode": "executed",
         "environment": env,
+        "campaign": campaign,
+        "claim_filter": claim_filter,
         "claims": results,
         "verdict": verdict,
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -676,6 +838,7 @@ def run_reproduction(
         "passed_count": passed_count,
         "failed_count": failed_count,
         "error_count": error_count,
+        "missing_evidence_count": missing_count,
         "skip_install": skip_install,
     }
 
@@ -688,13 +851,15 @@ def run_reproduction(
         passed_count=passed_count,
         failed_count=failed_count,
         error_count=error_count,
-        report_path=_display_path(REPORT_PATH),
+        missing_evidence_count=missing_count,
+        report_path=report_path.name,
     )
     report["execution_log"] = execution_log
-    artifact_paths = _write_evidence_artifacts(report)
+    artifact_paths = _write_evidence_artifacts(report, destination)
     if artifact_paths:
         report["artifact_paths"] = artifact_paths
-    REPORT_PATH.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    with report_path.open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(report, indent=2) + "\n")
     return report
 
 
@@ -714,6 +879,7 @@ def main() -> None:
     )
     parser.add_argument("--yes", action="store_true", help="Skip confirmation prompts")
     parser.add_argument("--claim", type=str, default=None, help="Verify a single claim by ID")
+    parser.add_argument("--output-dir", type=Path, help="Create this new, private evidence directory")
     parser.add_argument(
         "--timeout-seconds",
         type=int,
@@ -722,15 +888,21 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    report = run_reproduction(
-        skip_install=args.skip_install,
-        dry_run=args.dry_run,
-        claim_filter=args.claim,
-        timeout_seconds=args.timeout_seconds,
-    )
+    try:
+        report = run_reproduction(
+            skip_install=args.skip_install,
+            dry_run=args.dry_run,
+            claim_filter=args.claim,
+            timeout_seconds=args.timeout_seconds,
+            output_dir=args.output_dir,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        report = {"schema_version": SCHEMA_VERSION, "verdict": "ERROR", "error": str(exc)}
 
     if args.json:
         print(json.dumps(report, indent=2))
+    elif "error" in report:
+        print(f"Reproduction error: {report['error']}", file=sys.stderr)
     else:
         if report.get("run_mode") == "plan":
             print("=== DRY RUN ===")

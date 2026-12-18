@@ -20,8 +20,15 @@
 # Dry-run / planning output is non-evidence-bearing:
 #   run_mode             - `plan` for dry-run, `executed` for real verification
 #   execution_state      - `planned`, `executed`, `skipped`, or `error`
-#   result_kind          - `not_run`, `pass`, `fail`, or `error`
+#   result_kind          - `not_run`, `pass`, `fail`, `missing_evidence`, or `error`
 # Unexecuted claims MUST NOT be reported as PASS.
+# A procedure threshold is necessary. A structural or historical check alone
+# cannot qualify a runtime claim. Inputs are relative to the committed tree.
+
+[campaign]
+profile = "balanced"
+node_version = "v26.15.0"
+bun_version = "1.4.5"
 
 [[claim]]
 claim_id = "HC-001"
@@ -31,6 +38,12 @@ acceptance_threshold = "verdict = PASS"
 test_reference = "scripts/check_compatibility_corpus_pass_gate.py"
 category = "compatibility"
 procedure_ref = "scripts/check_compatibility_corpus_pass_gate.py"
+evidence_kind = "recorded_corpus"
+inputs = [
+    "artifacts/13/compatibility_corpus_results.json",
+    "artifacts/compat/corpus_pass.json",
+    "docs/specs/section_13/bd-28sz_contract.md",
+]
 harness_kind = "python"
 measurement_key = "verdict"
 
@@ -42,6 +55,28 @@ acceptance_threshold = "verdict = PASS"
 test_reference = "scripts/check_trust_card.py"
 category = "trust"
 procedure_ref = "scripts/check_trust_card.py"
+evidence_kind = "structural"
+inputs = [
+    "crates/franken-node/src/supply_chain/trust_card.rs",
+    "crates/franken-node/src/supply_chain/certification.rs",
+    "crates/franken-node/src/supply_chain/mod.rs",
+    "crates/franken-node/src/api/trust_card_routes.rs",
+    "crates/franken-node/src/api/mod.rs",
+    "crates/franken-node/src/cli.rs",
+    "crates/franken-node/src/main.rs",
+    "crates/franken-node/src/cli_handlers/trust_card.rs",
+    "crates/franken-node/src/lib.rs",
+    "docs/specs/section_10_4/bd-2yh_contract.md",
+    "tests/conformance/capability_artifact_trust_card_integration_conformance.rs",
+    "tests/conformance/trust_card_api_surface_conformance.rs",
+    "crates/franken-node/tests/e2e_trust_card_lifecycle.rs",
+    "artifacts/section_10_4/bd-2yh/verification_evidence.json",
+    "artifacts/section_10_4/bd-2yh/verification_summary.md",
+    "artifacts/section_10_4/bd-2yh/trust_card_report.json",
+    "artifacts/section_10_4/bd-2yh/trust_card_self_test.json",
+    "artifacts/replacement_gap/bd-1oju/verification_evidence.json",
+    "artifacts/replacement_gap/bd-1oju/verification_summary.md",
+]
 harness_kind = "python"
 measurement_key = "verdict"
 
@@ -57,6 +92,8 @@ acceptance_threshold = "verdict = PASS"
 test_reference = "scripts/bench_runtime_vs_node.py"
 category = "performance"
 procedure_ref = "scripts/bench_runtime_vs_node.py"
+evidence_kind = "live_comparison"
+inputs = ["perf/budgets.toml"]
 harness_kind = "python"
 measurement_key = "verdict"
 
@@ -64,12 +101,19 @@ measurement_key = "verdict"
 claim_id = "HC-004"
 claim_text = "franken_node migration pathways preserve data integrity across versions"
 verification_method = "test_suite"
-acceptance_threshold = "verdict = PASS"
+acceptance_threshold = "overall_passed = true"
 test_reference = "scripts/check_migration_pathways.py"
 category = "migration"
 procedure_ref = "scripts/check_migration_pathways.py"
+evidence_kind = "structural"
+inputs = [
+    "docs/specs/section_13/bd-2f43_contract.md",
+    "docs/policy/migration_pathways.md",
+    "artifacts/section_13/bd-2f43/verification_evidence.json",
+    "artifacts/section_13/bd-2f43/verification_summary.md",
+]
 harness_kind = "python"
-measurement_key = "verdict"
+measurement_key = "overall_passed"
 
 [[claim]]
 claim_id = "HC-005"
@@ -79,6 +123,8 @@ acceptance_threshold = "verdict = PASS"
 test_reference = "scripts/check_security_doctrine.py"
 category = "security"
 procedure_ref = "scripts/check_security_doctrine.py"
+evidence_kind = "structural"
+inputs = ["docs/doctrine/security_and_trust.md", "docs/specs/section_6/bd-ud5h_contract.md"]
 harness_kind = "python"
 measurement_key = "verdict"
 
@@ -90,6 +136,15 @@ acceptance_threshold = "verdict = PASS"
 test_reference = "scripts/check_health_gate.py"
 category = "performance"
 procedure_ref = "scripts/check_health_gate.py"
+evidence_kind = "module_tests"
+inputs = [
+    "scripts/check_inline_lib_tests.py",
+    "crates/franken-node/src/connector/health_gate.rs",
+    "crates/franken-node/src/connector/rollout_state.rs",
+    "tests/integration/lifecycle_health_gate.rs",
+    "docs/specs/section_10_13/bd-1rk_contract.md",
+    "artifacts/section_10_13/bd-1rk/rollout_state_replay.log",
+]
 harness_kind = "python"
 measurement_key = "verdict"
 
@@ -101,6 +156,14 @@ acceptance_threshold = "verdict = PASS"
 test_reference = "scripts/check_fencing.py"
 category = "security"
 procedure_ref = "scripts/check_fencing.py"
+evidence_kind = "module_tests"
+inputs = [
+    "scripts/check_inline_lib_tests.py",
+    "crates/franken-node/src/connector/fencing.rs",
+    "tests/conformance/singleton_writer_fencing.rs",
+    "artifacts/section_10_13/bd-1cm/fencing_rejection_receipts.json",
+    "docs/specs/section_10_13/bd-1cm_contract.md",
+]
 harness_kind = "python"
 measurement_key = "verdict"
 
@@ -112,5 +175,14 @@ acceptance_threshold = "verdict = PASS"
 test_reference = "scripts/check_health_gate.py"
 category = "compatibility"
 procedure_ref = "scripts/check_health_gate.py"
+evidence_kind = "module_tests"
+inputs = [
+    "scripts/check_inline_lib_tests.py",
+    "crates/franken-node/src/connector/health_gate.rs",
+    "crates/franken-node/src/connector/rollout_state.rs",
+    "tests/integration/lifecycle_health_gate.rs",
+    "docs/specs/section_10_13/bd-1rk_contract.md",
+    "artifacts/section_10_13/bd-1rk/rollout_state_replay.log",
+]
 harness_kind = "python"
 measurement_key = "verdict"
