@@ -280,6 +280,7 @@ def test_cold_start_budget_evaluation_enforces_min_iterations_and_ceiling():
         "hello": {
             "verdict": "FAIL",
             "franken_median_ms": 95.0,
+            "franken_samples_ms": [95.0] * 10,
             "runtimes": {
                 "franken-node": {
                     "cold_start_ms": 110.0,
@@ -301,6 +302,7 @@ def test_cold_start_budget_evaluation_enforces_min_iterations_and_ceiling():
     assert undersampled["verdict"] == "FAIL"
 
     # Full 30-iteration + 5-warmup run within 200ms ci_dev budget PASSes.
+    fast_workloads["hello"]["franken_samples_ms"] = [95.0] * 30
     qualified = bench.evaluate_cold_start_budget(
         fast_workloads, budgets, "ci_dev", runs=30, warmup=5
     )
@@ -309,6 +311,7 @@ def test_cold_start_budget_evaluation_enforces_min_iterations_and_ceiling():
 
     # Exceeding enterprise 100ms ceiling FAILs enterprise while PASSing ci_dev.
     slow_workloads = json.loads(json.dumps(fast_workloads))
+    slow_workloads["hello"]["franken_samples_ms"] = [140.0] * 30
     slow_workloads["hello"]["runtimes"]["franken-node"]["warm_dispatch"]["p50_ms"] = 140.0
     enterprise = bench.evaluate_cold_start_budget(
         slow_workloads, budgets, "enterprise", runs=30, warmup=5
@@ -317,12 +320,64 @@ def test_cold_start_budget_evaluation_enforces_min_iterations_and_ceiling():
     assert enterprise["verdict"] == "FAIL"
 
 
+@pytest.mark.parametrize("first,median,verdict,warning", [
+    (159.999, 150.0, "PASS", False),
+    (160.0, 100.0, "PASS", True),
+    (200.0, 200.0, "PASS", True),
+    (200.00001, 100.0, "FAIL", True),
+    (100.0, 200.00001, "FAIL", True),
+    (331.067, 126.976, "FAIL", True),
+])
+def test_budget_requires_both_launch_and_median_before_rounding(first, median, verdict, warning):
+    samples = [median] * 30
+    runtime = bench.summarize_runtime_samples(first, 2000, samples, [2000] * 30)
+    hello = {"runtimes": {"franken-node": runtime}, "franken_samples_ms": samples, "verdict": "PASS"}
+    budget = bench.evaluate_cold_start_budget({"hello": hello}, bench.load_perf_budgets(), "ci_dev", 30, 5)
+    assert budget["hello_cold_first_ms"] == first
+    assert budget["verdict"] == verdict
+    assert budget["early_warning"] is warning
+    assert bench.benchmark_exit_code(
+        {"verdict": "PASS", "cold_start_budget": budget}, require_faster=False, enforce_cold=True,
+    ) == (0 if verdict == "PASS" else 1)
+
+
+@pytest.mark.parametrize("bad", [None, True, 0, -1, "1", math.inf, math.nan])
+def test_budget_never_falls_back_to_warm_dispatch(bad):
+    runtime = {"warm_dispatch": {"p50_ms": 1.0}}
+    if bad is not None:
+        runtime["cold_start_ms"] = bad
+    hello = {"runtimes": {"franken-node": runtime}, "franken_samples_ms": [1.0] * 30}
+    for invalid in ("first", "sample", "count"):
+        if invalid == "sample":
+            runtime["cold_start_ms"] = 1.0
+            hello["franken_samples_ms"][0] = bad
+        if invalid == "count":
+            hello["franken_samples_ms"] = [1.0] * 29
+        result = bench.evaluate_cold_start_budget({"hello": hello}, bench.load_perf_budgets(), "ci_dev", 30, 5)
+        assert result["verdict"] == "ERROR"
+
+
 def test_missing_explicit_binary_is_error_not_fallback(tmp_path):
     result = run_script("--bin", str(tmp_path / "no-such-franken-node"), "--json")
     report = json.loads(result.stdout)
     assert result.returncode == 2
     assert report["verdict"] == "ERROR"
     assert "not found" in report["detail"]
+
+
+def test_missing_environment_selection_never_runs_another_release(tmp_path, monkeypatch):
+    build = tmp_path / "release"
+    build.mkdir()
+    (build / "franken-node").symlink_to(sys.executable)
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path))
+    monkeypatch.delenv("FRANKEN_NODE_BIN", raising=False)
+    assert bench.resolve_binary(bench.default_binary_path()) == Path(sys.executable).resolve()
+    monkeypatch.setenv("FRANKEN_NODE_BIN", str(tmp_path / "absent"))
+    assert bench.resolve_binary(bench.default_binary_path()) is None
+    result = run_script("--json")
+    assert result.returncode == 2
+    assert "not found" in json.loads(result.stdout)["detail"]
+    assert bench.resolve_binary(Path(sys.executable)) == Path(sys.executable).resolve()
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="reference runtime node not installed")

@@ -26,7 +26,8 @@ Rules:
     and excludes the incomplete workload from latency comparisons.
   * `--enforce-cold-start-budget <profile>` additionally enforces
     `perf/budgets.toml` (`min_iterations`, `warmup_iterations`, and
-    `profiles.<profile>.cold_start_ms` on `hello`) for canary CI while keeping
+    `profiles.<profile>.cold_start_ms` on both the first launch and the
+    subsequent `hello` median) for canary CI while keeping
     top-level `verdict` strictly bound to HC-003 (`<= 1.10x` vs `node`).
 """
 
@@ -141,22 +142,19 @@ class _QuietLoopbackHandler(BaseHTTPRequestHandler):
         return
 
 
-def resolve_binary(explicit: str | None) -> Path | None:
-    """An explicit --bin is authoritative: it never falls back to another binary."""
-    candidates: list[Path] = []
-    if explicit:
-        path = Path(explicit)
-        return path.resolve() if path.is_file() and os.access(path, os.X_OK) else None
-    env_bin = os.environ.get("FRANKEN_NODE_BIN")
-    if env_bin:
-        candidates.append(Path(env_bin))
-    target_dir = os.environ.get("CARGO_TARGET_DIR")
-    if target_dir:
-        candidates.append(Path(target_dir) / "release" / "franken-node")
-    candidates.append(ROOT / "target" / "release" / "franken-node")
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate.resolve()
+def default_binary_path() -> Path:
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    return Path(os.environ.get("FRANKEN_NODE_BIN", target / "release" / "franken-node"))
+
+
+def resolve_binary(candidate: Path) -> Path | None:
+    """Resolve exactly one selected executable, without silently switching builds."""
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if resolved.is_file() and os.access(resolved, os.X_OK):
+        return resolved
     return None
 
 
@@ -319,7 +317,8 @@ def summarize_runtime_samples(
     warm_rss_kb: list[int],
 ) -> dict[str, Any]:
     return {
-        "cold_start_ms": round(cold_start_ms, 3),
+        # Preserve sub-microsecond overruns for independent budget replay.
+        "cold_start_ms": cold_start_ms,
         "cold_maxrss_kb": int(cold_maxrss_kb),
         "warm_dispatch": {
             "runs": len(warm_samples_ms),
@@ -631,28 +630,40 @@ def evaluate_cold_start_budget(
             "cold_start_budget_ms": budget_ms,
             "detail": "hello workload missing or INVALID",
         }
-    fn_stats = hello.get("runtimes", {}).get("franken-node", {})
-    warm = fn_stats.get("warm_dispatch", {})
-    p50_ms = float(warm.get("p50_ms", hello.get("franken_median_ms", 0.0)))
-    p99_ms = float(warm.get("p99_ms", 0.0))
-    cold_first_ms = float(fn_stats.get("cold_start_ms", p50_ms))
+    runtimes = hello.get("runtimes")
+    fn_stats = runtimes.get("franken-node") if isinstance(runtimes, dict) else None
+    cold_first_ms = fn_stats.get("cold_start_ms") if isinstance(fn_stats, dict) else None
+    samples = hello.get("franken_samples_ms")
+    if (type(cold_first_ms) not in (int, float) or not math.isfinite(cold_first_ms) or cold_first_ms <= 0
+            or type(runs) is not int or type(warmup) is not int
+            or not isinstance(samples, list) or not samples or len(samples) != runs
+            or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in samples)):
+        return {
+            "verdict": "ERROR", "profile": profile, "cold_start_budget_ms": budget_ms,
+            "detail": "hello requires a positive first-launch duration and complete measured samples",
+        }
+    p50_ms = statistics.median(samples)
+    p99_ms = sample_quantile(samples, 0.99)
     sufficient_samples = runs >= min_iterations and warmup >= min_warmup
-    within_budget = p50_ms <= budget_ms
+    # Keep the existing median limit. A fast warm dispatch must never
+    # compensate for a slow first launch (or the reverse).
+    worst_ms = max(cold_first_ms, p50_ms)
+    within_budget = worst_ms <= budget_ms
     warning_threshold_ms = budget_ms * (early_warning_pct / 100.0)
     return {
         "profile": profile,
         "cold_start_budget_ms": budget_ms,
         "early_warning_threshold_ms": round(warning_threshold_ms, 3),
-        "early_warning": p50_ms >= warning_threshold_ms,
+        "early_warning": worst_ms >= warning_threshold_ms,
         "min_iterations_required": min_iterations,
         "warmup_iterations_required": min_warmup,
         "runs_measured": runs,
         "warmup_measured": warmup,
         "sufficient_iterations": sufficient_samples,
-        "hello_cold_first_ms": round(cold_first_ms, 3),
+        "hello_cold_first_ms": cold_first_ms,
         "hello_p50_ms": round(p50_ms, 3),
         "hello_p99_ms": round(p99_ms, 3),
-        "hello_p99_ci95": warm.get("p99_ci95"),
+        "hello_p99_ci95": order_statistic_quantile_ci(samples, 0.99),
         "within_budget": within_budget,
         "verdict": "PASS" if (within_budget and sufficient_samples) else "FAIL",
     }
@@ -703,11 +714,10 @@ def sign_report_ed25519(report: dict[str, Any], raw_key: bytes) -> dict[str, str
 
 def verify_report_ed25519(report: dict[str, Any]) -> bool:
     sig = report.get("signature")
-    if (
-        not isinstance(sig, dict)
-        or sig.get("scheme") != "ed25519"
-        or sig.get("domain") != REPORT_SIGNATURE_DOMAIN.decode("ascii")
-    ):
+    if not isinstance(sig, dict) or not all(isinstance(sig.get(key), str) for key in ("scheme", "domain")):
+        return False
+    if (not hmac.compare_digest(sig["scheme"].encode(), b"ed25519")
+            or not hmac.compare_digest(sig["domain"].encode(), REPORT_SIGNATURE_DOMAIN)):
         return False
     try:
         from cryptography.exceptions import InvalidSignature
@@ -952,7 +962,8 @@ def main() -> int:
         description="Measure franken-node vs node/bun latency & RSS (HC-003)"
     )
     parser.add_argument(
-        "--bin", help="franken-node binary (default: $FRANKEN_NODE_BIN, then release builds)"
+        "--bin", type=Path, default=default_binary_path(),
+        help="franken-node binary (default: $FRANKEN_NODE_BIN, then release builds)"
     )
     parser.add_argument("--node", default="node", help="reference node executable")
     parser.add_argument("--bun", default="bun", help="incumbent bun executable (optional unless --require-bun)")
@@ -1139,7 +1150,8 @@ def main() -> int:
             cs = report["cold_start_budget"]
             print(
                 f"  cold_start_budget ({cs.get('profile')} <= {cs.get('cold_start_budget_ms')} ms): "
-                f"{cs.get('verdict')} (hello p50={cs.get('hello_p50_ms')} ms, p99={cs.get('hello_p99_ms')} ms)"
+                f"{cs.get('verdict')} (hello first={cs.get('hello_cold_first_ms')} ms, "
+                f"p50={cs.get('hello_p50_ms')} ms, p99={cs.get('hello_p99_ms')} ms)"
             )
         if "detail" in report:
             print(f"  {report['detail']}")

@@ -1034,13 +1034,50 @@ def evaluate_performance_hardening_family(
     elif payload.get("verdict") != "PASS" and not losses:
         disq.append("benchmark_not_reported_passing")
 
+    cold_first = None
+    cold_verdict = None
     if "hello" in recomputed_workloads and cold_budget_obj:
-        hello_med = statistics.median(workloads["hello"]["franken_samples_ms"])
+        hello = workloads["hello"]
+        hello_med = statistics.median(hello["franken_samples_ms"])
         decl_hello = cold_budget_obj.get("hello_p50_ms")
-        if _is_finite_number(decl_hello) and abs(float(decl_hello) - hello_med) > 0.05:
+        # Legacy reports rounded each observation to milliseconds with three
+        # decimals before publishing. The separately rounded median can differ
+        # by a microsecond. They remain ineligible for qualification above.
+        if not _is_finite_number(decl_hello) or (
+            decl_hello != round(hello_med, 3) if exact else abs(decl_hello - hello_med) > 0.001
+        ):
             contradictions.append(
                 f"cold_start_budget.hello_p50_ms:{decl_hello}!=recomputed:{hello_med}"
             )
+        runtimes = hello.get("runtimes")
+        runtime = runtimes.get("franken-node") if isinstance(runtimes, dict) else None
+        measured = runtime.get("cold_start_ms") if isinstance(runtime, dict) else None
+        if not _is_finite_number(measured) or measured <= 0:
+            malformed.append("missing_or_invalid_hello_cold_start_ms")
+        else:
+            cold_first = measured
+            declared = cold_budget_obj.get("hello_cold_first_ms")
+            if not _is_finite_number(declared) or declared != measured:
+                contradictions.append(f"cold_start_budget.hello_cold_first_ms:{declared}!=measured:{measured}")
+            if measured > cold_budget_ms:
+                losses.append({
+                    "workload": "cold_start_hello_first",
+                    "cold_start_ms": measured,
+                    "budget_ms": cold_budget_ms,
+                    "reasons": [f"first_launch_exceeds_budget:{measured}>{cold_budget_ms}"],
+                })
+            meta = budgets.get("meta", {})
+            sufficient = (
+                len(hello["franken_samples_ms"]) >= meta.get("min_iterations", 30)
+                and type(hello.get("warmup")) is int and hello["warmup"] >= meta.get("warmup_iterations", 5)
+            )
+            within = max(measured, hello_med) <= cold_budget_ms
+            cold_verdict = "PASS" if within and sufficient else "FAIL"
+            for key, expected in (("within_budget", within), ("sufficient_iterations", sufficient),
+                                  ("verdict", cold_verdict)):
+                observed = cold_budget_obj.get(key)
+                if type(observed) is not type(expected) or observed != expected:
+                    contradictions.append(f"cold_start_budget.{key}:{observed}!=recomputed:{expected}")
         if hello_med > cold_budget_ms:
             losses.append({
                 "workload": "cold_start_hello_p50",
@@ -1076,6 +1113,8 @@ def evaluate_performance_hardening_family(
         run_window=run_window,
         raw_recomputed={
             "workloads_evaluated": len(recomputed_workloads),
+            "hello_cold_first_ms": cold_first,
+            "cold_start_verdict": cold_verdict,
             "bun_verdict": bun_verdict,
             "workloads_within_budget": sum(1 for v in recomputed_workloads.values() if v["within_budget"]),
             "workloads": recomputed_workloads,

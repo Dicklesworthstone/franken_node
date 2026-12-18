@@ -74,6 +74,7 @@ def _performance_panel(
             "node_stdout": output,
             "verdict": "PASS",
         }
+    workloads["hello"]["runtimes"] = {"franken-node": {"cold_start_ms": 200.0}}
     return {
         "schema_version": "franken-node/runtime-vs-node-bench/v2",
         "claim_id": "HC-003",
@@ -91,7 +92,10 @@ def _performance_panel(
             "franken_engine_commit": "e" * 40,
             "node_version": "v26.3.0",
         },
-        "cold_start_budget": {"profile": "ci_dev", "cold_start_budget_ms": 200.0, "hello_p50_ms": 200.0, "verdict": "PASS"},
+        "cold_start_budget": {
+            "profile": "ci_dev", "cold_start_budget_ms": 200.0, "hello_p50_ms": 200.0,
+            "hello_cold_first_ms": 200.0, "within_budget": True, "sufficient_iterations": True, "verdict": "PASS",
+        },
         "workloads": workloads,
     }
 
@@ -410,6 +414,34 @@ def test_hc003_replays_interval_even_when_the_median_passes(tmp_path: Path):
     assert inflated["publication_status"] == "MALFORMED"
     assert inflated["budget"]["ratio_ceiling"] == 1.10
     assert inflated["raw_losses"] == honest["raw_losses"]
+
+
+def test_hc003_first_launch_is_independent_of_ratio_and_warm_median(tmp_path: Path):
+    perf = _performance_panel()
+    runtime = perf["workloads"]["hello"]["runtimes"]["franken-node"]
+    budget = perf["cold_start_budget"]
+
+    def replay():
+        return mod.evaluate_performance_hardening_family(
+            _write_json(tmp_path / "perf.json", perf), expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW,
+        )
+
+    assert replay()["publication_status"] == "VALID_PASS"
+    runtime["cold_start_ms"] = 200.00001
+    drift = replay()
+    assert drift["publication_status"] == "MALFORMED"
+    assert any("hello_cold_first_ms" in s for s in drift["summary_contradictions"])
+    assert drift["raw_recomputed"]["cold_start_verdict"] == "FAIL"
+    budget.update(hello_cold_first_ms=200.00001, within_budget=False, verdict="FAIL")
+    honest = replay()
+    assert honest["publication_status"] == "VALID_LOSS"
+    assert honest["raw_recomputed"]["workloads_within_budget"] == 6
+    assert [r["workload"] for r in honest["raw_losses"]] == ["cold_start_hello_first"]
+    assert drift["raw_losses"] == honest["raw_losses"]
+    budget["verdict"] = "PASS"
+    assert replay()["publication_status"] == "MALFORMED"
+    runtime.pop("cold_start_ms")
+    assert "missing_or_invalid_hello_cold_start_ms" in replay()["malformed_reasons"]
 
 
 def test_hc003_requires_every_workload_round_and_fixed_bootstrap(tmp_path: Path):
