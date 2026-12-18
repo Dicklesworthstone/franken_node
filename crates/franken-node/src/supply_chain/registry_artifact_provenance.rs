@@ -197,15 +197,10 @@ pub(super) fn verify_publisher_provenance_at(
     // The existing verifier checks real link signatures, order, expiry, future
     // issuance and revoked flags. Only the independently pinned publisher key
     // is trusted: additional claimed builder roles do not supply new anchors.
-    let mut policy = VerificationPolicy::development_profile();
-    policy.mode = VerificationMode::FailClosed;
-    policy.cached_trust_window_secs = 0;
-    policy.allow_self_signed = false;
-    policy.min_level = ProvenanceLevel::Level1PublisherSigned;
+    let mut policy = publisher_provenance_policy(publisher);
     // Validate the canonical position of every optional link as well as the
     // mandatory publisher link. The verifier independently bounds this to three.
     policy.required_chain_depth = provenance.links.len().max(1);
-    policy.add_trusted_signer_key(key_id, publisher);
     let report =
         verify_attestation_chain(provenance, &policy, now_epoch, "registry-source-admission");
     if !report.chain_valid {
@@ -237,4 +232,20 @@ pub(super) fn verify_publisher_provenance_at(
         )
     })?;
     Ok(Some(artifact_sha256(canonical.as_bytes())))
+}
+
+/// One publisher authenticates an operator publication. Historical optional
+/// links are checked during readback, but cannot confer independent authority.
+#[must_use]
+pub fn publisher_provenance_policy(publisher: &VerifyingKey) -> VerificationPolicy {
+    let mut policy = VerificationPolicy {
+        mode: VerificationMode::FailClosed,
+        cached_trust_window_secs: 0,
+        allow_self_signed: false,
+        min_level: ProvenanceLevel::Level1PublisherSigned,
+        required_chain_depth: 1,
+        ..VerificationPolicy::development_profile()
+    };
+    policy.add_trusted_signer_key(KeyId::from_verifying_key(publisher).to_string(), publisher);
+    policy
 }

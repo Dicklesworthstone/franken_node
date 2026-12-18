@@ -21,7 +21,9 @@ use super::extension_registry::{ExtensionRegistrationManifest, SignedExtension};
 
 #[path = "registry_artifact_provenance.rs"]
 mod publisher_provenance;
-pub use publisher_provenance::registry_publish_provenance_signature_payload;
+pub use publisher_provenance::{
+    publisher_provenance_policy, registry_publish_provenance_signature_payload,
+};
 
 pub const LOCAL_ARTIFACT_SCHEMA: &str = "franken-node/local-registry-artifact-manifest/v1";
 /// Match the installed registry's artifact and manifest input bound.
