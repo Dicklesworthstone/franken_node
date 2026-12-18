@@ -1927,6 +1927,8 @@ pub struct PendingActivationObservation {
     pub release_id: String,
     pub sequence: u64,
     pub transaction_digest: String,
+    #[serde(default)]
+    pub planned_rollback: bool,
 }
 
 fn push_sorted_bounded(target: &mut Vec<String>, entries: std::collections::BTreeSet<String>) {
@@ -2121,11 +2123,16 @@ pub fn collect_workspace_operational_telemetry(
                 "recoveries",
                 "active.json",
                 "releases",
+                "health",
+                "policy.json",
             ] {
                 match fs::symlink_metadata(dep_path.join(component)) {
                     Ok(meta) => {
-                        has_history |= component != "releases";
-                        invalid_history |= if component == "active.json" {
+                        has_history |= matches!(
+                            component,
+                            "transactions" | "activations" | "recoveries" | "active.json"
+                        );
+                        invalid_history |= if matches!(component, "active.json" | "policy.json") {
                             !meta.is_file()
                         } else {
                             !meta.is_dir()
@@ -2153,6 +2160,7 @@ pub fn collect_workspace_operational_telemetry(
                             release_id: pending.activation.release_id,
                             sequence: pending.activation.sequence,
                             transaction_digest: pending.transaction_digest,
+                            planned_rollback: pending.planned_recovery.is_some(),
                         },
                     );
                     continue;

@@ -24,6 +24,9 @@ use frankenengine_node::policy::{
     hardening_state_machine::HardeningLevel,
     policy_explainer::{PolicyExplainer, PolicyExplanation, WordingValidation, validate_wording},
 };
+use frankenengine_node::security::copilot_engine::{
+    RecoveryCandidate, RecoveryDecision, RecoveryObservations, RecoveryPreflight,
+};
 use frankenengine_node::security::revocation_freshness::{
     FreshnessPolicy, SafetyTier, snapshot_age_secs,
 };
@@ -397,11 +400,48 @@ struct RecoveryGuidance<'a> {
     action_id: &'a str,
     reason_code: &'static str,
     inspection_argv: Vec<Vec<String>>,
+    recovery_preflights: Vec<RecoveryAssessment<'a>>,
+}
+
+#[derive(Serialize)]
+struct RecoveryAssessment<'a> {
+    deployment: Option<&'a str>,
+    transaction_digest: Option<&'a str>,
+    target_release_id: Option<&'a str>,
+    #[serde(flatten)]
+    preflight: RecoveryPreflight,
+}
+
+fn rollback_parser_matches(name: &str, digest: &str, operator: &str) -> bool {
+    use clap::Parser;
+    let Ok(parsed) = cli::Cli::try_parse_from([
+        "franken-node",
+        "deploy",
+        "reconcile",
+        "--expected-pending-digest",
+        digest,
+        "--operator-id",
+        operator,
+        "--json",
+        "--",
+        name,
+    ]) else {
+        return false;
+    };
+    matches!(
+        parsed.command,
+        cli::Command::Deploy(cli::DeployCommand::Reconcile(args))
+        if args.json && args.name == name
+            && args.expected_pending_digest.as_deref() == Some(digest)
+            && args.operator_id.as_deref() == Some(operator)
+    )
 }
 
 fn recovery_guidance<'a>(
     action_id: &'a str,
-    workspace: Option<&ops::doctor::WorkspaceTelemetrySnapshot>,
+    workspace: Option<&'a ops::doctor::WorkspaceTelemetrySnapshot>,
+    authority: Option<&runtime::deployment::DeploymentAuthority>,
+    operator: &str,
 ) -> RecoveryGuidance<'a> {
     use clap::Parser;
     use cli::{
@@ -409,6 +449,7 @@ fn recovery_guidance<'a>(
     };
 
     let mut inspection_argv = Vec::new();
+    let mut recovery_preflights = Vec::new();
     let mut inspect = |domain: &str, operation: &str, deployment: Option<&str>| {
         let mut argv = vec!["franken-node", domain, operation, "--json"];
         let safe_mode_dir = (domain == "safe-mode"
@@ -459,6 +500,7 @@ fn recovery_guidance<'a>(
         }
         (Some(state), "doctor-live-deploy-reconcile") => {
             let mut reason = "DEPLOYMENT_NO_VERIFIED_INVERSE";
+            let fleet_clear = std::cell::OnceCell::new();
             for operation in &state.pending_operations {
                 if let Some((name, condition)) = operation
                     .strip_prefix("deploy:")
@@ -475,16 +517,74 @@ fn recovery_guidance<'a>(
                         continue;
                     }
                     inspect("deploy", "status", Some(name));
+                    let Some(pending) = state.pending_activations.get(name) else {
+                        continue;
+                    };
+                    if !pending.planned_rollback {
+                        continue;
+                    }
+                    let digest = pending.transaction_digest.as_str();
+                    let clear = if state.safe_mode_active || state.active_fleet_quarantines > 0 {
+                        Some(false)
+                    } else {
+                        *fleet_clear
+                            .get_or_init(|| super::fleet::recovery_fleet_clear(Path::new(".")))
+                    };
+                    let mut observations = authority
+                        .and_then(|key| {
+                            runtime::deployment::DeploymentStore::open(Path::new("."), name)
+                                .ok()?
+                                .observe_pending_rollback(
+                                    key,
+                                    digest,
+                                    operator,
+                                    now_unix_secs(),
+                                    clear,
+                                    &super::deploy::check_recovery_approval,
+                                )
+                                .ok()
+                        })
+                        .unwrap_or_default();
+                    observations.typed_inverse =
+                        Some(rollback_parser_matches(name, digest, operator));
+                    let preflight = RecoveryPreflight::assess(
+                        RecoveryCandidate::ReconcileRollback,
+                        observations,
+                    );
+                    if reason != "DEPLOYMENT_HISTORY_UNVERIFIED" {
+                        reason = "DEPLOYMENT_REVIEW_SIGNED_ROLLBACK";
+                    }
+                    recovery_preflights.push(RecoveryAssessment {
+                        deployment: Some(name),
+                        transaction_digest: Some(digest),
+                        target_release_id: Some(&pending.release_id),
+                        preflight,
+                    });
                 }
             }
             reason
         }
         _ => "WORKSPACE_ADVISORY_ONLY",
     };
+    if recovery_preflights.is_empty() {
+        recovery_preflights.push(RecoveryAssessment {
+            deployment: None,
+            transaction_digest: None,
+            target_release_id: None,
+            preflight: RecoveryPreflight::assess(
+                RecoveryCandidate::InspectionOnly,
+                RecoveryObservations {
+                    typed_inverse: Some(false),
+                    ..RecoveryObservations::default()
+                },
+            ),
+        });
+    }
     RecoveryGuidance {
         action_id,
         reason_code,
         inspection_argv,
+        recovery_preflights,
     }
 }
 
@@ -542,7 +642,7 @@ pub(crate) fn handle_doctor_expected_loss_actions(
         trace_id.to_owned()
     };
 
-    let (response, workspace_telemetry) = if args.from_report.is_some() {
+    let (response, workspace_telemetry, authority) = if args.from_report.is_some() {
         (
             rank_doctor_actions_by_expected_loss(
                 &report,
@@ -551,6 +651,7 @@ pub(crate) fn handle_doctor_expected_loss_actions(
                 &effective_trace,
                 args.top_k,
             ),
+            None,
             None,
         )
     } else {
@@ -573,13 +674,20 @@ pub(crate) fn handle_doctor_expected_loss_actions(
             &effective_trace,
             args.top_k,
         );
-        (resp, Some(telemetry))
+        (resp, Some(telemetry), authority)
     };
 
     let guidance: Vec<_> = response
         .recommendations
         .iter()
-        .map(|rec| recovery_guidance(&rec.action_id, workspace_telemetry.as_ref()))
+        .map(|rec| {
+            recovery_guidance(
+                &rec.action_id,
+                workspace_telemetry.as_ref(),
+                authority.as_ref(),
+                &args.operator,
+            )
+        })
         .collect();
     if json {
         let mut ville =
@@ -651,6 +759,28 @@ fn print_expected_loss_actions_human(
         );
         println!("     {}", rec.rationale);
         println!("     No validated rollback ({})", advice.reason_code);
+        for check in &advice.recovery_preflights {
+            let Some(name) = check.deployment else {
+                continue;
+            };
+            let plan = &check.preflight;
+            let decision = match plan.decision {
+                RecoveryDecision::EligibleForPreflight => "eligible for live preflight only",
+                RecoveryDecision::Blocked => "blocked",
+                RecoveryDecision::BudgetExhausted => "inspection budget exhausted",
+                RecoveryDecision::NoInverse => "no verified inverse",
+            };
+            println!(
+                "     {name} to {} ({}) is {decision}",
+                check.target_release_id.unwrap_or_default(),
+                check.transaction_digest.unwrap_or_default(),
+            );
+            for (bit, guard) in plan.guard_order.iter().enumerate() {
+                if plan.satisfied_mask & (1 << bit) == 0 {
+                    println!("       Missing or failed check {guard}");
+                }
+            }
+        }
         for argv in &advice.inspection_argv {
             println!("     Inspect with `{}`", argv.join(" "));
         }

@@ -1828,9 +1828,9 @@ receipt signing key, and emit `franken-node/deploy-cli/v1` with `--json`
 | `franken-node deploy policy <name>` | Set the signed crash-loop policy: `--on-crash-loop contain\|rollback`, `--restart operator\|automatic` (default `operator`), `--operator-id`. |
 | `franken-node deploy run <name>` | Verify and run the active release natively; record readiness on a healthy run; on a validated crash loop apply the policy (signed recovery record, pointer switch to the newest verified known-good release, optional single restart). Optional `--retire-on-activation` interrupts this run when its admitted activation or retained transition history changes; it does not start the replacement. Program args after `--`. |
 | `franken-node deploy status <name>` | Show the policy, committed activations and recoveries, pending transaction digest, superseded attempts, and per-release readiness and crash-loop marks. |
-| `franken-node deploy reconcile <name>` | Finish a retained, signed activation transaction after an interrupted write. Required: `--operator-id`. Rechecks the release and, for rollback, the current recovery policy and readiness. Never starts a workload. |
+| `franken-node deploy reconcile <name>` | Finish a retained, signed activation transaction after an interrupted write. Requires `--operator-id`. Supply `--expected-pending-digest` to complete only the intent you inspected. Rechecks the release and, for rollback, the current recovery policy and readiness. Never starts a workload. |
 | `franken-node deploy supersede <name>` | Replace an exact pending transaction with a freshly verified admitted release. Required: `--expected-pending-digest` (from status), `--release`, `--operator-id`, `--reason`. Retains abandoned attempts and their evidence; never starts a workload. |
-| `franken-node deploy supervise <name>` | Supervise the active release across crash-only microreboots with e-process post-rollback verification. Optional `--follow-activation` starts a newer committed activation after an authenticated clean retirement, within `--max-runs`. Other flags: `--post-rollback-probes`, `--e-process-alpha`, `--cooldown-ms`, `--retire-on-activation`, `--json`. |
+| `franken-node deploy supervise <name>` | Supervise the active release across crash-only microreboots with e-process post-rollback verification. Use `--probe-rollback <digest>` for fresh guest runs on a specific committed rollback. The mutually exclusive `--follow-activation` starts a newer committed activation after an authenticated clean retirement, within `--max-runs`. Other flags include `--post-rollback-probes`, `--e-process-alpha`, `--cooldown-ms`, `--retire-on-activation`, `--json`. |
 
 ### Ops and diagnostics
 
@@ -1859,7 +1859,7 @@ receipt signing key, and emit `franken-node/deploy-cli/v1` with `--json`
 | `franken-node ops operator-console` | Run the interactive `frankentui::Model` operator console over live workspace `doctor` and `fleet` stores (`--keys` event script or `--interactive-stdin` event loop). Flags: `--workspace`, `--zone`, `--keys`, `--interactive-stdin`, `--width`, `--height`, `--structured-logs-jsonl`, `--json`. |
 | `franken-node ops contract-and-transport-audit` | Audit live operator JSON output contracts alongside W3C trace correlation, anti-amplification bounds, control-frame decode guardrails, pre-staging budgets, and strict loop checkpoint guards. Flags: `--workspace`, `--trace-id`, `--json`. |
 | `franken-node doctor workspace-pressure` | Probe local disk, memory, RCH slots, and build counts; apply balanced/conservative/permissive pressure policy. Default human report is stdout. `--human-output <path>` writes that report to a file (not a boolean flag). Flags: `--json`, `--output`, `--human-output`, `--conservative`, `--permissive` (failures `franken-node/doctor-error-cli/v1`). |
-| `franken-node doctor expected-loss-actions` | Rank live observations or a saved `doctor workspace-pressure --json` report (`--from-report`) by value of information. Match `recovery_guidance` to each recommendation by `action_id`. The reason explains why rollback is unavailable. Doctor never executes `inspection_argv`. Running a status command yourself can take a lock. Imported reports supply no commands, and doctor withholds deployment commands for unverifiable history. Options include `--top-k` (default 5), `--operator`, `--conservative`, `--permissive` and `--json`. |
+| `franken-node doctor expected-loss-actions` | Rank live observations or a saved `doctor workspace-pressure --json` report (`--from-report`) by value of information. Match `recovery_guidance` to each recommendation by `action_id`. Its `recovery_preflights` explain which checks passed, failed or remain unknown. Doctor never executes `inspection_argv`. Running a status command yourself can take a lock. Imported reports supply no commands, and doctor withholds deployment commands for unverifiable history. Options include `--top-k` (default 5), `--operator`, `--conservative`, `--permissive` and `--json`. |
 | `franken-node doctor close-condition` | Emit dual-oracle close-condition receipt. Human output names declared L1 `pass_rate`, `node_canonical_observation_passes`, `node_canonical_unscored_fail_ids`, and `child_process_native_eval_aborts` (those remain fail; not recategorized as pass). Flags: `--json` (failures `franken-node/doctor-error-cli/v1`). |
 | `franken-node doctor evidence-readiness` | Report evidence readiness from an `--input` snapshot (not a live broker). `--input` is handler-required so `--json` failures emit `franken-node/doctor-error-cli/v1` instead of a human clap error. Flags: `--json`. |
 | `franken-node doctor process-spawn-readiness` | Securely resolve (or accept `--bubblewrap-path` for) a root-owned, non-setuid, non-writable Bubblewrap binary and run a bounded functional user/PID/cgroup/IPC/UTS namespace probe. Returns non-zero with `unavailable` or `unsupported`; readiness by itself does not grant `process_spawn` or replace the signed opt-in. Flags: `--bubblewrap-path`, `--json` (failures `franken-node/doctor-error-cli/v1`). |
@@ -10192,7 +10192,19 @@ record and readiness remain intact.
   recovery and the replacement attempt's sequence. The active release and
   committed history describe the current pointer. Inspection does not complete
   a transition or grant authority to execute it.
-- `deploy reconcile <name> --operator-id <op> [--json]` completes an interrupted
+- For a pending crash rollback, `doctor expected-loss-actions --operator <op>
+  --json` reports a read-only assessment under `recovery_guidance`. Each
+  `franken-node/recovery-preflight/v1` assessment names the checks in bit order
+  from low to high. They cover the parsed command, operator and deployment
+  scope, signed prior target, current activation chain and policy revision,
+  publisher approval, compatible holds and the reserved crash nonce.
+  The operator label must match the signed policy and grants no credentials.
+  Unknown observations block eligibility, including unreachable fleet state.
+  A mask of 127 qualifies only for a live preflight. Reconciliation still
+  checks current trust and revocation. The listed stages describe what must
+  happen. Safe mode alone supplies no verified inverse.
+- `deploy reconcile <name> --operator-id <op> [--expected-pending-digest <digest>]
+  [--json]` completes an interrupted
   signed activation transaction. The transaction records the intended
   activation and any crash recovery before the history, recovery receipt and
   active pointer are committed. Reconciliation verifies that intent and the
@@ -10200,9 +10212,23 @@ record and readiness remain intact.
   trust. A rollback also requires the recorded recovery policy and known-good
   readiness to remain valid. Altered or missing intent, conflicting records,
   changed source and revoked targets stay contained. Successful reconciliation
-  returns `reconciled: true`; repeating it returns `reconciled: false`.
-  It never starts or repeats an application run: use `deploy run` explicitly
-  after inspecting the outcome.
+  returns `reconciled: true`. Save `pending_activation.transaction_digest`
+  from `deploy status --json` before reconciling. With that digest supplied,
+  a different or already consumed intent fails under the deployment lock.
+  An unpinned retry with no pending transaction returns `reconciled: false`.
+  Reconciliation never starts a workload. A completed crash rollback reports
+  `recovery_stage` as `pointer_committed`.
+- `deploy supervise <name> --probe-rollback <digest> --json` uses that same
+  digest after the rollback commits. **This runs the real guest repeatedly.**
+  Use it only when repeated execution and its side effects are safe. It
+  requires the exact active rollback, unchanged policy, compatible local
+  fleet and safe-mode state, and fresh admission. A configured remote fleet
+  or missing configured fleet store blocks this local check. The supervisor
+  retires on an activation change, even for the same release, and rejects
+  `--follow-activation`. Each invocation starts a new health monitor.
+  Earlier successes earn no credit. Only sustained health on the pinned
+  activation yields `recovery_stage` of `restored` and a `restored_activation`.
+  Exhausting `--max-runs` while still observing returns a nonzero exit.
 - `deploy supersede <name> --expected-pending-digest <digest> --release <id>
   --operator-id <op> --reason <reason> [--json]` replaces a pending decision
   that cannot or should not complete, such as a rollback whose target was

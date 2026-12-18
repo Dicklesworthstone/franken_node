@@ -282,6 +282,33 @@ pub(crate) enum FleetMaintenanceRequest<'a> {
     },
 }
 
+/// A permissive telemetry count must never certify a missing, legacy, redirected
+/// or unavailable configured store. Standalone workspaces need no enrollment.
+pub(crate) fn recovery_fleet_clear(root: &Path) -> Option<bool> {
+    let resolved = config::Config::resolve_for_fleet(None, config::CliOverrides::default()).ok()?;
+    let fleet = &resolved.config.fleet;
+    if fleet.control_plane_url.is_some() {
+        return None;
+    }
+    let configured = fleet.state_dir.is_some();
+    let directory = if configured {
+        resolve_fleet_state_dir(root, &resolved).ok()?
+    } else {
+        root.join(".franken-node/state/fleet")
+    };
+    match std::fs::symlink_metadata(&directory) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !configured => Some(true),
+        Ok(meta) if meta.is_dir() => {
+            // init creates this empty directory even without fleet enrollment.
+            if !configured && std::fs::read_dir(&directory).ok()?.next().is_none() {
+                return Some(true);
+            }
+            fleet_transport_durable::recovery_holds_clear(&directory).ok()?
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn resolve_fleet_state_dir(
     project_root: &Path,
     resolved: &config::ResolvedConfig,

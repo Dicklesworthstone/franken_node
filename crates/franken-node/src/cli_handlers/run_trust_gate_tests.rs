@@ -559,6 +559,7 @@ mod run_trust_gate_tests {
         fn args(&self, follow: bool, max_runs: u32) -> cli::DeploySuperviseArgs {
             cli::DeploySuperviseArgs {
                 name: "follow".to_owned(),
+                probe_rollback: None,
                 max_runs,
                 post_rollback_probes: 1,
                 e_process_alpha: 0.05,
@@ -795,7 +796,8 @@ mod run_trust_gate_tests {
             CrashLoopAction, CrashLoopEvidence, DeploymentPolicy, HealthEvent, POLICY_SCHEMA,
             RestartPolicy,
         };
-        for same_release in [false, true] {
+        for case in ["replaced", "reactivated", "crash", "replay"] {
+            let same_release = case == "reactivated";
             let fixture = DeploymentContinuationFixture::new();
             for id in ["good", "bad", "operator-release"] {
                 fixture.install(id);
@@ -841,7 +843,7 @@ mod run_trust_gate_tests {
                 &args,
                 &|_| Ok(()),
                 &mut |_, release| {
-                    if release.release_id == "bad" {
+                    if release.release_id == "bad" || case == "crash" {
                         return Ok((
                             DeployRunVerdict::CrashLoop(CrashLoopEvidence {
                                 session_nonce: uuid::Uuid::now_v7().to_string(),
@@ -866,7 +868,7 @@ mod run_trust_gate_tests {
                     }
                     assert_eq!(release.release_id, "good");
                     healthy_probes += 1;
-                    if healthy_probes == 2 {
+                    if healthy_probes == 2 && case != "replay" {
                         fixture.activate(if same_release {
                             "good"
                         } else {
@@ -875,7 +877,11 @@ mod run_trust_gate_tests {
                     }
                     Ok((
                         DeployRunVerdict::Healthy {
-                            receipt_id: format!("native-session:probe-{healthy_probes}"),
+                            receipt_id: if case == "replay" {
+                                "previous-healthy".to_owned()
+                            } else {
+                                format!("native-session:probe-{healthy_probes}")
+                            },
                         },
                         0,
                         serde_json::json!({}),
@@ -884,6 +890,34 @@ mod run_trust_gate_tests {
             )
             .unwrap();
             assert_eq!(code, 1, "{report}");
+            assert!(report["restored_activation"].is_null());
+            assert!(report["recovery_stage"].is_null());
+            if case == "replay" {
+                assert_eq!(report["phase"], "post_rollback_verification_refused");
+                assert_eq!(report["attempts_executed"], 2);
+                assert_eq!(report["e_process_monitor"]["healthy_runs"], 0);
+                assert!(
+                    report["continuation_error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("reused an earlier health receipt")
+                );
+                continue;
+            }
+            if case == "crash" {
+                assert_eq!(report["phase"], "post_rollback_degraded_rejected");
+                assert_eq!(report["attempts_executed"], 2);
+                let good = fixture.store.health(&fixture.authority, "good").unwrap();
+                assert!(matches!(
+                    good.events.last(),
+                    Some(HealthEvent::CrashLoop { .. })
+                ));
+                assert_eq!(
+                    fixture.store.recoveries(&fixture.authority).unwrap().len(),
+                    1
+                );
+                continue;
+            }
             assert_eq!(
                 report["phase"], "post_rollback_activation_changed",
                 "{report}"

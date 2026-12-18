@@ -30,6 +30,7 @@ use frankenengine_node::control_plane::fleet_transport::{
 use frankenengine_node::control_plane::fleet_transport_durable::{
     DurableFleetTransport, FleetMetricCounts, FleetMutationExecution,
     count_active_quarantine_actions, count_node_statuses, fleet_metric_counts,
+    recovery_holds_clear,
 };
 use fsqlite::compat::TransactionExt;
 use fsqlite::{Connection, SqliteValue};
@@ -3826,10 +3827,39 @@ fn metrics_keep_identically_named_incidents_in_distinct_zones() -> anyhow::Resul
             count_active_quarantine_actions(dir.path())?,
             active_quarantines
         );
+        assert_eq!(
+            recovery_holds_clear(dir.path())?,
+            Some(active_quarantines == 0)
+        );
         assert_eq!(count_node_statuses(dir.path())?, 2);
         assert_eq!(snapshot()?, before, "observing the fleet must not flush it");
     }
     Ok(())
+}
+
+#[test]
+fn recovery_observation_requires_every_fleet_hold_to_clear_without_creating_state() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(recovery_holds_clear(dir.path()).unwrap(), None);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let mut transport = DurableFleetTransport::new(dir.path()).unwrap();
+    transport.initialize().unwrap();
+    transport
+        .publish_action(&maintenance_action("hold", "all", None))
+        .unwrap();
+    assert_eq!(count_active_quarantine_actions(dir.path()).unwrap(), 0);
+    assert_eq!(recovery_holds_clear(dir.path()).unwrap(), Some(false));
+    transport
+        .publish_action(&sample_action("q-1", "inc-1"))
+        .unwrap();
+    transport
+        .publish_action(&maintenance_action("resume", "all", Some("hold")))
+        .unwrap();
+    assert_eq!(recovery_holds_clear(dir.path()).unwrap(), Some(false));
+    transport
+        .publish_action(&release_action("r-1", "inc-1"))
+        .unwrap();
+    assert_eq!(recovery_holds_clear(dir.path()).unwrap(), Some(true));
 }
 
 #[test]

@@ -26,6 +26,166 @@ pub const COPILOT_DEGRADED_WARNING: &str = "COPILOT_DEGRADED_WARNING";
 pub const COPILOT_STREAM_STARTED: &str = "COPILOT_STREAM_STARTED";
 pub const COPILOT_STREAM_UPDATED: &str = "COPILOT_STREAM_UPDATED";
 
+/// Advisory only. A matching policy identity is meaningful only in a deployment
+/// authenticated with its own authority. A caller-supplied label grants nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryCandidate {
+    InspectionOnly,
+    ReconcileRollback,
+}
+
+/// Missing observations stay unknown. Neither saved reports nor CLI strings
+/// may deserialize a successful preflight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RecoveryObservations {
+    pub typed_inverse: Option<bool>,
+    pub authorized_actor_and_scope: Option<bool>,
+    pub signed_prior_target: Option<bool>,
+    pub fresh_state_and_epoch: Option<bool>,
+    pub applicable_approval: Option<bool>,
+    pub compatible_holds: Option<bool>,
+    pub unused_nonce: Option<bool>,
+}
+
+const RECOVERY_GUARDS: [&str; 7] = [
+    "typed_inverse",
+    "authorized_actor_and_scope",
+    "signed_prior_target",
+    "fresh_state_and_epoch",
+    "applicable_approval",
+    "compatible_holds",
+    "unused_nonce",
+];
+
+impl RecoveryObservations {
+    fn mask(self) -> u8 {
+        [
+            self.typed_inverse,
+            self.authorized_actor_and_scope,
+            self.signed_prior_target,
+            self.fresh_state_and_epoch,
+            self.applicable_approval,
+            self.compatible_holds,
+            self.unused_nonce,
+        ]
+        .into_iter()
+        .enumerate()
+        .fold(0, |mask, (bit, fact)| {
+            mask | (u8::from(fact == Some(true)) << bit)
+        })
+    }
+}
+
+/// Preflight lists required stages. Only the executor can report a reached stage.
+/// Restored requires fresh, sustained, authenticated health on the intended activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryStage {
+    PendingRollback,
+    ReleaseReverified,
+    PointerCommitted,
+    Restored,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryDecision {
+    NoInverse,
+    BudgetExhausted,
+    Blocked,
+    EligibleForPreflight,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecoveryPreflight {
+    pub schema_version: &'static str,
+    pub candidate: RecoveryCandidate,
+    pub guard_order: &'static [&'static str; 7],
+    pub observations: RecoveryObservations,
+    pub satisfied_mask: u8,
+    pub decision: RecoveryDecision,
+    pub required_stages: Vec<RecoveryStage>,
+}
+
+// Check the authority, intended release and approval before verification.
+// Check the activation epoch and nonce at commit. Holds must remain compatible
+// all the way through observation of the new healthy run.
+type RecoveryEdge = (RecoveryStage, RecoveryStage, u8);
+const ROLLBACK_EDGES: &[RecoveryEdge] = {
+    use RecoveryStage::{PendingRollback, PointerCommitted, ReleaseReverified, Restored};
+    &[
+        (PendingRollback, ReleaseReverified, 0b001_0111),
+        (ReleaseReverified, PointerCommitted, 0b110_1000),
+        (PointerCommitted, Restored, 0b010_0000),
+    ]
+};
+
+/// Shortest predecessor path, with declaration order breaking ties. A cycle
+/// cannot prove restoration. Only the complete v1 guard set may be proposed.
+fn recovery_path(
+    edges: &[RecoveryEdge],
+    limit: usize,
+    time_limit: Duration,
+) -> Result<Vec<RecoveryStage>, RecoveryDecision> {
+    use std::collections::VecDeque;
+    use std::time::Instant;
+    let start = Instant::now();
+    let mut queue = VecDeque::from([(vec![RecoveryStage::Restored], 0_u8)]);
+    let mut visited = 0;
+    while let Some((path, required)) = queue.pop_front() {
+        if visited >= limit || start.elapsed() >= time_limit {
+            return Err(RecoveryDecision::BudgetExhausted);
+        }
+        visited += 1;
+        if path.first() == Some(&RecoveryStage::PendingRollback) {
+            if required == 0x7f {
+                return Ok(path);
+            }
+            continue;
+        }
+        for &(from, to, guards) in edges {
+            if path.first() == Some(&to) && !path.contains(&from) {
+                if visited + queue.len() >= limit || start.elapsed() >= time_limit {
+                    return Err(RecoveryDecision::BudgetExhausted);
+                }
+                let mut prior = path.clone();
+                prior.insert(0, from);
+                queue.push_back((prior, required | guards));
+            }
+        }
+    }
+    Err(RecoveryDecision::NoInverse)
+}
+
+impl RecoveryPreflight {
+    #[must_use]
+    pub fn assess(candidate: RecoveryCandidate, observations: RecoveryObservations) -> Self {
+        let edges = match candidate {
+            RecoveryCandidate::InspectionOnly => &[][..],
+            RecoveryCandidate::ReconcileRollback => ROLLBACK_EDGES,
+        };
+        let satisfied_mask = observations.mask();
+        let (decision, required_stages) = match recovery_path(edges, 64, Duration::from_millis(100))
+        {
+            Err(reason) => (reason, Vec::new()),
+            Ok(stages) if satisfied_mask == 0x7f => {
+                (RecoveryDecision::EligibleForPreflight, stages)
+            }
+            Ok(stages) => (RecoveryDecision::Blocked, stages),
+        };
+        Self {
+            schema_version: "franken-node/recovery-preflight/v1",
+            candidate,
+            guard_order: &RECOVERY_GUARDS,
+            observations,
+            satisfied_mask,
+            decision,
+            required_stages,
+        }
+    }
+}
+
 // ── Expected-loss vector ─────────────────────────────────────────────────────
 
 /// Expected-loss vector with named dimensions.
@@ -526,6 +686,123 @@ impl ActionRecommendationEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn observations(bits: [Option<bool>; 7]) -> RecoveryObservations {
+        RecoveryObservations {
+            typed_inverse: bits[0],
+            authorized_actor_and_scope: bits[1],
+            signed_prior_target: bits[2],
+            fresh_state_and_epoch: bits[3],
+            applicable_approval: bits[4],
+            compatible_holds: bits[5],
+            unused_nonce: bits[6],
+        }
+    }
+
+    // Independent forward rule. It has no masks, graph edges or planner calls.
+    fn forward_accepts(facts: RecoveryObservations) -> bool {
+        let recognized =
+            facts.typed_inverse == Some(true) && facts.authorized_actor_and_scope == Some(true);
+        let can_verify = recognized
+            && facts.signed_prior_target == Some(true)
+            && facts.applicable_approval == Some(true);
+        let can_commit = can_verify
+            && facts.fresh_state_and_epoch == Some(true)
+            && facts.unused_nonce == Some(true);
+        can_commit && facts.compatible_holds == Some(true)
+    }
+
+    #[test]
+    fn recovery_preflight_matches_forward_protocol_and_rejects_all_unknowns() {
+        use RecoveryCandidate::{InspectionOnly, ReconcileRollback};
+        use RecoveryDecision::{Blocked, EligibleForPreflight, NoInverse};
+
+        let mut eligible = Vec::new();
+        let mut omission_witnesses: [Vec<u8>; 7] = Default::default();
+        for mask in 0_u8..128 {
+            let facts = observations(std::array::from_fn(|i| Some(mask & (1 << i) != 0)));
+            let plan = RecoveryPreflight::assess(ReconcileRollback, facts);
+            assert_eq!(plan.satisfied_mask, mask);
+            let passes = plan.decision == EligibleForPreflight;
+            assert_eq!(passes, forward_accepts(facts), "{mask:#x}");
+            if passes {
+                eligible.push(mask);
+            }
+            if mask == 126 {
+                assert_eq!(facts.typed_inverse, Some(false));
+                assert_eq!(plan.decision, Blocked);
+            }
+            for (bit, witnesses) in omission_witnesses.iter_mut().enumerate() {
+                // Mutate only this guard, leaving all other assignments intact.
+                let mut changed = std::array::from_fn(|i| Some(mask & (1 << i) != 0));
+                changed[bit] = Some(true);
+                let mutant = RecoveryPreflight::assess(ReconcileRollback, observations(changed));
+                if !passes && mutant.decision == EligibleForPreflight {
+                    witnesses.push(mask);
+                }
+            }
+        }
+        assert_eq!(eligible, [127]);
+        for (bit, witnesses) in omission_witnesses.into_iter().enumerate() {
+            assert_eq!(witnesses, [127 ^ (1 << bit)]);
+            let mut fields = [Some(true); 7];
+            fields[bit] = None;
+            let plan = RecoveryPreflight::assess(ReconcileRollback, observations(fields));
+            assert_eq!(plan.decision, Blocked);
+            assert_eq!(plan.satisfied_mask, 127 ^ (1 << bit));
+            let json = serde_json::to_value(&plan).unwrap();
+            let observed = json["observations"].as_object().unwrap();
+            assert_eq!(
+                observed.get(plan.guard_order[bit]),
+                Some(&serde_json::Value::Null)
+            );
+        }
+        let inspection = RecoveryPreflight::assess(InspectionOnly, observations([Some(true); 7]));
+        assert_eq!(inspection.decision, NoInverse);
+        assert!(inspection.required_stages.is_empty());
+    }
+
+    #[test]
+    fn recovery_path_is_bounded_cycle_safe_and_stable_on_ties() {
+        use RecoveryDecision::{BudgetExhausted, NoInverse};
+        use RecoveryStage::{PendingRollback, PointerCommitted, ReleaseReverified, Restored};
+        let time = Duration::from_millis(100);
+        let cycle = [
+            (ReleaseReverified, Restored, 127),
+            (PointerCommitted, ReleaseReverified, 127),
+            (ReleaseReverified, PointerCommitted, 127),
+        ];
+        assert_eq!(recovery_path(&cycle, 64, time), Err(NoInverse));
+        assert_eq!(recovery_path(&[], 64, time), Err(NoInverse));
+        assert_eq!(
+            recovery_path(&[(PendingRollback, Restored, 126)], 64, time),
+            Err(NoInverse)
+        );
+        assert_eq!(recovery_path(ROLLBACK_EDGES, 3, time), Err(BudgetExhausted));
+        assert_eq!(
+            recovery_path(ROLLBACK_EDGES, 64, Duration::ZERO),
+            Err(BudgetExhausted)
+        );
+        assert_eq!(
+            recovery_path(ROLLBACK_EDGES, 4, time).unwrap(),
+            [
+                PendingRollback,
+                ReleaseReverified,
+                PointerCommitted,
+                Restored
+            ]
+        );
+        let tie = [
+            (ReleaseReverified, Restored, 127),
+            (PointerCommitted, Restored, 127),
+            (PendingRollback, PointerCommitted, 127),
+            (PendingRollback, ReleaseReverified, 127),
+        ];
+        assert_eq!(
+            recovery_path(&tie, 64, time).unwrap(),
+            [PendingRollback, ReleaseReverified, Restored]
+        );
+    }
 
     fn make_state(degraded: bool) -> SystemState {
         SystemState {

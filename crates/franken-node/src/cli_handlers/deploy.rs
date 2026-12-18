@@ -402,16 +402,20 @@ pub(crate) fn verify_deploy_release(release: &runtime::deployment::ReleaseRecord
     verified_deploy_launch_operand(release).map(|_| ())
 }
 
-pub(crate) fn verified_deploy_launch_operand(
-    release: &runtime::deployment::ReleaseRecord,
-) -> Result<&str> {
-    #[cfg(not(unix))]
-    {
-        let _ = release;
-        anyhow::bail!("deployment release verification requires Unix");
-    }
-    #[cfg(unix)]
-    {
+/// Read-only source checks shared by doctor and launch admission. Keep the
+/// containment scopes alive through the later trust and compatibility checks.
+#[cfg(unix)]
+struct InspectedDeploySource {
+    directory: PathBuf,
+    release_config: config::ResolvedConfig,
+    containment_permit: runtime::safe_mode::GuestExecutionPermit,
+    capsule_permit: Option<runtime::safe_mode::GuestExecutionPermit>,
+    launch_from_release_root: bool,
+}
+
+#[cfg(unix)]
+impl InspectedDeploySource {
+    fn read(release: &runtime::deployment::ReleaseRecord) -> Result<Self> {
         use supply_chain::module_resolution_graph::file_resolution::{
             SymlinkPolicy,
             source_graph::{GraphOptions, capture},
@@ -533,20 +537,62 @@ pub(crate) fn verified_deploy_launch_operand(
         for probe in &captured.report().probes {
             operator_requirements.verify_operator_module_path(&directory, &probe.path)?;
         }
+        Ok(Self {
+            directory,
+            release_config,
+            containment_permit,
+            capsule_permit,
+            launch_from_release_root,
+        })
+    }
+
+    fn recheck_containment(&self) -> Result<()> {
+        self.containment_permit.recheck()?;
+        if let Some(permit) = &self.capsule_permit {
+            permit.recheck()?;
+        }
+        Ok(())
+    }
+}
+
+/// Inspect signed source selection without opening a writable trust registry.
+/// This deliberately returns no launch operand or execution authority.
+pub(crate) fn check_recovery_approval(release: &runtime::deployment::ReleaseRecord) -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = release;
+        anyhow::bail!("deployment release verification requires Unix");
+    }
+    #[cfg(unix)]
+    InspectedDeploySource::read(release)?.recheck_containment()
+}
+
+pub(crate) fn verified_deploy_launch_operand(
+    release: &runtime::deployment::ReleaseRecord,
+) -> Result<&str> {
+    #[cfg(not(unix))]
+    {
+        let _ = release;
+        anyhow::bail!("deployment release verification requires Unix");
+    }
+    #[cfg(unix)]
+    {
+        let source = InspectedDeploySource::read(release)?;
         // Use the same runtime dependency capture and authenticated registry
         // as the release's own `run`, including aliases and transitive packages.
         // Healthy history cannot authorize a dependency revoked since that
         // run, or an untracked dependency under the release's strict policy.
         // Capsule package identities are independently merged by the approval;
         // absent live metadata cannot remove their current trust requirements.
-        let dependencies = supply_chain::trust_card::CapturedDependencyTrust::capture(&directory)
-            .context("release dependency graph is unreadable")?;
+        let dependencies =
+            supply_chain::trust_card::CapturedDependencyTrust::capture(&source.directory)
+                .context("release dependency graph is unreadable")?;
         let requirements = ops::engine_dispatcher::RunTrustRequirements::new(&[], &[], false)?
             .with_dependency_capture(dependencies)?
             .with_registry_artifact_approval(release.approval.clone())?;
         ops::engine_dispatcher::validate_execution_trust(
-            &directory,
-            &release_config.config,
+            &source.directory,
+            &source.release_config.config,
             &requirements,
             current_unix_secs(),
         )
@@ -557,13 +603,10 @@ pub(crate) fn verified_deploy_launch_operand(
             "release was admitted under {} but this build is {current}; re-admit it with `deploy install`",
             release.engine_compatibility
         );
-        containment_permit.recheck()?;
-        if let Some(permit) = capsule_permit {
-            permit.recheck()?;
-        }
+        source.recheck_containment()?;
         // Launch from the same release root used by the publisher. Passing a
         // nested selected file instead could choose a different package root.
-        Ok(if launch_from_release_root {
+        Ok(if source.launch_from_release_root {
             "."
         } else {
             release.entrypoint.as_str()
@@ -759,15 +802,23 @@ pub(crate) fn handle_deploy_reconcile(
     let activation = store.reconcile_pending(
         &lock,
         &authority,
+        args.expected_pending_digest.as_deref(),
         current_unix_secs(),
         &verify_deploy_release,
     )?;
+    let stage = activation.as_ref().and_then(|record| {
+        record
+            .recovery_sequence
+            .map(|_| frankenengine_node::security::copilot_engine::RecoveryStage::PointerCommitted)
+    });
     Ok(serde_json::json!({
         "schema_version": DEPLOY_CLI_SCHEMA_VERSION,
         "command": "deploy.reconcile",
         "ok": true,
         "deployment": store.name(),
         "operator_id": operator_id,
+        "expected_pending_digest": args.expected_pending_digest,
+        "recovery_stage": stage,
         "reconciled": activation.is_some(),
         "activation": activation,
         "workload_started": false,
@@ -1484,6 +1535,32 @@ pub(crate) fn deploy_rollback_refusal_phase(
     }
 }
 
+fn verify_probe_pin(
+    store: &runtime::deployment::DeploymentStore,
+    lock: &runtime::deployment::DeploymentLock,
+    authority: &runtime::deployment::DeploymentAuthority,
+    digest: &str,
+) -> Result<(
+    runtime::deployment::ActivationRecord,
+    runtime::deployment::RecoveryRecord,
+)> {
+    let rollback = store.committed_rollback(lock, authority, digest)?;
+    enforce_deploy_safe_mode(store)?;
+    let alternate = store
+        .project_root()
+        .join(".franken-node/state/safe-mode/state.json");
+    anyhow::ensure!(
+        !runtime::safe_mode::read_persisted_safe_mode(&alternate)?
+            .is_some_and(|controller| controller.is_active()),
+        "rollback probe blocked by operator safe mode"
+    );
+    anyhow::ensure!(
+        super::fleet::recovery_fleet_clear(store.project_root()) == Some(true),
+        "rollback probe requires a clear local fleet hold observation"
+    );
+    Ok(rollback)
+}
+
 pub(crate) fn supervise_deploy_runs_with(
     store: &runtime::deployment::DeploymentStore,
     authority: &runtime::deployment::DeploymentAuthority,
@@ -1535,6 +1612,23 @@ pub(crate) fn supervise_deploy_runs_with(
     let mut final_phase = "max_runs_completed";
     let mut final_exit_code = 0_i32;
     let mut last_release_id = String::new();
+
+    // Explicit recovery after a separate reconciliation. Past health is
+    // evidence for selecting the target, never a sample in this new monitor.
+    if let Some(digest) = args.probe_rollback.as_deref() {
+        anyhow::ensure!(
+            !args.follow_activation,
+            "rollback probes cannot follow another activation"
+        );
+        let lock = store.lock()?;
+        let (pin, recovery) = verify_probe_pin(store, &lock, authority, digest)?;
+        e_process_monitor = Some(
+            EProcessHealthMonitor::new(pin.release_id.clone(), e_process_cfg)
+                .map_err(|err| anyhow::anyhow!(err))?,
+        );
+        recovery_activation_pin = Some(pin);
+        recovery_json = Some(serde_json::to_value(recovery)?);
+    }
 
     for run_index in 0..args.max_runs {
         if run_index > 0 && args.cooldown_ms > 0 {
@@ -1666,6 +1760,49 @@ pub(crate) fn supervise_deploy_runs_with(
                         );
                         break;
                     }
+                    // A replayed receipt is idempotent in the store, but it
+                    // cannot earn another sample in the sequential test.
+                    let check_sample = || -> Result<()> {
+                        if let Some(digest) = args.probe_rollback.as_deref() {
+                            verify_probe_pin(store, &lock, authority, digest)?;
+                        } else {
+                            let policy = store.policy(authority)?;
+                            anyhow::ensure!(
+                                policy.on_crash_loop == CrashLoopAction::Rollback
+                                    && policy.restart == RestartPolicy::Automatic,
+                                "automatic restart policy changed during the rollback probe"
+                            );
+                            store
+                                .enforce_release_execution_health(authority, &release.release_id)?;
+                            enforce_deploy_safe_mode(store)?;
+                        }
+                        runtime::safe_mode::enforce_project_safe_mode(&release.release_dir)?;
+                        let health = store.health(authority, &release.release_id)?;
+                        anyhow::ensure!(
+                            !health.events.iter().any(|event| matches!(
+                                event, HealthEvent::HealthyRun { receipt_id: seen, .. } if seen == &receipt_id
+                            )),
+                            "rollback probe reused an earlier health receipt"
+                        );
+                        Ok(())
+                    };
+                    if recovery_activation_pin.is_some()
+                        && let Err(error) = check_sample()
+                    {
+                        attempts.push(serde_json::json!({
+                            "attempt": run_index + 1,
+                            "release_id": release.release_id,
+                            "activation_sequence": activation.sequence,
+                            "verdict": "post_rollback_verification_refused",
+                            "receipt_id": receipt_id,
+                            "exit_code": child_exit_code,
+                            "run": child_report,
+                        }));
+                        final_phase = "post_rollback_verification_refused";
+                        final_exit_code = 1;
+                        continuation_error = Some(format!("{error:#}"));
+                        break;
+                    }
                     store.record_health(
                         &lock,
                         authority,
@@ -1745,6 +1882,15 @@ pub(crate) fn supervise_deploy_runs_with(
                     crash_events.push(ev);
                 }
                 if let Some(monitor) = e_process_monitor.as_mut() {
+                    // This branch ends the probe without starting a second
+                    // recovery. Retain the crash mark just as on a normal run.
+                    let lock = store.lock()?;
+                    store.record_health(
+                        &lock,
+                        authority,
+                        &release.release_id,
+                        HealthEvent::CrashLoop { evidence },
+                    )?;
                     let obs = monitor.observe_run(true);
                     attempts.push(serde_json::json!({
                         "attempt": run_index + 1,
@@ -1974,6 +2120,14 @@ pub(crate) fn supervise_deploy_runs_with(
     let e_process_summary = e_process_monitor
         .as_ref()
         .map(EProcessHealthMonitor::snapshot);
+    let restored = recovery_activation_pin.as_ref().filter(|pin| {
+        final_exit_code == 0
+            && final_phase == "rolled_back_sustained_healthy"
+            && e_process_summary.as_ref().is_some_and(|observed| {
+                observed.state == EProcessState::SustainedHealthCertified
+                    && observed.release_id == pin.release_id
+            })
+    });
     let report = serde_json::json!({
         "schema_version": DEPLOY_SUPERVISE_CLI_SCHEMA_VERSION,
         "command": "deploy.supervise",
@@ -1982,7 +2136,10 @@ pub(crate) fn supervise_deploy_runs_with(
         "phase": final_phase,
         "ok": final_exit_code == 0,
         "max_runs": args.max_runs,
-        "retire_on_activation": args.retire_on_activation || args.follow_activation,
+        "retire_on_activation": args.retire_on_activation || args.follow_activation || args.probe_rollback.is_some(),
+        "probe_rollback": args.probe_rollback,
+        "restored_activation": restored,
+        "recovery_stage": restored.map(|_| frankenengine_node::security::copilot_engine::RecoveryStage::Restored),
         "follow_activation": args.follow_activation,
         "continuation_error": continuation_error,
         "post_rollback_probes": args.post_rollback_probes,
@@ -2011,9 +2168,14 @@ pub(crate) fn handle_deploy_supervise(
                     store.active(&authority)?.as_ref() == Some(activation),
                     "deployment activation changed before the supervised child spawn"
                 );
-                let restriction = (args.retire_on_activation || args.follow_activation)
-                    .then(|| store.capture_activation_restriction(&lock, &authority, activation))
-                    .transpose()?;
+                if let Some(digest) = args.probe_rollback.as_deref() {
+                    verify_probe_pin(&store, &lock, &authority, digest)?;
+                }
+                let restriction = (args.retire_on_activation
+                    || args.follow_activation
+                    || args.probe_rollback.is_some())
+                .then(|| store.capture_activation_restriction(&lock, &authority, activation))
+                .transpose()?;
                 spawn_deploy_release_child(
                     &store,
                     &authority,
@@ -2102,9 +2264,10 @@ pub(crate) fn render_deploy_human(report: &serde_json::Value) -> String {
                 .filter(|value| !value.is_null())
             {
                 lines.push(format!(
-                    "  pending activation #{} for release {}; transaction={}; use deploy reconcile to complete or deploy supersede to select a replacement",
+                    "  pending activation #{} for release {} (transaction={}). Use deploy reconcile --operator-id <operator> --expected-pending-digest {} -- {deployment} to bind completion to this intent or deploy supersede to select a replacement",
                     pending["activation"]["sequence"],
                     pending["activation"]["release_id"].as_str().unwrap_or(""),
+                    pending["transaction_digest"].as_str().unwrap_or(""),
                     pending["transaction_digest"].as_str().unwrap_or("")
                 ));
             }

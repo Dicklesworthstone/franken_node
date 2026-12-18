@@ -1,6 +1,7 @@
 """Bounded recovery schedules and live CLI projections for bd-reality-20260923-26n9r.153.
 
 python3 tests/e2e/recovery_attempts.py --bin target/debug/franken-node --output-dir NEW
+Add --advice for the live recovery preflight and digest binding checks (.142).
 Only export attempts.jsonl and model.json. The private fixture tree contains keys.
 The explorer models one intent. An explicit new run starts a different operation.
 """
@@ -285,17 +286,21 @@ class Trial:
         for path in files:
             self.inputs[str(path.relative_to(self.root))] = file_digest(path)
 
-    def call(self, cwd, args, expected, check=None, interrupt=None, exit_code=0):
+    def call(self, cwd, args, expected, check=None, interrupt=None, exit_code=0, text=False):
         """Keep exit, input pins and failure evidence even if the command produced no JSON."""
         with self.lock:
             self.index += 1
             number = self.index
         git = args[0] == "git"
-        cmd = [self.git or "git", *args[1:]] if git else [str(self.binary), *args, "--json"]
+        cmd = [self.git or "git", *args[1:]] if git else [str(self.binary), *args]
+        if not git and not text:
+            cmd.append("--json")
         pretty = [str(x).replace(str(self.root), "$FIXTURE").replace(str(self.binary), "$BIN")
                   for x in cmd]
-        row = dict(claim_id="bd-reality-20260923-26n9r.153", trace_id=self.trace,
-                   policy_id="authenticated-recovery-v1", evidence_id=f"{self.trace}-{number}",
+        advice = self.trace in ("safe-mode", "parser", "pinned")
+        row = dict(claim_id="bd-reality-20260923-26n9r." + ("142" if advice else "153"),
+                   trace_id=self.trace, evidence_id=f"{self.trace}-{number}",
+                   policy_id="franken-node/recovery-preflight/v1" if advice else "authenticated-recovery-v1",
                    argv=pretty, cwd=str(cwd.relative_to(self.root)), binary_sha256=self.pin,
                    executable_sha256=self.git_pin if git else self.pin,
                    inputs_sha256=dict(self.inputs), expected=expected, observed="missing",
@@ -311,8 +316,11 @@ class Trial:
             row.update(exit=child.returncode, stdout_sha256=digest(out), stderr_sha256=digest(err),
                        observed="exited")
             require(child.returncode == (-signal.SIGKILL if interrupt else exit_code), "unexpected exit")
-            value = None if git or interrupt else json.loads(out)
-            if not git and not interrupt:
+            value = None
+            if text:
+                value = (out + err).decode()
+            elif not git and not interrupt:
+                value = json.loads(out)
                 require(isinstance(value, dict), "expected JSON object")
             if check:
                 check(value, row)
@@ -435,6 +443,97 @@ def interrupted(trial):
             trial.call(guest, ["incident", "sessions"], f"pending with {expected_count} append", inspect)
 
 
+def snapshot(root):
+    return {str(p.relative_to(root)): (file_digest(p), p.stat().st_mtime_ns)
+            for p in root.rglob("*") if p.is_file()}
+
+
+def inspect_advice(trial, project, action, reason, pending_digest=None):
+    before = snapshot(project / ".franken-node")
+    args = ["doctor", "expected-loss-actions", "--operator", "ops-1", "--top-k", "10"]
+
+    def inspect(value, row):
+        row["unchanged"] = before == snapshot(project / ".franken-node")
+        require(row["unchanged"], "inspection changed project state")
+        if isinstance(value, str):
+            row["unsupported_rollback"] = "deploy rollback" in value
+            require(not row["unsupported_rollback"] and reason in value, "wrong human advice")
+            return
+        recs = value["response"]["recommendations"]
+        rec = next((r for r in recs if r["action_id"] == action), None)
+        require(rec is not None, "missing recommendation")
+        row["rollback_validated"] = rec["rollback_validated"]
+        require(row["rollback_validated"] is False, "advice validates unsupported inverse")
+        advice = next((g for g in value["recovery_guidance"] if g["action_id"] == action), None)
+        require(advice is not None and advice["reason_code"] == reason, "wrong reason")
+        check = advice["recovery_preflights"][0]
+        row["decision"] = check["decision"]
+        require(check["schema_version"] == row["policy_id"] and row["decision"] == "no_inverse"
+                and check["satisfied_mask"] == 0 and check["observations"]["typed_inverse"] is False
+                and check["required_stages"] == [] and check["guard_order"] == [
+                    "typed_inverse", "authorized_actor_and_scope", "signed_prior_target",
+                    "fresh_state_and_epoch", "applicable_approval", "compatible_holds", "unused_nonce",
+                ], "unexpected preflight")
+        if pending_digest is not None:
+            pending = value["workspace_telemetry"]["pending_activations"]["app"]
+            require(pending["transaction_digest"] == pending_digest
+                    and pending["planned_rollback"] is False, "ordinary intent misidentified")
+            expected = ["franken-node", "deploy", "status", "--json", "--", "app"]
+        else:
+            expected = ["franken-node", "safe-mode", "status", "--json"]
+        require(advice["inspection_argv"] == [expected], "unexpected inspection command")
+
+    failed = False
+    for human in (False, True):
+        try:
+            trial.call(project, args, reason, inspect, text=human)
+        except Failed:
+            failed = True
+    return not failed
+
+
+def safe_mode(trial):
+    project = trial.root / "project"
+    project.mkdir()
+    trial.init(project, 'profile="balanced"\n')
+    trial.call(project, ["safe-mode", "enter", "--reason", "explicit-flag", "--trust-state-hash",
+                         "0" * 64, "--operator-id", "ops-1"], "enter safe mode")
+    trial.track(project / ".franken-node/safe-mode/state.json")
+    ok = inspect_advice(trial, project, "doctor-live-safe-mode-containment",
+                        "SAFE_MODE_NO_VERIFIED_INVERSE")
+    require(ok, "safe-mode guidance failed")
+
+
+def parser_checks(trial):
+    def help_text(value, row):
+        commands = {line.split()[0] for line in value.splitlines() if line.startswith("  ") and line.strip()}
+        require({"reconcile", "status"} <= commands and "rollback" not in commands, "wrong deploy help")
+
+    def unsupported(value, row):
+        require("unrecognized subcommand" in value and "rollback" in value,
+                "unsupported inverse accepted")
+
+    def supported(value, row):
+        require("--expected-pending-digest" in value and "--operator-id" in value, "missing pin option")
+
+    def supervised(value, row):
+        require("--probe-rollback" in value and "--follow-activation" in value, "missing rollback probe")
+
+    failed = False
+    for tail, title, check, code in (
+        (["--help"], "deploy help", help_text, 0),
+        (["rollback"], "unsupported rollback", unsupported, 2),
+        (["rollback", "--json"], "unsupported rollback with JSON requested", unsupported, 2),
+        (["reconcile", "--help"], "pinned reconcile option", supported, 0),
+        (["supervise", "--help"], "rollback probe option", supervised, 0),
+    ):
+        try:
+            trial.call(trial.root, ["deploy", *tail], title, check, text=True, exit_code=code)
+        except Failed:
+            failed = True
+    require(not failed, "parser contract failed")
+
+
 def deployed(trial):
     """Signed deployment control. Reconciliation alone is never a workload grant."""
     operator, publisher = trial.root / "operator", trial.root / "publisher"
@@ -507,8 +606,40 @@ def deployed(trial):
         require(report["ok"] is False and "run" not in report and not sink.exists()
                 and file_digest(intent) == original, "guest launched or intent changed while pending")
 
-    trial.call(operator, ["deploy", "status", "app"], "pending, no health", pending)
+    observed = trial.call(operator, ["deploy", "status", "app"], "pending, no health", pending)
     trial.call(operator, ["deploy", "run", "app"], "blocked pending activation", blocked, exit_code=1)
+
+    if trial.trace == "pinned":
+        pin = observed["pending_activation"]["transaction_digest"]
+        ok = inspect_advice(trial, operator, "doctor-live-deploy-reconcile",
+                            "DEPLOYMENT_NO_VERIFIED_INVERSE", pin)
+        command = ["deploy", "reconcile", "app", "--operator-id", "ops-1", "--expected-pending-digest"]
+
+        def mismatch(report, row):
+            require(report["ok"] is False and "pending activation identity changed" in report["error"]
+                    and file_digest(intent) == original and not sink.exists(), "wrong pin refusal")
+
+        def winner(report, row):
+            require(report["reconciled"] is True and report["expected_pending_digest"] == pin
+                    and report["activation"]["release_id"] == "1.0.0"
+                    and report["recovery_stage"] is None
+                    and report["workload_started"] is False and not sink.exists(), "wrong pinned result")
+
+        def ordinary(report, row):
+            require(report["ok"] is False and "not a rollback activation" in report["error"]
+                    and "attempts" not in report and not sink.exists(), "ordinary activation probed")
+
+        try:
+            trial.call(operator, [*command, "sha256:" + "0" * 64], "stale pin refused", mismatch, exit_code=1)
+        except Failed:
+            ok = False
+        trial.call(operator, [*command, pin], "exact intent committed once", winner)
+        trial.call(operator, [*command, pin], "consumed pin refused", mismatch, exit_code=1)
+        trial.call(operator, ["deploy", "supervise", "app", "--probe-rollback", pin,
+                              "--max-runs", "1", "--post-rollback-probes", "1"],
+                   "ordinary activation refused", ordinary, exit_code=1)
+        require(ok, "pending inspection or stale pin failed")
+        return
 
     start = Barrier(2, timeout=trial.timeout)
 
@@ -566,11 +697,14 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--model-only", action="store_true")
     mode.add_argument("--bin", type=Path)
+    parser.add_argument("--advice", action="store_true", help="exercise doctor and pinned reconcile")
     parser.add_argument("--output-dir", type=Path, required=True, help="new, private fixture directory")
     parser.add_argument("--limit", type=int, default=100_000)
     parser.add_argument("--seconds", type=float, default=30)
     parser.add_argument("--command-timeout", type=float, default=15)
     args = parser.parse_args()
+    if args.advice and args.model_only:
+        parser.error("--advice requires --bin")
     if not (1 <= args.limit <= 100_000 and 0 < args.seconds <= 30
             and 0 < args.command_timeout <= 300):
         parser.error("limits are 1..100000 states, (0,30] model seconds and (0,300] CLI seconds")
@@ -584,10 +718,17 @@ def main():
     ok = result["status"] == "complete"
     if not args.model_only:
         with (base / "attempts.jsonl").open("x") as log:
-            for case in ("drop", "lost", "late", "deployment"):
+            cases = ["drop", "lost", "late", "deployment"]
+            if args.advice:
+                cases.extend(["safe-mode", "parser", "pinned"])
+            for case in cases:
                 trial = Trial(base, case, args.bin.resolve(), args.command_timeout, log)
                 try:
-                    if case == "deployment":
+                    if case == "safe-mode":
+                        safe_mode(trial)
+                    elif case == "parser":
+                        parser_checks(trial)
+                    elif case in ("deployment", "pinned"):
                         deployed(trial)
                     else:
                         interrupted(trial)

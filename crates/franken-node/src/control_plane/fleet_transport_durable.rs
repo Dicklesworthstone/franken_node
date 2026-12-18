@@ -2241,6 +2241,20 @@ pub fn count_active_quarantine_actions(state_dir: &Path) -> Result<u64, FleetTra
         .map_or(Ok(0), active_quarantine_count)
 }
 
+/// Inspect both kinds of holds in one committed action snapshot. Absence of
+/// a durable store is distinct from an established, empty action history.
+/// Never initialize a database or import legacy files during inspection.
+pub fn recovery_holds_clear(state_dir: &Path) -> Result<Option<bool>, FleetTransportError> {
+    let Some(connection) = open_metrics_store(state_dir)? else {
+        return Ok(None);
+    };
+    let actions = DurableFleetTransport::query_actions(&connection)?;
+    let holds = super::fleet_transport::fleet_native_session_holds(&actions, "all")?;
+    let quarantines =
+        count_quarantine_history(actions.into_iter().map(Ok::<_, FleetTransportError>))?;
+    Ok(Some(holds.is_empty() && quarantines == 0))
+}
+
 fn active_quarantine_count(connection: &Connection) -> Result<u64, FleetTransportError> {
     count_quarantine_history(DurableFleetTransport::action_records(connection)?)
 }

@@ -1021,11 +1021,23 @@ mod time_math_wraparound_tests {
                 assert_eq!(args.cooldown_ms, 25);
                 assert!(args.retire_on_activation);
                 assert!(args.follow_activation);
+                assert!(args.probe_rollback.is_none());
                 assert!(args.json);
                 assert_eq!(args.app_args, vec!["--port=8080".to_string()]);
             }
             other => panic!("expected Deploy Supervise command, got {other:?}"),
         }
+        let error = cli::Cli::try_parse_from([
+            "franken-node",
+            "deploy",
+            "supervise",
+            "prod-app",
+            "--probe-rollback",
+            "digest",
+            "--follow-activation",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -1154,6 +1166,7 @@ mod time_math_wraparound_tests {
 
         let supervise_args = cli::DeploySuperviseArgs {
             name: "svc".to_string(),
+            probe_rollback: None,
             max_runs: 6,
             post_rollback_probes: 3,
             e_process_alpha: 0.05,

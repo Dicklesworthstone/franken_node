@@ -419,6 +419,24 @@ fn live_safe_mode_offers_a_real_inspection_and_keeps_containment() {
         .unwrap();
     let advice = &result["recovery_guidance"][index];
     assert_eq!(advice["reason_code"], "SAFE_MODE_NO_VERIFIED_INVERSE");
+    let check = &advice["recovery_preflights"][0];
+    assert_eq!(check["candidate"], "inspection_only");
+    assert_eq!(check["decision"], "no_inverse");
+    assert_eq!(check["observations"]["typed_inverse"], false);
+    assert_eq!(check["satisfied_mask"], 0);
+    assert_eq!(check["required_stages"], serde_json::json!([]));
+    assert_eq!(
+        check["guard_order"],
+        serde_json::json!([
+            "typed_inverse",
+            "authorized_actor_and_scope",
+            "signed_prior_target",
+            "fresh_state_and_epoch",
+            "applicable_approval",
+            "compatible_holds",
+            "unused_nonce"
+        ])
+    );
     assert_eq!(
         result["response"]["recommendations"][index]["rollback_validated"],
         false
@@ -437,5 +455,17 @@ fn live_safe_mode_offers_a_real_inspection_and_keeps_containment() {
     assert!(human.contains("SAFE_MODE_NO_VERIFIED_INVERSE"));
     assert!(human.contains("franken-node safe-mode status --json"));
     assert!(!human.contains("deploy rollback"));
+    let (ok, help, err) = run_in(cwd, &["deploy", "reconcile", "--help"]);
+    assert!(
+        ok && help.contains("--expected-pending-digest"),
+        "{help} {err}"
+    );
+    for args in [
+        &["deploy", "rollback"][..],
+        &["deploy", "rollback", "--json"][..],
+    ] {
+        let (ok, out, err) = run_in(cwd, args);
+        assert!(!ok && format!("{out}{err}").contains("unrecognized subcommand"));
+    }
     assert_eq!(before, std::fs::read(path).unwrap());
 }

@@ -870,6 +870,15 @@ pub struct DeploySuperviseArgs {
     #[arg(default_value = "")]
     pub name: String,
 
+    /// Run real guest probes for this committed rollback transaction digest.
+    /// Pin its activation and require fresh sustained health. Conflicts with --follow-activation.
+    #[arg(
+        long,
+        value_name = "TRANSACTION_DIGEST",
+        conflicts_with = "follow_activation"
+    )]
+    pub probe_rollback: Option<String>,
+
     /// Maximum supervised child runs before exiting (`>= 1`).
     #[arg(long, default_value_t = 6)]
     pub max_runs: u32,
@@ -920,6 +929,10 @@ pub struct DeployReconcileArgs {
     /// Deployment name.
     #[arg(default_value = "")]
     pub name: String,
+
+    /// Only finish this exact pending transaction from deploy status. Refuse a changed or consumed intent.
+    #[arg(long)]
+    pub expected_pending_digest: Option<String>,
 
     /// Operator explicitly requesting reconciliation; this command never starts a workload.
     #[arg(long)]

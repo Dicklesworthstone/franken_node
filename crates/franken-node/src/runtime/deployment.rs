@@ -1918,6 +1918,122 @@ impl DeploymentStore {
         )
     }
 
+    /// Re-read the exact signed crash rollback observed by doctor. The result
+    /// can select a preflight only. No lock, grant, receipt or pointer is created.
+    /// The deployment epoch is the signed activation chain and policy revision.
+    /// The caller checks the parser and the retained publisher approval.
+    pub fn observe_pending_rollback(
+        &self,
+        authority: &DeploymentAuthority,
+        expected_digest: &str,
+        operator: &str,
+        now_secs: u64,
+        fleet_clear: Option<bool>,
+        check_approval: &dyn Fn(&ReleaseRecord) -> Result<()>,
+    ) -> Result<crate::security::copilot_engine::RecoveryObservations> {
+        use crate::runtime::safe_mode::enforce_project_safe_mode;
+        use crate::security::constant_time::ct_eq;
+        use crate::security::copilot_engine::RecoveryObservations;
+
+        let state = self.activation_state(authority)?;
+        anyhow::ensure!(
+            state.pending_digest.as_deref() == Some(expected_digest),
+            "pending activation changed during inspection"
+        );
+        let plan = state.pending.context("no pending recovery")?;
+        let recovery = plan.recovery.context("activation has no signed inverse")?;
+        let policy = plan.recovery_policy.context("no signed rollback policy")?;
+        let target = self.release(authority, &plan.activation.release_id)?;
+        let prior_health = self.health(authority, &target.release_id)?;
+        let failed_health = self.health(authority, &recovery.failed_release_id)?;
+        let current_policy = self.policy(authority)?;
+        let compatible = !failed_health.has_indeterminate_native_effects()
+            && self
+                .enforce_release_execution_health(authority, &target.release_id)
+                .is_ok()
+            && enforce_project_safe_mode(&self.project_root).is_ok()
+            && enforce_project_safe_mode(&target.release_dir).is_ok();
+        let prior = state
+            .committed
+            .iter()
+            .any(|record| record.release_id == target.release_id)
+            && prior_health.last_healthy_at().is_some_and(|at| {
+                target.installed_at_epoch_secs <= at && at <= recovery.recorded_at_epoch_secs
+            });
+        let fresh = state.committed.last().is_some_and(|active| {
+            active.release_id == recovery.failed_release_id
+                && active.activated_at_epoch_secs <= recovery.crash.observed_at_epoch_secs
+        }) && recovery.recorded_at_epoch_secs <= now_secs
+            && recovery.crash.observed_at_epoch_secs <= recovery.recorded_at_epoch_secs
+            && policy.set_at_epoch_secs <= recovery.recorded_at_epoch_secs
+            && current_policy == policy
+            && failed_health.events.iter().any(|event| {
+                matches!(event, HealthEvent::CrashLoop { evidence } if evidence == &recovery.crash)
+            });
+        // The signed intent owns its reservation. validate_recovery_history
+        // checked uniqueness over committed, pending AND superseded attempts.
+        // The nonce is unused only for completion of this exact reservation.
+        let unused = state
+            .consumed_crash_nonces
+            .contains(&recovery.crash.session_nonce)
+            && !state.recoveries.iter().any(|previous| {
+                ct_eq(&previous.crash.session_nonce, &recovery.crash.session_nonce)
+            });
+        Ok(RecoveryObservations {
+            typed_inverse: None,
+            authorized_actor_and_scope: Some(
+                operator == policy.operator_id && policy.deployment == self.name,
+            ),
+            signed_prior_target: Some(prior),
+            fresh_state_and_epoch: Some(fresh),
+            applicable_approval: Some(current_policy == policy && check_approval(&target).is_ok()),
+            compatible_holds: if compatible { fleet_clear } else { Some(false) },
+            unused_nonce: Some(unused),
+        })
+    }
+
+    /// Identify an explicitly requested rollback probe. A release ID alone
+    /// cannot distinguish a later reactivation of exactly the same bytes.
+    pub fn committed_rollback(
+        &self,
+        lock: &DeploymentLock,
+        authority: &DeploymentAuthority,
+        expected_digest: &str,
+    ) -> Result<(ActivationRecord, RecoveryRecord)> {
+        self.require_lock(lock)?;
+        let state = self.activation_state(authority)?;
+        anyhow::ensure!(state.pending.is_none(), "activation is still pending");
+        let signed = state
+            .transactions
+            .last()
+            .filter(|intent| intent.digest == expected_digest)
+            .context("requested rollback is not the current signed transaction")?;
+        let plan = &signed.payload;
+        anyhow::ensure!(
+            state.committed.last() == Some(&plan.activation),
+            "rollback activation changed"
+        );
+        let recovery = plan
+            .recovery
+            .as_ref()
+            .context("not a rollback activation")?;
+        let policy = self.policy(authority)?;
+        anyhow::ensure!(
+            plan.recovery_policy.as_ref() == Some(&policy),
+            "recovery policy changed since rollback"
+        );
+        let failed = self.health(authority, &recovery.failed_release_id)?;
+        anyhow::ensure!(
+            !failed.has_indeterminate_native_effects()
+                && failed.events.iter().any(|event| matches!(
+                    event, HealthEvent::CrashLoop { evidence } if evidence == &recovery.crash
+                )),
+            "rollback has unresolved effects or missing crash history"
+        );
+        self.enforce_release_execution_health(authority, &plan.activation.release_id)?;
+        Ok((plan.activation.clone(), recovery.clone()))
+    }
+
     /// Finish one authenticated interrupted activation without starting a
     /// guest. Missing intents, divergent partial writes and changed policy
     /// remain contained. The caller must re-verify source, configuration,
@@ -1926,11 +2042,20 @@ impl DeploymentStore {
         &self,
         lock: &DeploymentLock,
         authority: &DeploymentAuthority,
+        expected_pending_digest: Option<&str>,
         now_secs: u64,
         verify: &dyn Fn(&ReleaseRecord) -> Result<()>,
     ) -> Result<Option<ActivationRecord>> {
         self.require_lock(lock)?;
         let state = self.activation_state(authority)?;
+        // Compare under the write lock against the same authenticated state
+        // used below. A consumed intent cannot satisfy a pinned request.
+        if let Some(expected) = expected_pending_digest {
+            anyhow::ensure!(
+                state.pending_digest.as_deref() == Some(expected),
+                "pending activation identity changed or was consumed; inspect status before reconciling"
+            );
+        }
         let Some(transaction) = state.pending else {
             return Ok(None);
         };
@@ -4229,7 +4354,7 @@ mod tests {
             };
             let error = f
                 .store
-                .reconcile_pending(&lock, &f.authority, 101, &verify)
+                .reconcile_pending(&lock, &f.authority, None, 101, &verify)
                 .unwrap_err();
             assert!(error.to_string().contains("authenticated"), "{error:#}");
             let error = f
@@ -4541,6 +4666,39 @@ mod tests {
     }
 
     #[test]
+    fn pinned_reconcile_rejects_stale_and_consumed_intents_before_verification() {
+        let f = fixture();
+        let lock = f.store.lock().unwrap();
+        let transaction = pending_operator(&f, &lock);
+        retain_intent(&f, &transaction);
+        let digest = f
+            .store
+            .activation_status(&f.authority)
+            .unwrap()
+            .pending
+            .unwrap()
+            .transaction_digest;
+        let calls = std::cell::Cell::new(0);
+        let verify = |_: &ReleaseRecord| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let finish = |expected: &str| {
+            f.store
+                .reconcile_pending(&lock, &f.authority, Some(expected), 30, &verify)
+        };
+        assert!(finish("").is_err());
+        assert!(finish(&format!("sha256:{}", "0".repeat(64))).is_err());
+        assert_eq!(calls.get(), 0);
+        assert!(!f.store.pointer_path().exists());
+        assert_eq!(finish(&digest).unwrap(), Some(transaction.activation));
+        let pointer = fs::read(f.store.pointer_path()).unwrap();
+        assert!(finish(&digest).is_err());
+        assert_eq!(calls.get(), 1);
+        assert_eq!(fs::read(f.store.pointer_path()).unwrap(), pointer);
+    }
+
+    #[test]
     fn pending_activation_requires_current_verification_and_reconciles_idempotently() {
         for write_history in [false, true] {
             let f = fixture();
@@ -4558,7 +4716,7 @@ mod tests {
             assert!(f.store.active(&f.authority).is_err());
             assert!(
                 f.store
-                    .reconcile_pending(&lock, &f.authority, 30, &|_| anyhow::bail!(
+                    .reconcile_pending(&lock, &f.authority, None, 30, &|_| anyhow::bail!(
                         "revoked release"
                     ))
                     .is_err()
@@ -4567,7 +4725,7 @@ mod tests {
             let calls = std::cell::Cell::new(0);
             let repaired = f
                 .store
-                .reconcile_pending(&lock, &f.authority, 30, &|release| {
+                .reconcile_pending(&lock, &f.authority, None, 30, &|release| {
                     assert_eq!(release.release_id, "v1");
                     calls.set(calls.get() + 1);
                     Ok(())
@@ -4580,7 +4738,7 @@ mod tests {
             assert_eq!(f.store.active(&f.authority).unwrap(), Some(repaired));
             assert!(
                 f.store
-                    .reconcile_pending(&lock, &f.authority, 30, &|_| panic!(
+                    .reconcile_pending(&lock, &f.authority, None, 30, &|_| panic!(
                         "committed transition must not be rerun"
                     ))
                     .unwrap()
@@ -4631,7 +4789,7 @@ mod tests {
             }
             assert!(
                 f.store
-                    .reconcile_pending(&lock, &f.authority, 30, &|_| Ok(()))
+                    .reconcile_pending(&lock, &f.authority, None, 30, &|_| Ok(()))
                     .is_err(),
                 "{case}"
             );
@@ -4735,12 +4893,29 @@ mod tests {
             }
             assert!(f.store.active(&f.authority).is_err(), "{stage}");
             assert_eq!(fs::read(f.store.pointer_path()).unwrap(), old_pointer);
+            let digest = f
+                .store
+                .activation_state(&f.authority)
+                .unwrap()
+                .pending_digest
+                .unwrap();
+            assert!(
+                f.store
+                    .committed_rollback(&lock, &f.authority, &digest)
+                    .is_err()
+            );
             assert_eq!(
                 f.store
-                    .reconcile_pending(&lock, &f.authority, 101, &|_| Ok(()))
+                    .reconcile_pending(&lock, &f.authority, None, 101, &|_| Ok(()))
                     .unwrap(),
                 Some(transaction.activation.clone())
             );
+            let (pin, recovery) = f
+                .store
+                .committed_rollback(&lock, &f.authority, &digest)
+                .unwrap();
+            assert_eq!(pin, transaction.activation);
+            assert_eq!(Some(&recovery), transaction.recovery.as_ref());
             assert_eq!(
                 f.store.recoveries(&f.authority).unwrap(),
                 vec![transaction.recovery.unwrap()]
@@ -4748,6 +4923,14 @@ mod tests {
             assert_eq!(
                 f.store.active(&f.authority).unwrap().unwrap().release_id,
                 "v1"
+            );
+            let mut changed = transaction.recovery_policy.unwrap();
+            changed.on_crash_loop = CrashLoopAction::Contain;
+            f.store.set_policy(&lock, &f.authority, changed).unwrap();
+            assert!(
+                f.store
+                    .committed_rollback(&lock, &f.authority, &digest)
+                    .is_err()
             );
         }
     }
@@ -4808,7 +4991,7 @@ mod tests {
             }
             assert!(
                 f.store
-                    .reconcile_pending(&lock, &f.authority, 101, &|_| Ok(()))
+                    .reconcile_pending(&lock, &f.authority, None, 101, &|_| Ok(()))
                     .is_err(),
                 "{case}"
             );
@@ -4830,7 +5013,7 @@ mod tests {
         assert!(f.store.active(&f.authority).is_err());
         assert!(
             f.store
-                .reconcile_pending(&lock, &f.authority, 101, &|_| Ok(()))
+                .reconcile_pending(&lock, &f.authority, None, 101, &|_| Ok(()))
                 .is_err()
         );
         fs::rename(
@@ -4975,7 +5158,7 @@ mod tests {
             assert_eq!(f.store.recovery_path(1).exists(), stage == "recovery");
 
             f.store
-                .reconcile_pending(&lock, &f.authority, 101, &|_| Ok(()))
+                .reconcile_pending(&lock, &f.authority, None, 101, &|_| Ok(()))
                 .unwrap();
             let committed = f.store.activation_status(&f.authority).unwrap();
             assert!(committed.pending.is_none());
@@ -5005,7 +5188,7 @@ mod tests {
         assert!(f.store.recoveries(&f.authority).is_err());
         assert!(
             f.store
-                .reconcile_pending(&lock, &f.authority, 101, &|_| Ok(()))
+                .reconcile_pending(&lock, &f.authority, None, 101, &|_| Ok(()))
                 .is_err()
         );
         assert_eq!(fs::read(f.store.pointer_path()).unwrap(), pointer);
@@ -5035,7 +5218,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let error = f
             .store
-            .reconcile_pending(&lock, &f.authority, 101, &|_| {
+            .reconcile_pending(&lock, &f.authority, None, 101, &|_| {
                 calls.set(calls.get() + 1);
                 Ok(())
             })
@@ -5115,7 +5298,7 @@ mod tests {
                 .unwrap();
             assert!(
                 f.store
-                    .reconcile_pending(&lock, &f.authority, 101, &|_| Ok(()))
+                    .reconcile_pending(&lock, &f.authority, None, 101, &|_| Ok(()))
                     .is_err()
             );
             f.store
@@ -5559,7 +5742,7 @@ mod tests {
         assert!(f.store.recoveries(&f.authority).is_err());
         assert!(
             f.store
-                .reconcile_pending(&lock, &f.authority, 31, &|_| Ok(()))
+                .reconcile_pending(&lock, &f.authority, None, 31, &|_| Ok(()))
                 .is_err()
         );
         assert_eq!(fs::read(f.store.pointer_path()).unwrap(), pointer);

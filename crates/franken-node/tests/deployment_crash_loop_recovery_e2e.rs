@@ -2259,6 +2259,8 @@ fn reconcile_completes_interrupted_activation_without_starting_a_guest() {
             serde_json::json!([["franken-node", "deploy", "status", "--json", "--", "app"]])
         );
         assert_eq!(advice["reason_code"], "DEPLOYMENT_NO_VERIFIED_INVERSE");
+        assert_eq!(advice["recovery_preflights"][0]["decision"], "no_inverse");
+        assert_eq!(snapshot["planned_rollback"], false);
         assert!(
             !drill.state_path("active.json").exists(),
             "status is read-only"
@@ -2424,6 +2426,88 @@ fn reconcile_completes_interrupted_crash_recovery_without_automatic_restart() {
         assert_eq!(planned["activation"]["release_id"], "1.0.0");
         assert_eq!(planned["planned_recovery"]["outcome"], "rolled_back");
         assert_eq!(planned["planned_recovery"]["failed_release_id"], "2.0.0");
+        let digest = planned["transaction_digest"].as_str().unwrap();
+        let inspect = |operator: &str, fleet: Option<&Path>| {
+            let mut command = drill.command(
+                drill.root.path(),
+                &[
+                    "doctor",
+                    "expected-loss-actions",
+                    "--operator",
+                    operator,
+                    "--top-k",
+                    "10",
+                    "--json",
+                ],
+            );
+            command.env_remove("FRANKEN_NODE_FLEET_CONTROL_PLANE_URL");
+            command.env_remove("FRANKEN_NODE_FLEET_STATE_DIR");
+            if let Some(directory) = fleet {
+                command.env("FRANKEN_NODE_FLEET_STATE_DIR", directory);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let guidance = report["recovery_guidance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["action_id"] == "doctor-live-deploy-reconcile")
+                .expect("signed recovery advice");
+            let plan = &guidance["recovery_preflights"][0];
+            assert_eq!(plan["deployment"], "app");
+            assert_eq!(plan["target_release_id"], "1.0.0");
+            assert_eq!(plan["transaction_digest"], digest);
+            assert_eq!(plan["candidate"], "reconcile_rollback");
+            plan.clone()
+        };
+        let mismatched = inspect("unrelated", None);
+        assert_eq!(mismatched["decision"], "blocked");
+        assert_eq!(
+            mismatched["observations"]["authorized_actor_and_scope"],
+            false
+        );
+        let advice = inspect("ops-1", None);
+        assert_eq!(advice["decision"], "eligible_for_preflight", "{advice}");
+        assert_eq!(advice["satisfied_mask"], 127);
+        if stage == "intent" {
+            let missing = drill.root.path().join("unavailable-fleet");
+            let check = inspect("ops-1", Some(&missing));
+            assert_eq!(check["decision"], "blocked");
+            assert_eq!(check["satisfied_mask"], 95);
+            assert_eq!(check["observations"]["compatible_holds"], Value::Null);
+            assert!(!missing.exists());
+        }
+        assert_eq!(
+            advice["required_stages"],
+            serde_json::json!([
+                "pending_rollback",
+                "release_reverified",
+                "pointer_committed",
+                "restored"
+            ])
+        );
+        let wrong = drill.cli(
+            drill.root.path(),
+            &[
+                "deploy",
+                "reconcile",
+                "app",
+                "--operator-id",
+                "ops-1",
+                "--expected-pending-digest",
+                &format!("sha256:{}", "0".repeat(64)),
+                "--json",
+            ],
+        );
+        assert!(!wrong.status.success());
+        let refused: Value = serde_json::from_slice(&wrong.stdout).unwrap();
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("pending activation identity changed")
+        );
         assert_eq!(fs::read(&intent_path).unwrap(), intent);
         assert_eq!(
             fs::read(drill.state_path("active.json")).expect("retained v2 pointer"),
@@ -2434,11 +2518,25 @@ fn reconcile_completes_interrupted_crash_recovery_without_automatic_restart() {
         assert_ne!(code, Some(0), "stage {stage}: {blocked}");
         assert!(blocked.get("run").is_none(), "{blocked}");
 
-        let reconciled = drill.reconcile();
+        let pinned = [
+            "deploy",
+            "reconcile",
+            "app",
+            "--operator-id",
+            "ops-1",
+            "--expected-pending-digest",
+            digest,
+            "--json",
+        ];
+        let reconciled = drill.ok(drill.root.path(), &pinned);
         assert_eq!(
             reconciled["reconciled"], true,
             "stage {stage}: {reconciled}"
         );
+        assert_eq!(reconciled["expected_pending_digest"], digest);
+        assert_eq!(reconciled["recovery_stage"], "pointer_committed");
+        assert_eq!(reconciled["workload_started"], false);
+        assert!(!drill.cli(drill.root.path(), &pinned).status.success());
         assert_eq!(reconciled["activation"]["release_id"], "1.0.0");
         assert_eq!(reconciled["activation"]["reason"], "crash_loop_rollback");
         assert_eq!(reconciled["activation"]["sequence"], 3);
@@ -2492,6 +2590,75 @@ fn reconcile_completes_interrupted_crash_recovery_without_automatic_restart() {
         assert_eq!(code, Some(0), "stage {stage}: {resumed}");
         assert_eq!(resumed["phase"], "healthy", "{resumed}");
         assert_eq!(guest_stdout(&resumed["run"]), "RELEASE_ONE_HEALTHY\n");
+        if stage == "intent" {
+            let probe = |pin: &str, runs: &str, fleet: Option<&Path>| {
+                let mut command = drill.command(
+                    drill.root.path(),
+                    &[
+                        "deploy",
+                        "supervise",
+                        "app",
+                        "--probe-rollback",
+                        pin,
+                        "--max-runs",
+                        runs,
+                        "--post-rollback-probes",
+                        "1",
+                        "--json",
+                    ],
+                );
+                command.env_remove("FRANKEN_NODE_FLEET_CONTROL_PLANE_URL");
+                command.env_remove("FRANKEN_NODE_FLEET_STATE_DIR");
+                if let Some(directory) = fleet {
+                    command.env("FRANKEN_NODE_FLEET_STATE_DIR", directory);
+                }
+                let output = command.output().unwrap();
+                let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                (output.status.code(), report)
+            };
+            let before = drill.status();
+            let (code, stale) = probe(&format!("sha256:{}", "0".repeat(64)), "4", None);
+            assert_eq!(code, Some(1), "{stale}");
+            assert!(stale["attempts"].is_null());
+            let missing = drill.root.path().join("unavailable-fleet");
+            let (code, blocked) = probe(digest, "4", Some(&missing));
+            assert_eq!(code, Some(1));
+            assert!(blocked["error"].as_str().unwrap().contains("fleet hold"));
+            assert!(!missing.exists());
+            assert_eq!(before["releases"], drill.status()["releases"]);
+
+            // Neither the old readiness record nor the explicit run above
+            // may contribute a sample to a new certification.
+            let (code, partial) = probe(digest, "1", None);
+            assert_eq!(code, Some(1), "{partial}");
+            assert_eq!(partial["phase"], "post_rollback_observing");
+            assert_eq!(partial["e_process_monitor"]["healthy_runs"], 1);
+            assert!(partial["recovery_stage"].is_null());
+            assert!(partial["restored_activation"].is_null());
+            let (code, restored) = probe(digest, "4", None);
+            assert_eq!(code, Some(0), "{restored}");
+            assert_eq!(restored["retire_on_activation"], true);
+            assert_eq!(restored["probe_rollback"], digest);
+            assert_eq!(restored["phase"], "rolled_back_sustained_healthy");
+            assert_eq!(restored["recovery_stage"], "restored");
+            assert_eq!(restored["restored_activation"], reconciled["activation"]);
+            assert_eq!(restored["attempts_executed"], 3);
+            assert_eq!(restored["e_process_monitor"]["healthy_runs"], 3);
+            for attempt in restored["attempts"].as_array().unwrap() {
+                assert_eq!(attempt["activation_sequence"], 3);
+                assert_eq!(guest_stdout(&attempt["run"]), "RELEASE_ONE_HEALTHY\n");
+            }
+            assert_eq!(fs::read(&intent_path).unwrap(), intent);
+            let held: Value = serde_json::from_slice(
+                &fs::read(failed_dir.join(".franken-node/safe-mode/state.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(held, failed_safe_mode);
+            drill.activate("1.0.0");
+            let (code, replaced) = probe(digest, "4", None);
+            assert_eq!(code, Some(1), "{replaced}");
+            assert!(replaced["attempts"].is_null());
+        }
     }
 }
 
@@ -4878,6 +5045,8 @@ fn deploy_supervise_microreboots_across_native_panics_and_certifies_eprocess_pos
         ],
     );
     assert_eq!(supervised["ok"], true, "{supervised}");
+    assert_eq!(supervised["recovery_stage"], "restored");
+    assert_eq!(supervised["restored_activation"]["release_id"], "1.0.0");
     assert_eq!(
         supervised["phase"], "rolled_back_sustained_healthy",
         "{supervised}"
