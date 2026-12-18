@@ -63,6 +63,7 @@ def _executed_pass_report() -> dict:
         "passed_count": 1,
         "failed_count": 0,
         "error_count": 0,
+        "missing_evidence_count": 0,
         "skip_install": True,
         "execution_log": [finished_event],
     }
@@ -217,6 +218,7 @@ def _write_valid_artifacts(root: Path, report: dict) -> None:
         "passed_count": report["passed_count"],
         "failed_count": report["failed_count"],
         "error_count": report["error_count"],
+        "missing_evidence_count": report["missing_evidence_count"],
         "duration_seconds": report["duration_seconds"],
         "claim_result_counts": {"pass": 1},
         "claim_category_counts": {"compatibility": 1},
@@ -296,6 +298,18 @@ class TestEvidenceArtifacts(unittest.TestCase):
 class TestRunChecks(unittest.TestCase):
     def test_run_checks_passes_with_valid_report_and_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "evidence"
+            report = gate.reproduce.run_reproduction(claim_filter="HC-004", output_dir=root)
+            result = gate.run_checks(report_path=root / "reproduction_report.json", require_workflow=False)
+            self.assertEqual(result["verdict"], "PASS", result)
+            self.assertEqual(result["reproduction_verdict"], "INCOMPLETE")
+            self.assertTrue(result["integrity_only"])
+            self.assertEqual(report["claims"][0]["procedure_result"], "pass")
+            self.assertIs(report["claims"][0]["measured_value"], True)
+            self.assertEqual(report["claims"][0]["result_kind"], "missing_evidence")
+
+    def test_self_consistent_but_unpinned_pass_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             report = _executed_pass_report()
             _write_valid_artifacts(root, report)
@@ -306,7 +320,56 @@ class TestRunChecks(unittest.TestCase):
                 project_root=root,
                 require_workflow=False,
             )
-        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["verdict"], "FAIL")
+
+    def test_digest_recalculation_cannot_promote_a_structural_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "evidence"
+            report = gate.reproduce.run_reproduction(claim_filter="HC-004", output_dir=root)
+            report.update(verdict="PASS", passed_count=1, missing_evidence_count=0)
+            report["claims"][0]["result_kind"] = "pass"
+            gate._finished_events(report)[0]["result_kind"] = "pass"
+            report["execution_log"][-1].update(verdict="PASS", passed_count=1, missing_evidence_count=0)
+            self.assertEqual(gate.validate_report_honesty(report), [])
+            errors = gate.validate_campaign(report, gate.ROOT, root)
+            self.assertTrue(any("contradicts result_kind" in e for e in errors), errors)
+
+    def test_missing_and_modified_producer_bytes_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "evidence"
+            report = gate.reproduce.run_reproduction(claim_filter="HC-005", output_dir=root)
+            self.assertEqual(gate.validate_campaign(report, gate.ROOT, root), [])
+            self.assertTrue(gate.validate_campaign(report, gate.ROOT, root.parent))
+            output = root / "artifacts/tnr/HC-005.json"
+            with output.open("ab") as handle:
+                handle.write(b" ")
+            self.assertIn("HC-005 producer output digest mismatch", gate.validate_campaign(report, gate.ROOT, root))
+
+    def test_report_and_transcript_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "evidence"
+            report = gate.reproduce.run_reproduction(claim_filter="HC-004", output_dir=root)
+            self.assertEqual(gate.validate_campaign(report, gate.ROOT, root), [])
+            for field, value in (("measured_value", 1), ("exit_code", False), ("procedure_sha256", "0" * 64),
+                                 ("inputs_sha256", {}), ("command", "python3 other.py")):
+                with self.subTest(field=field):
+                    changed = json.loads(json.dumps(report))
+                    changed["claims"][0][field] = value
+                    gate._finished_events(changed)[0][field] = value
+                    self.assertTrue(gate.validate_campaign(changed, gate.ROOT, root))
+            report["campaign"]["registry_sha256"] = "0" * 64
+            self.assertTrue(gate.validate_campaign(report, gate.ROOT, root))
+
+    def test_empty_or_duplicate_reports_do_not_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "report.json"
+            for content in ("{}", '{"claims":[],"claims":[]}', '{"claims":null}'):
+                path.write_text(content, encoding="utf-8")
+                self.assertEqual(gate.run_checks(report_path=path, require_workflow=False)["verdict"], "FAIL")
+        report = _executed_pass_report()
+        report["claims"] *= 2
+        report.update(claim_count=2, passed_count=2)
+        self.assertTrue(gate.validate_report_honesty(report))
 
     def test_run_checks_fails_missing_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

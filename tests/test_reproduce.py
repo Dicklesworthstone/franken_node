@@ -95,6 +95,54 @@ def _load_cli_json(result: subprocess.CompletedProcess[str]) -> dict[str, object
 
 
 class TestReproductionHelpers(unittest.TestCase):
+    def test_numeric_and_boolean_measurements_cannot_alias(self) -> None:
+        for observed, threshold in ((1, "true"), (False, "0"), ("true", "true"),
+                                    (None, "true"), ([], "PASS"), (float("inf"), "1")):
+            with self.subTest(observed=observed), self.assertRaises(ValueError):
+                reproduce._evaluate_threshold(observed, f"field = {threshold}", "field")
+        self.assertTrue(reproduce._evaluate_threshold(49.9, "millis <= 50", "millis"))
+        with self.assertRaises(ValueError):
+            reproduce._evaluate_threshold("UNKNOWN", "verdict = PASS", "verdict")
+
+    def test_invalid_producer_documents_fail_closed(self) -> None:
+        for raw in ('[]', '{"verdict":"PASS","verdict":"FAIL"}', '{"value":NaN}',
+                    '{"run_mode":"plan","verdict":"PASS"}', '{"execution_state":"skipped"}',
+                    '{"verdict":"PASS","result_kind":"not_run"}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                reproduce.read_output(raw)
+
+    def test_observed_pathway_checks_must_agree_with_summary(self) -> None:
+        mapping = next(c for c in reproduce._parse_claims_toml(reproduce.CLAIMS_PATH)
+                       if c["claim_id"] == "HC-004")
+        raw = subprocess.check_output(
+            [sys.executable, str(reproduce.ROOT / mapping["procedure_ref"]), "--json"], timeout=15,
+        )
+        observed = reproduce.read_output(raw)
+        for field, value in (("bead_id", "wrong"), ("overall_passed", 1), ("overall_passed", None),
+                             ("passed", 0), ("checks", [])):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                reproduce.assess_output(mapping, {**observed, field: value}, 0, "", "", reproduce.ROOT)
+        with self.assertRaises(ValueError):
+            reproduce._claim_command({**mapping, "measurement_key": "verdict", "acceptance_threshold": "verdict = PASS"})
+
+    def test_current_input_hashes_reject_modified_untracked_and_redirected_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            path = root / "data"
+            path.write_bytes(b"fixture")
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
+            subprocess.run(["git", "add", "data"], cwd=root, check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                            "commit", "-qm", "pin fixture"], cwd=root, check=True)
+            self.assertEqual(list(reproduce.input_hashes({"inputs": ["data"]}, root)), ["data"])
+            path.write_bytes(b"altered")
+            subprocess.run(["git", "add", "data"], cwd=root, check=True)
+            (root / "link").symlink_to(path)
+            (root / "untracked").write_bytes(b"fixture")
+            for name in ("data", "untracked", "link", "../data", str(path)):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    reproduce.input_hashes({"inputs": [name]}, root)
+
     def test_missing_claims_file_returns_empty_claim_list(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             missing = Path(tmpdir) / "missing-claims.toml"
@@ -340,6 +388,36 @@ class TestReproductionCliE2E(unittest.TestCase):
         self.assertEqual(claim["execution_state"], "executed")
         self.assertEqual(claim["result_kind"], "error")
         self.assertIn("exited non-zero", claim["detail"])
+
+    def test_cli_rejects_empty_registry_and_unknown_claim_in_human_mode(self) -> None:
+        self.claims_path.write_text("", encoding="utf-8")
+        empty = _run_reproduce_cli(self.root, "--json")
+        self.assertEqual(empty.returncode, 1)
+        self.assertEqual(_load_cli_json(empty)["verdict"], "ERROR")
+        _write_claims(self.claims_path, "scripts/check_claim.py")
+        human = _run_reproduce_cli(self.root, "--claim", "HC-999")
+        self.assertEqual(human.returncode, 1)
+        self.assertIn("unknown claim id", human.stderr)
+        self.assertNotIn("Traceback", human.stderr)
+
+    def test_cli_roots_are_isolated_and_write_once(self) -> None:
+        _write_python_procedure(self.procedure_path, {"verdict": "PASS"})
+        _write_claims(self.claims_path, "scripts/check_claim.py")
+        first = self.root / "first"
+        second = self.root / "second"
+        for path in (first, second):
+            result = _run_reproduce_cli(self.root, "--json", "--output-dir", str(path))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = _load_cli_json(result)
+            self.assertEqual(json.loads((path / "reproduction_report.json").read_text()), report)
+            self.assertTrue((path / "artifacts/tnr/HC-001.json").is_file())
+            self.assertTrue(all((path / ref).is_file() for ref in report["artifact_paths"].values()))
+        before = (first / "reproduction_report.json").read_bytes()
+        retry = _run_reproduce_cli(self.root, "--json", "--output-dir", str(first))
+        self.assertEqual(retry.returncode, 1)
+        self.assertEqual(_load_cli_json(retry)["verdict"], "ERROR")
+        self.assertEqual((first / "reproduction_report.json").read_bytes(), before)
+        self.assertFalse((self.root / "reproduction_report.json").exists())
 
     def test_cli_missing_mapping_surfaces_explicit_error(self) -> None:
         _write_raw_claims(

@@ -40,6 +40,7 @@ category = "compatibility"
 procedure_ref = "scripts/check_compatibility_corpus_pass_gate.py"
 evidence_kind = "recorded_corpus"
 inputs = [
+    ".beads/issues.jsonl",
     "artifacts/13/compatibility_corpus_results.json",
     "artifacts/compat/corpus_pass.json",
     "docs/specs/section_13/bd-28sz_contract.md",

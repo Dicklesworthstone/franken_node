@@ -48,6 +48,17 @@ SUPPORTED_HARNESS_KINDS = {"python"}
 BOOLEAN_THRESHOLD_VALUES = {"true": True, "false": False}
 EVIDENCE_KINDS = {"recorded_corpus", "structural", "live_comparison", "module_tests"}
 PUBLIC_IDS = {f"HC-{i:03d}" for i in range(1, 9)}
+# Producer output contracts, independent of which claim selects the procedure.
+# A registry edit cannot silently turn a document or module gate into a benchmark.
+PROCEDURES = {
+    "scripts/check_compatibility_corpus_pass_gate.py": ("recorded_corpus", "verdict", "bd-28sz"),
+    "scripts/check_trust_card.py": ("structural", "verdict", "bd-2yh"),
+    "scripts/bench_runtime_vs_node.py": ("live_comparison", "verdict", None),
+    "scripts/check_migration_pathways.py": ("structural", "overall_passed", "bd-2f43"),
+    "scripts/check_security_doctrine.py": ("structural", "verdict", "bd-ud5h"),
+    "scripts/check_health_gate.py": ("module_tests", "verdict", "health_gate_verification"),
+    "scripts/check_fencing.py": ("module_tests", "verdict", "fencing_verification"),
+}
 
 
 def _utc_now_iso() -> str:
@@ -246,6 +257,8 @@ def _parse_claims_toml(path: Path) -> list[dict[str, Any]]:
         raise ValueError("invalid claim id")
     if len(set(ids)) != len(ids):
         raise ValueError("duplicate claim id")
+    if "campaign" not in data and any(str(c.get("procedure_ref")) in PROCEDURES for c in claims):
+        raise ValueError("public procedures require a pinned campaign")
     if "campaign" in data:
         campaign = data["campaign"]
         if not isinstance(campaign, dict) or set(ids) != PUBLIC_IDS:
@@ -256,7 +269,7 @@ def _parse_claims_toml(path: Path) -> list[dict[str, Any]]:
             if not re.fullmatch(prefix + r"\d+\.\d+\.\d+", str(campaign.get(key, ""))):
                 raise ValueError(f"missing campaign pin: {key}")
         for claim in claims:
-            if claim.get("evidence_kind") not in EVIDENCE_KINDS:
+            if not isinstance(claim.get("evidence_kind"), str) or claim["evidence_kind"] not in EVIDENCE_KINDS:
                 raise ValueError(f"invalid evidence kind for {claim['claim_id']}")
             claim["campaign"] = campaign
     return claims
@@ -272,14 +285,14 @@ def environment_fingerprint() -> dict[str, str]:
     # Rust version
     try:
         result = subprocess.run(
-            ["rustc", "--version"], capture_output=True, text=True, timeout=3600
+            ["rustc", "--version"], capture_output=True, text=True, timeout=15, cwd=ROOT,
         )
         fp["rust_version"] = result.stdout.strip() if result.returncode == 0 else "not found"
     except (FileNotFoundError, subprocess.TimeoutExpired):
         fp["rust_version"] = "not found"
     try:
         result = subprocess.run(
-            ["rch", "exec", "--", "cargo", "--version"], capture_output=True, text=True, timeout=3600
+            ["rch", "exec", "--", "cargo", "--version"], capture_output=True, text=True, timeout=15, cwd=ROOT,
         )
         fp["cargo_version"] = result.stdout.strip() if result.returncode == 0 else "not found"
     except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -288,7 +301,7 @@ def environment_fingerprint() -> dict[str, str]:
     # Node version
     try:
         result = subprocess.run(
-            ["node", "--version"], capture_output=True, text=True, timeout=3600
+            ["node", "--version"], capture_output=True, text=True, timeout=15, cwd=ROOT,
         )
         fp["node_version"] = result.stdout.strip() if result.returncode == 0 else "not found"
     except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -350,8 +363,9 @@ def _claim_command(claim: dict[str, Any], *, root: Path | None = None) -> tuple[
     kind = claim.get("evidence_kind")
     command = [sys.executable, str(resolved), "--json"]
     if kind is not None:
-        if kind not in EVIDENCE_KINDS or "campaign" not in claim:
-            raise ValueError("invalid or unpinned evidence kind")
+        contract = PROCEDURES.get(procedure_ref)
+        if not contract or (kind, key) != contract[:2] or "campaign" not in claim:
+            raise ValueError(f"unrecognized procedure, evidence kind or measurement for {procedure_ref}")
         if key not in {"verdict", "overall_passed"} or claim["acceptance_threshold"] != (
             "overall_passed = true" if key == "overall_passed" else "verdict = PASS"
         ):
@@ -506,6 +520,8 @@ def _comparison(
     if (payload.get("schema_version") != bench.SCHEMA_VERSION
             or payload.get("policy") != campaign["profile"]
             or payload.get("ratio_ceiling") != bench.RATIO_CEILING
+            or payload.get("bootstrap_seed") != bench.BOOTSTRAP_SEED
+            or payload.get("bootstrap_resamples") != bench.BOOTSTRAP_RESAMPLES
             or payload.get("active_runtimes") != ["node", "franken-node", "bun"]
             or not isinstance(host, dict) or not isinstance(workloads, dict)
             or workloads.keys() != bench.WORKLOADS.keys()):
@@ -531,8 +547,9 @@ def _comparison(
         if row.get("verdict") == "INVALID":
             verdicts[name] = "INVALID"
             continue
-        if (row.get("interleave_mode") != "randomized_triad"
-                or row.get("runs") != 10 or row.get("warmup") != 1):
+        if (row.get("interleave_mode") != "randomized_triad" or row.get("interleave_seed") != bench.INTERLEAVE_SEED
+                or type(row.get("runs")) is not int or row["runs"] != 10
+                or type(row.get("warmup")) is not int or row["warmup"] != 1):
             raise ValueError(f"unexpected measurement schedule for {name}")
         samples = [row.get(f"{runtime}_samples_ms") for runtime in ("franken", "node", "bun")]
         for series in samples:
@@ -558,6 +575,8 @@ def assess_output(
     value = _extract_measurement(payload, key)
     passed = _evaluate_threshold(value, claim["acceptance_threshold"], key)
     fields = {"measured_value": value, "procedure_result": "pass" if passed else "fail"}
+    if "result_kind" in payload and payload["result_kind"] != fields["procedure_result"]:
+        raise ValueError("procedure contradicts its declared result kind")
     if type(exit_code) is not int or exit_code != (0 if passed else 1):
         raise ValueError("procedure exited non-zero despite meeting the declared threshold"
                          if passed else "procedure exit contradicts its failed threshold")
@@ -570,13 +589,32 @@ def assess_output(
         checks = payload.get("checks")
         if not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks):
             raise ValueError("procedure did not report its checks")
-        if key == "overall_passed":
-            if not all(type(c.get("passed")) is bool for c in checks):
-                raise ValueError("missing typed pathway checks")
-            count = sum(c["passed"] for c in checks)
-            if (payload.get("total_checks") != len(checks) or payload.get("passed") != count
-                    or payload.get("failed") != len(checks) - count or passed != (count == len(checks))):
-                raise ValueError("pathway summary contradicts individual checks")
+        identity = PROCEDURES[claim["procedure_ref"]][2]
+        if payload.get("gate" if kind == "module_tests" else "bead_id") != identity:
+            raise ValueError("unexpected producer identity")
+        if kind == "module_tests":
+            states = [c.get("status") for c in checks]
+            if not all(s in ("PASS", "FAIL") for s in states):
+                raise ValueError("missing typed module checks")
+            count = states.count("PASS")
+            summary, keys = payload.get("summary"), ("total_checks", "passing_checks", "failing_checks")
+        else:
+            states = [c.get("passed" if key == "overall_passed" else "pass") for c in checks]
+            if not all(type(s) is bool for s in states):
+                raise ValueError("missing typed checks")
+            count = sum(states)
+            if "overall_pass" in payload:
+                if payload["overall_pass"] is not passed:
+                    raise ValueError("contradictory overall pass")
+                summary, keys = payload.get("summary"), ("total", "passing", "failing")
+            else:
+                summary = payload
+                keys = ("total_checks" if key == "overall_passed" else "total", "passed", "failed")
+        if (not isinstance(summary, dict) or passed != (count == len(checks)) or any(
+            type(summary.get(k)) is not int or summary[k] != expected
+            for k, expected in zip(keys, (len(checks), count, len(checks) - count), strict=True)
+        )):
+            raise ValueError("procedure summary contradicts individual checks")
         fields["checks_observed"] = len(checks)
     if not passed:
         return dict(fields, result_kind="fail", detail="procedure executed but did not meet threshold")
@@ -674,7 +712,8 @@ def campaign_pins(claims: list[dict[str, Any]], root: Path) -> dict[str, Any]:
         "runner_sha256": _sha256(root / "scripts/reproduce.py"),
         "bootstrap_sha256": input_hashes(
             {"inputs": ["rust-toolchain.toml", "packaging/source-siblings.tsv", "Cargo.lock",
-                        "scripts/bootstrap_source.sh", "scripts/lib/test_logger.py"]}, root,
+                        "scripts/bootstrap_source.sh", "scripts/lib/test_logger.py",
+                        "docs/headline_claims.toml", *PROCEDURES]}, root,
         ),
     }
 
@@ -863,13 +902,11 @@ def run_reproduction(
     return report
 
 
-def main() -> None:
-    logger = configure_test_logging("reproduce")
-    logger.info("starting reproduce", extra={"argv": sys.argv[1:]})
+def argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="franken_node external reproduction automation"
     )
-    parser.add_argument("--skip-install", action="store_true", help="Skip dependency installation")
+    parser.add_argument("--skip-install", action="store_true", help="Use the prepared local environment")
     parser.add_argument("--dry-run", action="store_true", help="List steps without executing")
     parser.add_argument("--json", action="store_true", help="Structured JSON output")
     parser.add_argument(
@@ -886,7 +923,13 @@ def main() -> None:
         default=DEFAULT_TIMEOUT_SECONDS,
         help="Per-claim procedure timeout in seconds",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    logger = configure_test_logging("reproduce")
+    logger.info("starting reproduce", extra={"argv": sys.argv[1:]})
+    args = argument_parser().parse_args()
 
     try:
         report = run_reproduction(

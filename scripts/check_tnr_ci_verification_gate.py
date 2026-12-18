@@ -12,6 +12,9 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
+import shlex
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,13 +23,23 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging  # noqa: E402
+from scripts import reproduce  # noqa: E402
 
 DEFAULT_REPORT_PATH = ROOT / "reproduction_report.json"
 DEFAULT_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "tnr-ci-verification-gate.yml"
 
 TRANSCRIPT_SCHEMA = "tnr-reproduction-transcript-event.v1"
 METRICS_SCHEMA = "tnr-reproduction-metrics.v1"
-REPORT_SCHEMA = "erp-report.v2"
+REPORT_SCHEMA = reproduce.SCHEMA_VERSION
+
+
+def _same(a: Any, b: Any) -> bool:
+    # Python's ordinary equality also equates true with 1 and false with 0.
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _strict_json(raw: str) -> Any:
+    return json.loads(raw, object_pairs_hook=reproduce._unique_pairs, parse_constant=reproduce._invalid_constant)
 
 
 def _utc_now_iso() -> str:
@@ -44,8 +57,8 @@ def _load_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.is_file():
         return None, f"missing JSON artifact: {_safe_rel(path)}"
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        payload = _strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         return None, f"invalid JSON artifact {_safe_rel(path)}: {exc}"
     if not isinstance(payload, dict):
         return None, f"JSON artifact must be an object: {_safe_rel(path)}"
@@ -57,13 +70,16 @@ def _load_jsonl(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
     rows: list[dict[str, Any]] = []
     if not path.is_file():
         return rows, [f"missing JSONL artifact: {_safe_rel(path)}"]
-    lines = path.read_text(encoding="utf-8").splitlines()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        return [], [f"unreadable transcript: {exc}"]
     for line_number, line in enumerate(lines, start=1):
         if not line.strip():
             continue
         try:
-            payload = json.loads(line)
-        except json.JSONDecodeError as exc:
+            payload = _strict_json(line)
+        except ValueError as exc:
             errors.append(f"{_safe_rel(path)}:{line_number} invalid JSONL row: {exc}")
             continue
         if not isinstance(payload, dict):
@@ -73,13 +89,6 @@ def _load_jsonl(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
     if not rows and not errors:
         errors.append(f"JSONL artifact has no rows: {_safe_rel(path)}")
     return rows, errors
-
-
-def _resolve_artifact_path(ref: str, project_root: Path) -> Path:
-    path = Path(ref)
-    if not path.is_absolute():
-        path = project_root / path
-    return path.resolve()
 
 
 def _report_digest(report: dict[str, Any]) -> str:
@@ -137,6 +146,11 @@ def validate_report_honesty(
 
     if not isinstance(report.get("execution_log"), list):
         errors.append("report.execution_log must be a list")
+    ids = [claim.get("claim_id") for claim in claims]
+    if not ids or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+        errors.append("expected nonempty, unique claim IDs")
+    if type(report.get("claim_count")) is not int or report["claim_count"] != len(claims):
+        errors.append("claim count must match selected claims")
 
     if run_mode == "plan":
         if verdict == "PASS":
@@ -160,22 +174,24 @@ def validate_report_honesty(
         errors.append("report.run_mode must be either plan or executed")
         return errors
 
-    if verdict not in {"PASS", "FAIL", "ERROR"}:
-        errors.append("executed report verdict must be PASS, FAIL, or ERROR")
+    if verdict not in ("PASS", "FAIL", "INCOMPLETE", "ERROR"):
+        errors.append("invalid executed verdict")
 
     counts = _claim_result_counts(claims)
     passed_count = counts.get("pass", 0)
     failed_count = counts.get("fail", 0)
     error_count = counts.get("error", 0)
+    missing_count = counts.get("missing_evidence", 0)
 
     expected_counts = {
         "claim_count": len(claims),
         "passed_count": passed_count,
         "failed_count": failed_count,
         "error_count": error_count,
+        "missing_evidence_count": missing_count,
     }
     for field, expected in expected_counts.items():
-        if report.get(field) != expected:
+        if not _same(report.get(field), expected):
             errors.append(f"report.{field} must be {expected}, got {report.get(field)!r}")
 
     if verdict == "PASS" and (failed_count or error_count or passed_count != len(claims)):
@@ -184,8 +200,13 @@ def validate_report_honesty(
         errors.append("FAIL report must contain at least one failed claim")
     if verdict == "ERROR" and error_count == 0:
         errors.append("ERROR report must contain at least one error claim")
+    expected_verdict = "ERROR" if error_count else "FAIL" if failed_count else "INCOMPLETE" if missing_count else "PASS"
+    if verdict != expected_verdict:
+        errors.append(f"claim outcomes require verdict {expected_verdict}")
 
     finished_events = _finished_events(report)
+    if [event.get("claim_id") for event in finished_events] != ids:
+        errors.append("expected exactly one ordered completion event per claim")
     for claim in claims:
         claim_id = str(claim.get("claim_id", "unknown"))
         execution_state = claim.get("execution_state")
@@ -193,7 +214,7 @@ def validate_report_honesty(
         if result_kind == "pass":
             if execution_state != "executed":
                 errors.append(f"{claim_id} reports pass without execution_state=executed")
-            if claim.get("exit_code") != 0:
+            if not _same(claim.get("exit_code"), 0):
                 errors.append(f"{claim_id} reports pass without exit_code=0")
             for field in ("command", "resolved_procedure_ref", "measured_value", "duration_seconds"):
                 if field not in claim:
@@ -208,8 +229,11 @@ def validate_report_honesty(
             ]
             if not matching_events:
                 errors.append(f"{claim_id} reports pass without a matching executed transcript event")
-        elif result_kind in {"fail", "error"}:
-            if execution_state not in {"executed", "error"}:
+        elif result_kind == "missing_evidence":
+            if execution_state not in ("executed", "skipped"):
+                errors.append(f"{claim_id} invalid missing evidence state")
+        elif result_kind in ("fail", "error"):
+            if execution_state not in ("executed", "error"):
                 errors.append(
                     f"{claim_id} {result_kind} claim has invalid "
                     f"execution_state={execution_state!r}"
@@ -244,8 +268,14 @@ def validate_evidence_artifacts(
     if errors:
         return errors
 
-    transcript_path = _resolve_artifact_path(transcript_ref, project_root)
-    metrics_path = _resolve_artifact_path(metrics_ref, project_root)
+    if (transcript_ref != str(reproduce.ARTIFACT_DIR_REL / reproduce.TRANSCRIPT_FILENAME)
+            or metrics_ref != str(reproduce.ARTIFACT_DIR_REL / reproduce.METRICS_FILENAME)):
+        return ["companion artifacts must be in the report's own evidence directory"]
+    try:
+        transcript_path = reproduce._local_file(transcript_ref, project_root.resolve())
+        metrics_path = reproduce._local_file(metrics_ref, project_root.resolve())
+    except (OSError, ValueError, RuntimeError) as exc:
+        return [str(exc)]
 
     rows, row_errors = _load_jsonl(transcript_path)
     errors.extend(row_errors)
@@ -259,9 +289,11 @@ def validate_evidence_artifacts(
         for index, row in enumerate(rows):
             if row.get("schema_version") != TRANSCRIPT_SCHEMA:
                 errors.append(f"transcript row {index} has invalid schema_version")
-            if row.get("event_index") != index:
+            if not _same(row.get("event_index"), index):
                 errors.append(f"transcript row {index} has invalid event_index")
-            if index < len(execution_log) and row.get("event") != execution_log[index]:
+            if row.get("run_mode") != report["run_mode"] or row.get("report_timestamp") != report.get("timestamp"):
+                errors.append(f"transcript row {index} has wrong report identity")
+            if index < len(execution_log) and not _same(row.get("event"), execution_log[index]):
                 errors.append(f"transcript row {index} does not match report.execution_log")
 
     metrics, metrics_error = _load_json(metrics_path)
@@ -276,7 +308,7 @@ def validate_evidence_artifacts(
         errors.append(f"metrics.schema_version must be {METRICS_SCHEMA}")
     expected_digest = _report_digest(report)
     observed_digest = str(metrics.get("report_digest_sha256", ""))
-    if not hmac.compare_digest(observed_digest, expected_digest):
+    if not observed_digest.isascii() or not hmac.compare_digest(observed_digest, expected_digest):
         errors.append("metrics.report_digest_sha256 does not match the report")
 
     for field in (
@@ -286,19 +318,115 @@ def validate_evidence_artifacts(
         "passed_count",
         "failed_count",
         "error_count",
+        "missing_evidence_count",
         "duration_seconds",
     ):
-        if metrics.get(field) != report.get(field):
+        if not _same(metrics.get(field), report.get(field)):
             errors.append(f"metrics.{field} must match report.{field}")
 
-    if isinstance(execution_log, list) and metrics.get("execution_event_count") != len(execution_log):
+    if isinstance(execution_log, list) and not _same(metrics.get("execution_event_count"), len(execution_log)):
         errors.append("metrics.execution_event_count must match report.execution_log length")
 
-    if metrics.get("claim_result_counts") != _claim_result_counts(
-        [claim for claim in report.get("claims", []) if isinstance(claim, dict)]
-    ):
+    claims = report.get("claims")
+    if not isinstance(claims, list) or not all(isinstance(c, dict) for c in claims):
+        return errors + ["invalid claims for metrics"]
+    if not _same(metrics.get("claim_result_counts"), _claim_result_counts(claims)):
         errors.append("metrics.claim_result_counts must match report claims")
+    categories: dict[str, int] = {}
+    for claim in claims:
+        category = str(claim.get("category"))
+        categories[category] = categories.get(category, 0) + 1
+    if not _same(metrics.get("claim_category_counts"), categories):
+        errors.append("metrics categories disagree with report")
+    if (metrics.get("claim_ids") != [c.get("claim_id") for c in claims]
+            or metrics.get("report_timestamp") != report.get("timestamp")
+            or metrics.get("report_schema_version") != report.get("schema_version")):
+        errors.append("metrics report identity or claim order mismatch")
 
+    return errors
+
+
+def validate_campaign(report: dict[str, Any], project_root: Path, evidence: Path) -> list[str]:
+    """Reconcile the selected registry rows, current inputs and captured producer bytes."""
+    project_root = project_root.resolve()
+    errors = []
+    try:
+        registry = reproduce._parse_claims_toml(project_root / "docs/headline_claims.toml")
+        if not _same(report.get("campaign"), reproduce.campaign_pins(registry, project_root)):
+            return ["stale or absent campaign pins"]
+        selected = report.get("claim_filter")
+        mappings = [c for c in registry if selected is None or c["claim_id"] == selected]
+        rows = report["claims"]
+        if not mappings or [c["claim_id"] for c in mappings] != [r["claim_id"] for r in rows]:
+            return ["report omits, repeats or reorders the selected registry claims"]
+        events = report["execution_log"]
+        if events[0].get("event") != "run_started" or events[0].get("claim_filter") != selected:
+            return ["claim selection differs from the original invocation"]
+        executed = report["run_mode"] == "executed"
+        finished = _finished_events(report)
+        expected_names = ["claim_execution_started", "claim_execution_finished"] if executed else ["claim_planned"]
+        actual = [(e.get("claim_id"), e["event"]) for e in events if e.get("phase") in ("claim", "planning")]
+        if actual != [(c["claim_id"], name) for c in mappings for name in expected_names]:
+            return ["claim events do not match the ordered invocation"]
+        for index, (mapping, row) in enumerate(zip(mappings, rows, strict=True)):
+            cid = mapping["claim_id"]
+            command, procedure = reproduce._claim_command(mapping, root=project_root)
+            expected = reproduce._base_claim_result(mapping)
+            expected.update(
+                resolved_procedure_ref=mapping["procedure_ref"],
+                procedure_sha256=reproduce._sha256(procedure),
+                inputs_sha256=reproduce.input_hashes(mapping, project_root),
+            )
+            for key, value in expected.items():
+                if not _same(row.get(key), value):
+                    errors.append(f"{cid} mismatched {key}")
+            # Never execute a command taken from a report. A campaign may have
+            # selected a different absolute candidate with FRANKEN_NODE_BIN.
+            argv = shlex.split(row["command"])
+            if "--bin" in command:
+                command = command[:-2]
+            binary = None
+            if (mapping["evidence_kind"] == "live_comparison" and len(argv) > 2
+                    and argv[-2] == "--bin" and Path(argv[-1]).is_absolute()):
+                binary = argv[-1]
+                argv = argv[:-2]
+            if argv != command:
+                errors.append(f"{cid} command differs from mapped procedure")
+            if not executed:
+                continue
+            event = finished[index]
+            for key, value in reproduce._finished_event(row).items():
+                if not _same(event.get(key), value):
+                    errors.append(f"{cid} completion event differs on {key}")
+            elapsed = row["duration_seconds"]
+            if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0:
+                errors.append(f"{cid} invalid elapsed time")
+            if row["execution_state"] == "skipped":
+                if (mapping["evidence_kind"] != "module_tests" or row["result_kind"] != "missing_evidence"
+                        or row.get("detail") not in ("missing_sbh", "missing_rch", "disk_preflight_unavailable",
+                                                    "disk_preflight_refused")
+                        or any(k in row for k in ("exit_code", "stdout_sha256", "measured_value", "procedure_result"))):
+                    errors.append(f"{cid} invalid non-execution")
+                continue
+            if row["execution_state"] != "executed" or row["result_kind"] == "error":
+                errors.append(f"{cid} did not provide a valid procedure result")
+                continue
+            output = reproduce._local_file(str(reproduce.ARTIFACT_DIR_REL / f"{cid}.json"), evidence)
+            raw = output.read_bytes()
+            if row["stdout_sha256"] != hashlib.sha256(raw).hexdigest():
+                errors.append(f"{cid} producer output digest mismatch")
+                continue
+            payload = reproduce.read_output(raw)
+            derived = reproduce.assess_output(mapping, payload, row["exit_code"],
+                                               row["started_at"], row["finished_at"], project_root)
+            if binary and payload["host"]["franken_node_binary"] != binary:
+                errors.append(f"{cid} binary disagrees with invocation")
+            for key, value in derived.items():
+                if not _same(row.get(key), value):
+                    errors.append(f"{cid} producer output contradicts {key}")
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OSError, RuntimeError,
+            OverflowError, subprocess.SubprocessError) as exc:
+        errors.append(f"invalid campaign evidence: {exc}")
     return errors
 
 
@@ -349,7 +477,9 @@ def run_checks(
             "detail": _safe_rel(report_path, project_root),
         })
 
-    honesty_errors = validate_report_honesty(report, allow_planned=allow_planned) if report else []
+    honesty_errors = validate_report_honesty(report, allow_planned=allow_planned)
+    if not honesty_errors:
+        honesty_errors.extend(validate_campaign(report, project_root, report_path.resolve().parent))
     checks.append({
         "name": "report_honesty",
         "status": "PASS" if not honesty_errors else "FAIL",
@@ -358,7 +488,7 @@ def run_checks(
 
     artifact_errors = []
     if report and require_artifacts:
-        artifact_errors = validate_evidence_artifacts(report, project_root=project_root)
+        artifact_errors = validate_evidence_artifacts(report, project_root=report_path.resolve().parent)
     checks.append({
         "name": "evidence_artifacts",
         "status": "PASS" if not artifact_errors else "FAIL",
@@ -380,6 +510,10 @@ def run_checks(
         "schema_version": "tnr-ci-verification-gate.v1",
         "timestamp": _utc_now_iso(),
         "verdict": "PASS" if not failing else "FAIL",
+        "reproduction_verdict": report.get("verdict"),
+        "run_mode": report.get("run_mode"),
+        "claim_filter": report.get("claim_filter"),
+        "integrity_only": True,
         "report_path": _safe_rel(report_path, project_root),
         "checks": checks,
         "summary": {
