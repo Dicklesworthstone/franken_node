@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import check_tnr_ci_verification_gate as gate
@@ -306,7 +308,8 @@ class TestRunChecks(unittest.TestCase):
             allowed = gate.run_checks(report_path=path, allow_planned=True)
             self.assertEqual(allowed["verdict"], "PASS", allowed)
             self.assertEqual(allowed["reproduction_verdict"], "PLANNED")
-            for field, value in (("measured_value", True), ("exit_code", 0), ("stdout_sha256", "0" * 64)):
+            for field, value in (("measured_value", True), ("exit_code", 0), ("stdout_sha256", "0" * 64),
+                                 ("runtime_measurement", {"result_kind": "pass"})):
                 with self.subTest(field=field):
                     changed = json.loads(json.dumps(plan))
                     changed["claims"][0][field] = value
@@ -336,7 +339,7 @@ class TestRunChecks(unittest.TestCase):
                     self.assertEqual(check["verdict"], "FAIL", check)
 
     def test_run_checks_passes_with_valid_report_and_artifacts(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"FRANKEN_NODE_BIN": tmpdir}):
             root = Path(tmpdir) / "evidence"
             report = gate.reproduce.run_reproduction(claim_filter="HC-004", output_dir=root)
             result = gate.run_checks(report_path=root / "reproduction_report.json", require_workflow=False)
@@ -346,6 +349,12 @@ class TestRunChecks(unittest.TestCase):
             self.assertEqual(report["claims"][0]["procedure_result"], "pass")
             self.assertIs(report["claims"][0]["measured_value"], True)
             self.assertEqual(report["claims"][0]["result_kind"], "missing_evidence")
+            measurement = report["claims"][0]["runtime_measurement"]
+            self.assertEqual((measurement["required"], measurement["executed"]), (10, 0))
+            path = root / "artifacts/tnr/HC-004.runtime.json"
+            with path.open("ab") as handle:
+                handle.write(b" ")
+            self.assertTrue(any("runtime_sha256" in e for e in gate.validate_campaign(report, gate.ROOT, root)))
 
     def test_self_consistent_but_unpinned_pass_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -362,7 +371,7 @@ class TestRunChecks(unittest.TestCase):
         self.assertEqual(result["verdict"], "FAIL")
 
     def test_digest_recalculation_cannot_promote_a_structural_result(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"FRANKEN_NODE_BIN": tmpdir}):
             root = Path(tmpdir) / "evidence"
             report = gate.reproduce.run_reproduction(claim_filter="HC-004", output_dir=root)
             report.update(verdict="PASS", passed_count=1, missing_evidence_count=0)
@@ -376,6 +385,8 @@ class TestRunChecks(unittest.TestCase):
             output = Path("artifacts/tnr/HC-004.json")
             gate.reproduce._write_evidence_artifacts(report, altered)
             (altered / output).write_bytes((root / output).read_bytes())
+            runtime = output.with_suffix(".runtime.json")
+            (altered / runtime).write_bytes((root / runtime).read_bytes())
             _write_json(altered / "reproduction_report.json", report)
             self.assertEqual(gate.validate_evidence_artifacts(report, project_root=altered), [])
             check = gate.run_checks(report_path=altered / "reproduction_report.json")

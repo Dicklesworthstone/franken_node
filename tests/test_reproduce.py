@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -10,12 +11,14 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import reproduce
+from scripts.lib import reproduction_runtime as runtime
 
 
 def _write_claims(path: Path, procedure_ref: str, extra_fields: str = "") -> None:
@@ -151,6 +154,97 @@ class TestReproductionHelpers(unittest.TestCase):
     def test_boolean_threshold_literals_are_coerced(self) -> None:
         self.assertIs(reproduce._coerce_threshold_value("true"), True)
         self.assertIs(reproduce._coerce_threshold_value("false"), False)
+
+
+class TestInstalledMeasurements(unittest.TestCase):
+    def test_registered_probe_cannot_be_removed_or_swapped(self) -> None:
+        for claim in reproduce._parse_claims_toml(reproduce.CLAIMS_PATH):
+            if claim["claim_id"] not in ("HC-002", "HC-004"):
+                continue
+            for change in ({"runtime_probe": None}, {"runtime_probe": "unknown"}, {"inputs": ["Cargo.lock"]}):
+                with self.subTest(claim=claim["claim_id"], change=change), self.assertRaises(ValueError):
+                    reproduce._claim_command({**claim, **change})
+
+    def test_missing_executable_preserves_the_denominator_and_rejects_fabricated_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"FRANKEN_NODE_BIN": root}):
+            for name, count in ((runtime.TRUST, 7), (runtime.MIGRATION, 10)):
+                observed = runtime.measure(name, "balanced", "start", time.monotonic() + 10)
+                result = runtime.assess(observed, name, {"profile": "balanced"}, "start", 1)
+                self.assertEqual(result["result_kind"], "missing_evidence")
+                self.assertEqual((result["executed"], result["required"]), (0, count))
+                self.assertEqual(len(result["unexecuted"]), count)
+                for change in ({"started_at": "old"}, {"profile": "strict"}, {"inputs": {}},
+                               {"binaries": {}}, {"stages": [{"stage": result["unexecuted"][0]}]}):
+                    with self.subTest(name=name, change=change), self.assertRaises(ValueError):
+                        runtime.assess({**observed, **change}, name, {"profile": "balanced"}, "start", 1)
+
+    def test_migration_tree_includes_lockfile_extra_files_and_redirects(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            project = Path(root)
+            for name, content in runtime.SOURCE.items():
+                (project / name).write_bytes(content)
+            original = runtime._tree(project)
+            (project / "package-lock.json").write_bytes(b"{}")
+            self.assertNotEqual(original, runtime._tree(project))
+            (project / "unexpected").write_bytes(b"")
+            self.assertIn("unexpected", runtime._tree(project))
+            (project / ".franken-node").symlink_to(project, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                runtime._tree(project)
+
+    @unittest.skipUnless(os.environ.get("FRANKEN_NODE_BIN"), "select an installed CLI with FRANKEN_NODE_BIN")
+    def test_installed_signed_admission_and_corrupted_evidence(self) -> None:
+        observed = runtime.measure(runtime.TRUST, "balanced", "run", time.monotonic() + 60)
+        campaign = {"profile": "balanced", "revision": "old", "engine_revision": "old"}
+
+        def replay(data: dict) -> dict:
+            return runtime.assess(data, runtime.TRUST, campaign, "run", 60)
+
+        result = replay(observed)
+        self.assertEqual(result["executed"], 7)
+        self.assertEqual(result["failures"], [])
+        self.assertEqual(result["result_kind"], "missing_evidence")
+        self.assertEqual(result["pin_mismatches"], ["revision", "engine_revision"])
+        self.assertEqual([s["exit_code"] for s in observed["stages"]], [0, 0, 0, 1, 0, 0, 1])
+        for private in ("guest-admitted", "registry_signing_key", "registry_signature", "authorized_api_keys"):
+            self.assertNotIn(private, json.dumps(observed))
+        for index, key, value in ((1, "valid_signature", False), (2, "exit_code", False),
+                                  (3, "error_sha256", "0" * 64), (4, "previous_version_hash", None),
+                                  (5, "trust_card_version", 1), (6, "dispatched", True), (6, "violations", [])):
+            with self.subTest(index=index, key=key):
+                edited = json.loads(json.dumps(observed))
+                edited["stages"][index]["facts"][key] = value
+                self.assertEqual(replay(edited)["result_kind"], "fail")
+        for stages in (observed["stages"][:-1], observed["stages"][1:], observed["stages"][::-1]):
+            with self.assertRaises(ValueError):
+                replay({**observed, "stages": stages})
+
+    @unittest.skipUnless(os.environ.get("FRANKEN_NODE_BIN"), "select an installed CLI with FRANKEN_NODE_BIN")
+    def test_installed_migration_inventory_and_recovery(self) -> None:
+        observed = runtime.measure(runtime.MIGRATION, "balanced", "run", time.monotonic() + 60)
+        stages = observed["stages"]
+        self.assertEqual(len(stages), 10)
+        self.assertEqual([row["exit_code"] for row in stages], [0] * 10)
+        self.assertEqual(stages[0]["tree"], stages[-1]["tree"])
+        self.assertNotEqual(stages[0]["tree"]["package.json"], stages[3]["tree"]["package.json"])
+        self.assertEqual(stages[8]["facts"]["stdout"], hashlib.sha256(b"launch-ok\n").hexdigest())
+        suite = stages[3]["facts"]["suite"]
+        self.assertEqual([c["test"] for c in suite["cases"]], ["a.test.js", "b.test.js"])
+        self.assertEqual(suite["runtimes"], observed["binaries"])
+        self.assertEqual(stages[5]["facts"]["history"][0]["state"], "APPLIED")
+        self.assertEqual(stages[-1]["facts"]["history"][0]["state"], "ROLLED_BACK")
+        campaign = dict(profile="balanced", revision="old", engine_revision="old",
+                        node_version="v26.15.0", bun_version="1.4.5")
+        result = runtime.assess(observed, runtime.MIGRATION, campaign, "run", 60)
+        self.assertNotIn("restored.tree", result["failures"])
+        self.assertNotIn("final.facts", result["failures"])
+        stages[8]["tree"]["package-lock.json"] = "0" * 64
+        stages[-1]["facts"]["history"][0]["journal_sha256"] = "1" * 64
+        suite["skipped"] = 1
+        suite["cases"].pop()
+        altered = runtime.assess(observed, runtime.MIGRATION, campaign, "run", 60)
+        self.assertEqual(altered["result_kind"], "fail")
+        self.assertTrue({"restored.tree", "install.facts", "final.facts"} <= set(altered["failures"]))
 
 
 class TestReproductionRunner(unittest.TestCase):

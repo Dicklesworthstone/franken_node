@@ -143,7 +143,7 @@ def _tamper(project: Path, target: Path, signature: str) -> None:
         snapshot, = copy.execute("SELECT canonical_json FROM registry_state WHERE slot='snapshot'").fetchone()
         if not HEX.fullmatch(signature) or snapshot.count(signature) != 1:
             raise ValueError("cannot identify signed card in the registry")
-        changed = ("1" if signature[0] == "0" else "0") + signature[1:]
+        changed = f"{int(signature[0], 16) ^ 1:x}" + signature[1:]
         with copy:
             copy.execute("UPDATE registry_state SET canonical_json=? WHERE slot='snapshot'",
                          (snapshot.replace(signature, changed),))
@@ -273,7 +273,7 @@ def measure(probe: str, profile: str, started: str, deadline: float) -> dict:
         for name, body in files.items():
             (project / name).write_bytes(body)
         env = {
-            "PATH": os.pathsep.join([str(p.parent) for p in paths.values()] + [os.defpath]),
+            "PATH": os.pathsep.join([str(p.parent) for role, p in paths.items() if role != "native"] + [os.defpath]),
             "HOME": str(work), "TMPDIR": str(work),
             "XDG_STATE_HOME": str(work / "state"), "XDG_CONFIG_HOME": str(work / "config"),
         }
@@ -436,6 +436,8 @@ def assess(observation: dict, probe: str, campaign: dict, started: str, duration
     if not stages or len(set(pins.values())) != len(pins):
         raise ValueError("missing stages or duplicate runtime hashes")
     commits = observation["revisions"]
+    if not isinstance(commits, list) or len(commits) != 2:
+        raise ValueError("invalid candidate revisions")
     for key, actual in zip(("revision", "engine_revision"), commits, strict=True):
         if not actual or actual != campaign[key]:
             summary["pin_mismatches"].append(key)
@@ -479,6 +481,12 @@ def assess(observation: dict, probe: str, campaign: dict, started: str, duration
         # Compare typed JSON. A boolean in a count field must fail even for 0/1.
         if json.dumps(row["facts"], sort_keys=True) != json.dumps(expected[name], sort_keys=True):
             failures.append(name + ".facts")
+            if name == "install":
+                actual = row["facts"].get("suite") or {}
+                cases = actual.get("cases", [])
+                for index, required in enumerate(expected["install"]["suite"]["cases"]):
+                    if index >= len(cases) or json.dumps(cases[index], sort_keys=True) != json.dumps(required, sort_keys=True):
+                        failures.append("install." + required["test"])
         if probe == MIGRATION:
             migrated = name in ("install", "installed", "history", "preflight")
             if row["tree"] != {**config, **_manifest(INSTALLED if migrated else SOURCE)}:

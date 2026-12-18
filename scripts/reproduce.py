@@ -708,7 +708,15 @@ def assess_runtime(
     """Keep structural failures and observed runtime losses even on stale builds."""
     campaign = dict(claim["campaign"], revision=_revision(root),
                     engine_revision=_revision(root.parent / "franken_engine"))
-    measurement = runtime.assess(read_output(raw), claim["runtime_probe"], campaign, started, duration)
+    observation = read_output(raw)
+    measurement = runtime.assess(observation, claim["runtime_probe"], campaign, started, duration)
+    context = {k: v for k, v in observation.items() if k != "stages"}
+    measurement["stage_sha256"] = {
+        row["stage"]: hashlib.sha256(json.dumps(
+            [claim["claim_id"], campaign, context, row], sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+        for row in observation["stages"]
+    }
     result = dict(structural, runtime_measurement=measurement, runtime_sha256=hashlib.sha256(raw).hexdigest())
     if result["procedure_result"] == "pass":
         kind = measurement["result_kind"]
