@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = ROOT / "scripts" / "check_verifier_sdk_independence.py"
@@ -25,6 +29,34 @@ def test_live_repo_verifier_sdk_independence_passes() -> None:
     assert by_name["isolated_cargo_metadata"]["own_workspace_root"] is True
     assert by_name["isolated_cargo_metadata"]["forbidden_crates_found"] == []
     assert by_name["isolated_cargo_metadata"]["resolved_crate_count"] >= 10
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Cargo package cache flock")
+def test_offline_metadata_times_out_on_held_cache_lock(tmp_path: Path, monkeypatch) -> None:
+    import fcntl
+
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path))
+    with (tmp_path / ".package-cache").open("xb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        report = mod.check_isolated_cargo_metadata(timeout_sec=1)
+    assert report["passed"] is False
+    assert report["reason"] == "cargo_metadata_timeout"
+    assert "cache contention" in report["detail"]
+
+
+def test_missing_packages_cannot_prove_independence(tmp_path: Path) -> None:
+    for packages in (None, [], [{}], [{"name": "another-crate"}], [{"name": ["not a name"]}]):
+        with pytest.raises(ValueError):
+            mod._read_metadata(json.dumps({"workspace_root": str(tmp_path), "packages": packages}))
+    with pytest.raises(ValueError):
+        mod._read_metadata('{"packages":')
+
+
+def test_missing_cargo_fails_as_a_structured_check(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    report = mod.check_isolated_cargo_metadata()
+    assert report["passed"] is False
+    assert report["reason"] == "cargo_metadata_launch_failed"
 
 
 def test_cargo_toml_rejects_product_dependency_and_workspace_inheritance(

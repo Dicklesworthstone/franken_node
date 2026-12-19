@@ -5,13 +5,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+if os.name == "posix":
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from scripts.runtime_invoke_watchdog import supervise
+
 DEFAULT_REGISTRY = ROOT / "docs" / "CLAIMS_REGISTRY.md"
 
 REQUIRED_FIELDS = (
@@ -84,42 +91,79 @@ def status_claims_verified(status_text: str) -> bool:
     return normalized.startswith("verified")
 
 
-def execute_python_gate(script_path: Path, timeout_sec: int = 30) -> tuple[bool, str]:
+def _report_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate gate report field")
+    return fields
+
+
+def execute_python_gate(script_path: Path, timeout_sec: float = 30) -> tuple[bool, str]:
+    script_path = script_path.resolve()
     for args in ([sys.executable, str(script_path), "--json"], [sys.executable, str(script_path)]):
-        proc = subprocess.run(
-            args,
-            cwd=str(script_path.parent.parent),
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        if args[-1] == "--json" and proc.returncode == 2 and "unrecognized arguments: --json" in proc.stderr:
+        try:
+            if os.name == "posix":
+                # A gate can itself start Cargo or another verifier. Bound the
+                # process group, including children holding the output pipes.
+                with tempfile.TemporaryDirectory(prefix="claims-gate-") as work:
+                    result = supervise(args, Path(work) / "run", cwd=script_path.parent.parent,
+                                       wall_time_ms=max(1, int(timeout_sec * 1000)))
+                    if result["outcome"] not in ("completed", "runtime_failed"):
+                        return False, f"gate {result['outcome']} after {result['elapsed_ms']:.0f}ms"
+                    code = result["runtime_exit_code"]
+                    stdout = Path(result["stdout_path"]).read_text(encoding="utf-8")
+                    stderr = Path(result["stderr_path"]).read_text(encoding="utf-8")
+            else:
+                proc = subprocess.run(args, cwd=script_path.parent.parent, capture_output=True,
+                                      text=True, timeout=timeout_sec, check=False)
+                code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired:
+            return False, f"gate timeout after {timeout_sec:g}s"
+        except (OSError, ValueError) as error:
+            return False, f"gate execution failed ({type(error).__name__})"
+        if args[-1] == "--json" and code == 2 and "unrecognized arguments: --json" in stderr:
             continue
 
-        parsed_verdict = None
-        stdout = proc.stdout.strip()
-        if stdout:
-            # Some scripts emit structured log lines before the JSON object; locate last JSON object.
-            brace_pos = stdout.find("{")
-            if brace_pos != -1:
-                try:
-                    payload = json.loads(stdout[brace_pos:])
-                    if isinstance(payload, dict):
-                        if payload.get("verdict") == "FAIL" or payload.get("overall_pass") is False:
-                            parsed_verdict = False
-                        elif payload.get("release_qualified") is False:
-                            parsed_verdict = False
-                        elif payload.get("status") in {"FAIL", "RED"}:
-                            parsed_verdict = False
-                except json.JSONDecodeError:
-                    pass
-
-        ok = proc.returncode == 0 and (parsed_verdict is not False)
-        detail = f"rc={proc.returncode}"
-        if parsed_verdict is False:
+        detail = f"rc={code}"
+        # Older text-only gates can print a preamble. A gate accepting --json
+        # must actually supply a complete report, even when it exits zero.
+        try:
+            start = 0 if args[-1] == "--json" else stdout.find("{")
+            payload = json.loads(stdout[start:], object_pairs_hook=_report_fields) if start >= 0 else None
+        except (ValueError, RecursionError):
+            payload = None
+        if not isinstance(payload, dict) or not payload:
+            if args[-1] == "--json":
+                return False, detail + " invalid_json_report"
+            return code == 0, detail
+        # A zero exit cannot override a negative or unrecognizable JSON decision.
+        decisions = [payload[key] in ("PASS", "GREEN", "OK") for key in ("verdict", "status") if key in payload]
+        decisions.extend(payload[key] is True for key in ("overall_pass", "all_passed", "release_qualified")
+                         if key in payload)
+        if "drift_count" in payload:
+            decisions.append(type(payload["drift_count"]) is int and payload["drift_count"] == 0)
+            if "drift" in payload:
+                decisions.append(payload["drift"] == [])
+        if not decisions and args[-1] == "--json":
+            return False, detail + " missing_gate_decision"
+        checks = payload.get("checks", [])
+        if not isinstance(checks, list) or ("checks" in payload and not checks):
+            return False, detail + " invalid_checks"
+        failed = []
+        for check in checks:
+            if not isinstance(check, dict) or not ("pass" in check or "passed" in check):
+                return False, detail + " invalid_check"
+            if any(check[key] is not True for key in ("pass", "passed") if key in check):
+                failed.append(check)
+        if not all(decisions) or failed:
             detail += " payload_verdict=FAIL"
-        return ok, detail
+            for check in failed:
+                reason = check.get("reason")
+                if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,64}", reason):
+                    detail += f" reason={reason}"
+                    break
+            return False, detail
+        return code == 0, detail
     return False, "gate invocation failed"
 
 

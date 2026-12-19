@@ -162,7 +162,25 @@ def stage_standalone_sdk_tree(dest_root: Path, repo_root: Path = ROOT) -> Path:
     return staged_sdk
 
 
-def check_isolated_cargo_metadata(repo_root: Path = ROOT) -> dict:
+def _read_metadata(raw: str) -> tuple[Path, list[str]]:
+    meta = json.loads(raw)
+    if not isinstance(meta, dict) or not isinstance(meta.get("workspace_root"), str):
+        raise ValueError("missing workspace root")
+    root = Path(meta["workspace_root"])
+    packages = meta.get("packages")
+    if not root.is_absolute() or not isinstance(packages, list):
+        raise ValueError("incomplete Cargo metadata")
+    names = set()
+    for package in packages:
+        if not isinstance(package, dict) or not isinstance(package.get("name"), str) or not package["name"]:
+            raise ValueError("invalid package name")
+        names.add(package["name"])
+    if "frankenengine-verifier-sdk" not in names:
+        raise ValueError("missing SDK package")
+    return root.resolve(), sorted(names)
+
+
+def check_isolated_cargo_metadata(repo_root: Path = ROOT, *, timeout_sec: float = 15) -> dict:
     sdk_dir = repo_root / "sdk" / "verifier"
     if not (sdk_dir / "Cargo.toml").is_file():
         return {
@@ -191,7 +209,24 @@ def check_isolated_cargo_metadata(repo_root: Path = ROOT) -> dict:
             "1",
             "--offline",
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        # Offline Cargo still takes the package cache lock. Finish before the
+        # enclosing registry check's deadline so it can report the failed step.
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            return {
+                "name": "isolated_cargo_metadata",
+                "passed": False,
+                "reason": "cargo_metadata_timeout",
+                "detail": f"Offline cargo metadata timed out after {timeout_sec:g}s. Check Cargo cache contention.",
+            }
+        except OSError as error:
+            return {
+                "name": "isolated_cargo_metadata",
+                "passed": False,
+                "reason": "cargo_metadata_launch_failed",
+                "detail": f"Cannot launch cargo metadata ({type(error).__name__})",
+            }
         if proc.returncode != 0:
             return {
                 "name": "isolated_cargo_metadata",
@@ -199,12 +234,18 @@ def check_isolated_cargo_metadata(repo_root: Path = ROOT) -> dict:
                 "detail": f"Standalone cargo metadata failed (rc={proc.returncode}): {proc.stderr.strip()[:400]}",
             }
 
-        meta = json.loads(proc.stdout)
-        ws_root = Path(meta.get("workspace_root", "")).resolve()
+        try:
+            ws_root, resolved_names = _read_metadata(proc.stdout)
+        except (ValueError, OSError, RecursionError) as error:
+            return {
+                "name": "isolated_cargo_metadata",
+                "passed": False,
+                "reason": "cargo_metadata_invalid",
+                "detail": f"Invalid standalone cargo metadata ({type(error).__name__})",
+            }
         expected_ws_root = staged_sdk.resolve()
         own_workspace_root = ws_root == expected_ws_root
 
-        resolved_names = sorted({pkg["name"] for pkg in meta.get("packages", [])})
         forbidden_found = sorted(FORBIDDEN_CRATES.intersection(resolved_names))
 
         passed = own_workspace_root and not forbidden_found
