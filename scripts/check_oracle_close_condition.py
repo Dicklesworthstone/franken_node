@@ -1269,6 +1269,27 @@ def compute_l2_oracle_input_digest(l2_verdict_path: Path, case_log_path: Path) -
     return _recompute_l2_observations(verdict_doc, case_log_path)
 
 
+def _validate_l2_pass(item: dict, exit_code: int | None, detail: str) -> None:
+    """A matching log digest binds the bytes, but a pass still needs a matching outcome."""
+    test_id = item["test_id"]
+    if item["franken_timed_out"]:
+        raise ValueError(f"L2 case `{test_id}` claims a native pass after timeout")
+    negative = item.get("negative")
+    if negative is None:
+        if exit_code != 0 or detail != "ok":
+            raise ValueError(f"L2 case `{test_id}` claims a positive pass without exit 0 and ok")
+        return
+
+    # Test262 negatives must fail in the declared phase with the expected exception.
+    phase = negative.get("phase") if isinstance(negative, dict) else None
+    expected = negative.get("type") if isinstance(negative, dict) else None
+    if (phase not in ("parse", "early", "resolution", "runtime")
+            or expected not in ("Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError",
+                                "TypeError", "URIError", "AggregateError", "SuppressedError", "Test262Error")
+            or exit_code != 1 or detail != f"negative_matched:{phase}:{expected}"):
+        raise ValueError(f"L2 case `{test_id}` claims a negative pass without the declared exception and exit 1")
+
+
 def _recompute_l2_observations(verdict_doc: dict, case_log_path: Path) -> dict:
     if not isinstance(verdict_doc, dict):
         raise ValueError("L2 verdict artifact must be a JSON object")
@@ -1340,8 +1361,16 @@ def _recompute_l2_observations(verdict_doc: dict, case_log_path: Path) -> dict:
         timed_out = item.get("franken_timed_out")
         if not isinstance(timed_out, bool):
             raise ValueError(f"L2 case `{test_id}` missing boolean franken_timed_out")
+        node_timeout = item.get("node_timed_out", False)
+        if not isinstance(node_timeout, bool):
+            raise ValueError(f"L2 case `{test_id}` has non-boolean node_timed_out")
+        if node_timeout or node_detail == "timeout":
+            if node_pass or verdict == "GREEN":
+                raise ValueError(f"L2 case `{test_id}` Node timeout contradicts a pass or GREEN verdict")
+            node_timeouts += 1
 
         if franken_pass:
+            _validate_l2_pass(item, exit_code, franken_detail)
             franken_passed += 1
         else:
             franken_failed += 1
@@ -1349,7 +1378,6 @@ def _recompute_l2_observations(verdict_doc: dict, case_log_path: Path) -> dict:
             franken_timed_out += 1
         category = item.get("category")
         if isinstance(category, str):
-            node_timeouts += int(item.get("node_timed_out") is True or node_detail == "timeout")
             counts = by_category.setdefault(
                 category, {"executed": 0, "node_passed": 0, "franken_passed": 0}
             )
