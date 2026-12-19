@@ -4,11 +4,14 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from check_compat_registry import (
     build_report,
+    release_corpus_snapshot,
     check_registry_exists,
     check_schema_exists,
     check_registry_structure,
@@ -28,6 +31,42 @@ from check_compat_registry import (
     SCHEMA_ID_PATTERN,
     ERROR_CODE_PATTERN,
 )
+
+
+def test_release_snapshot_binds_sources_supports_and_private_project_members(tmp_path):
+    family = tmp_path / "path"
+    family.mkdir()
+    manifest = family / "manifest.json"
+    case = dict(id="one", file="entry.js", band="core", risk_band="low")
+    data = dict(schema_version="compat-corpus-fixture-v1", api_family="path", cases=[case])
+    manifest.write_text(json.dumps(data))
+    entry = family / "entry.js"
+    entry.write_text("console.log(1)")
+    version, cases = release_corpus_snapshot(tmp_path)
+    assert version.startswith("compat-corpus-v2-") and set(cases) == {"one"}
+    entry.write_text("console.log(2)")
+    changed = release_corpus_snapshot(tmp_path)[0]
+    assert changed != version
+    (family / "_helper.js").write_text("module.exports = 1")
+    assert release_corpus_snapshot(tmp_path)[0] != changed
+    project = family / "p"
+    project.mkdir()
+    (project / "index.js").write_text("require('./lib')")
+    lib = project / "lib.js"
+    lib.write_text("module.exports = 1")
+    data["schema_version"] = "compat-corpus-fixture-v2"
+    data["cases"].append(dict(case, id="two", file="p/index.js", project_files=["p/lib.js"]))
+    manifest.write_text(json.dumps(data))
+    version, cases = release_corpus_snapshot(tmp_path)
+    assert version.startswith("compat-corpus-v3-") and set(cases) == {"one", "two"}
+    lib.write_text("module.exports = 2")
+    assert release_corpus_snapshot(tmp_path)[0] != version
+    (project / "alias.js").symlink_to(lib)
+    for path in ("entry.js", "p/index.js", "p/../entry.js", "p/alias.js", "/abs", "p/.git/config"):
+        data["cases"][1]["project_files"] = [path]
+        manifest.write_text(json.dumps(data))
+        with pytest.raises(ValueError):
+            release_corpus_snapshot(tmp_path)
 
 
 def test_registry_exists():

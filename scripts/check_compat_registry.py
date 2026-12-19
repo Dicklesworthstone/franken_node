@@ -13,6 +13,7 @@ Exit codes:
     1 = FAIL
 """
 
+import hashlib
 import json
 import re
 import sys
@@ -125,13 +126,17 @@ def check_schema_exists() -> dict:
 
 
 def read_json_object(path: Path) -> dict:
+    return _json_object(path, path.read_bytes())
+
+
+def _json_object(path: Path, raw: bytes) -> dict:
     def unique(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
             raise ValueError(f"duplicate JSON key in {path.name}")
         return obj
 
-    obj = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     if not isinstance(obj, dict):
         raise ValueError(f"{path.name} must contain a JSON object")
     return obj
@@ -422,24 +427,182 @@ class Fixture(NamedTuple):
     manifest: str
 
 
+def _manifest_cases(path: Path, manifest: dict, corpus_dir: Path, fixtures: dict[str, Fixture]) -> None:
+    if manifest.get("schema_version") not in ("compat-corpus-fixture-v1", "compat-corpus-fixture-v2"):
+        raise ValueError(f"unsupported corpus manifest {path}")
+    if not isinstance(manifest.get("cases"), list) or not manifest["cases"]:
+        raise ValueError(f"empty corpus manifest {path}")
+    ref = (CORPUS_DIR.relative_to(ROOT) / path.relative_to(corpus_dir)).as_posix()
+    for case in manifest["cases"]:
+        tid = case["id"]
+        if not isinstance(tid, str) or not tid.strip() or tid in fixtures:
+            raise ValueError(f"invalid or duplicate fixture_id: {tid}")
+        fixtures[tid] = Fixture(manifest["api_family"], case["band"], case["risk_band"], ref)
+
+
 def read_fixture_index(corpus_dir: Path = CORPUS_DIR) -> dict[str, Fixture]:
     """Only direct family manifests own IDs. Guest package JSON never contributes cases."""
     fixtures = {}
     for path in sorted(corpus_dir.glob("*/manifest.json")):
-        manifest = read_json_object(path)
-        if manifest.get("schema_version") not in ("compat-corpus-fixture-v1", "compat-corpus-fixture-v2"):
-            raise ValueError(f"unsupported corpus manifest {path}")
-        if not isinstance(manifest.get("cases"), list) or not manifest["cases"]:
-            raise ValueError(f"empty corpus manifest {path}")
-        ref = (CORPUS_DIR.relative_to(ROOT) / path.relative_to(corpus_dir)).as_posix()
-        for case in manifest["cases"]:
-            tid = case["id"]
-            if not isinstance(tid, str) or not tid.strip() or tid in fixtures:
-                raise ValueError(f"invalid or duplicate fixture_id: {tid}")
-            fixtures[tid] = Fixture(manifest["api_family"], case["band"], case["risk_band"], ref)
+        _manifest_cases(path, read_json_object(path), corpus_dir, fixtures)
     if not fixtures:
         raise ValueError("no corpus fixtures found")
     return fixtures
+
+
+def release_corpus_snapshot(corpus_dir: Path = CORPUS_DIR) -> tuple[str, dict[str, Fixture]]:
+    """Reproduce compat_corpus_run::content_addressed_corpus_version from checkout bytes.
+
+    The release verifier chooses the root. A report's corpus_root is never opened.
+    """
+    fixtures: dict[str, Fixture] = {}
+    manifests = {}
+    cases = {}
+    support_dirs = set()
+    staged = set()
+    project_roots = set()
+    project_file_count = 0
+    remaining = 128 << 20
+
+    def read(path: Path, limit: int = 256 << 10) -> bytes:
+        nonlocal remaining
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"missing or unsafe corpus file {path}")
+        with path.open("rb") as stream:
+            raw = stream.read(min(limit, remaining) + 1)
+        remaining -= len(raw)
+        if len(raw) > limit or remaining < 0:
+            raise ValueError(f"corpus input exceeds byte limit at {path}")
+        return raw
+
+    def member(family: Path, name: str, *, project: bool = False) -> Path:
+        if not isinstance(name, str) or "\\" in name or any(p in ("", ".", "..") for p in name.split("/")):
+            raise ValueError(f"invalid corpus member {name!r}")
+        if project and (
+            len(name.encode()) > 4096 or name.strip() != name or name.startswith("-")
+            or ":" in name or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in name)
+            or len(name.split("/")) > 64
+            or {".git", ".beads", ".franken-node", "franken_node.toml"}.intersection(name.lower().split("/"))
+        ):
+            raise ValueError(f"invalid project member {name!r}")
+        path = family
+        for component in name.split("/"):
+            path = path / component
+            if path.is_symlink():
+                raise ValueError(f"symlink in corpus member {name!r}")
+        if not path.is_relative_to(family):
+            raise ValueError(f"nonlocal corpus member {name!r}")
+        return path
+
+    if corpus_dir.is_symlink():
+        raise ValueError("unsafe corpus root")
+    for family in sorted(corpus_dir.iterdir()):
+        if family.is_symlink() or not (family.is_dir() or family.is_file()):
+            raise ValueError(f"unsafe corpus entry {family}")
+        if family.is_file():
+            continue
+        path = family / "manifest.json"
+        raw = read(path, 1 << 20)
+        manifests[path] = raw
+        manifest = _json_object(path, raw)
+        _manifest_cases(path, manifest, corpus_dir, fixtures)
+        if not isinstance(manifest["api_family"], str) or not manifest["api_family"].strip():
+            raise ValueError(f"invalid family in {path}")
+        if len(fixtures) > 4096:
+            raise ValueError("too many corpus cases")
+        for case in manifest["cases"]:
+            if (case["band"] not in ("core", "high-value", "edge")
+                    or case["risk_band"] not in ("critical", "high", "medium", "low")):
+                raise ValueError(f"invalid case classification in {path}")
+            entry = member(family, case["file"], project="project_files" in case)
+            if entry in staged:
+                raise ValueError(f"duplicate corpus entry {entry}")
+            staged.add(entry)
+            project = None
+            if "project_files" in case:
+                files = case["project_files"]
+                if (manifest["schema_version"] != "compat-corpus-fixture-v2"
+                        or not isinstance(files, list) or len(files) > 64 or len(set(files)) != len(files)):
+                    raise ValueError(f"invalid project files for {case['id']}")
+                project_file_count += len(files)
+                if project_file_count > 4096 or entry.parent == family or entry.parent in project_roots:
+                    raise ValueError(f"invalid project layout for {case['id']}")
+                project_roots.add(entry.parent)
+                project = [member(family, name, project=True) for name in files]
+                if any(entry.parent not in p.parents or p == entry for p in project):
+                    raise ValueError(f"invalid project path for {case['id']}")
+            else:
+                for parent in entry.parents:
+                    support_dirs.add(parent)
+                    if parent == family:
+                        break
+            cases[case["id"]] = (entry, manifest.get("investigation_bead_id"), project)
+
+    if not cases:
+        raise ValueError("invalid corpus case count")
+    for entry, _, project in cases.values():
+        own = entry.parent if project is not None else None
+        if any(parent != own and parent in project_roots for parent in entry.parents):
+            raise ValueError(f"overlapping corpus projects at {entry}")
+    projects = any(project is not None for _, _, project in cases.values())
+    version = "v3" if projects else "v2"
+    digest = hashlib.sha256(f"ccg_corpus_content_version_{version}\0".encode())
+
+    def count(n: int) -> None:
+        digest.update(n.to_bytes(8, "big"))
+
+    def field(raw: bytes) -> None:
+        count(len(raw))
+        digest.update(raw)
+
+    def relative(path: Path) -> str:
+        return path.relative_to(corpus_dir).as_posix()
+
+    digest.update(b"manifests\0")
+    count(len(manifests))
+    for path in sorted(manifests, key=relative):
+        field(relative(path).encode())
+        field(manifests[path])
+    digest.update(b"cases\0")
+    count(len(cases))
+    for tid, (entry, bead, project) in sorted(cases.items()):
+        digest.update(b"case\0")
+        for value in (tid, relative(entry), *fixtures[tid][:3]):
+            field(value.encode())
+        digest.update(bytes([bead is not None]))
+        if bead is not None:
+            field(bead.encode())
+        field(read(entry))
+        if projects:
+            digest.update(bytes([project is not None]))
+            if project is not None:
+                count(len(project))
+                for path in sorted(project, key=relative):
+                    field(relative(path).encode())
+                    field(read(path))
+    supports = []
+    family_counts = {}
+    for parent in support_dirs:
+        for path in parent.iterdir():
+            if path.name.startswith("_") and (path.is_symlink() or not path.is_dir()):
+                if path in staged:
+                    raise ValueError(f"support file collides with case {path}")
+                supports.append(path)
+                name = path.relative_to(corpus_dir).parts[0]
+                family_counts[name] = family_counts.get(name, 0) + 1
+                if family_counts[name] > 64 or len(supports) > 128:
+                    raise ValueError("too many corpus support files")
+    digest.update(b"supports\0")
+    count(len(supports))
+    support_budget = 4 << 20
+    for path in sorted(supports, key=lambda p: (p.relative_to(corpus_dir).parts[0], relative(p))):
+        field(relative(path).encode())
+        raw = read(path)
+        support_budget -= len(raw)
+        if support_budget < 0:
+            raise ValueError("corpus support files exceed byte limit")
+        field(raw)
+    return f"compat-corpus-{version}-{digest.hexdigest()[:32]}", fixtures
 
 
 def check_corpus_and_divergence_bindings(
