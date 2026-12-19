@@ -66,9 +66,34 @@ Track pass rate changes over time:
 - Delta from previous run
 - Rolling 7-day and 30-day averages
 
+Pass one raw `ops compat-corpus-run --require-node-reference` report per
+current policy. Repeat `--history-input` for earlier raw reports. Each
+policy uses the most recent comparable observation for its delta. The
+lower window boundary is inclusive and the current run contributes once.
+Different policies, corpus versions or Node/Bun versions are counted as
+incomparable. Duplicate or later observations for the same series are
+rejected. The CLI validates the case and runtime observation digests and
+checks the policy and source revision against the runner's provenance.
+Each audit row identifies the executable by SHA-256. Release qualification
+requires the same product version and executable across current policies.
+Historical builds may differ so that changes between versions remain visible.
+
+```sh
+python3 scripts/check_compat_dashboard.py --build --json \
+  --legacy-input current/legacy-risky.json --balanced-input current/balanced.json \
+  --strict-input current/strict.json --history-input previous/balanced.json \
+  --dashboard-out results/dashboard.json --scoreboard-out results/scoreboard.json \
+  --jsonl-out results/observations.jsonl
+```
+
 ### 3.4 Regressions
 
-Newly failing fixtures since last successful run:
+The first failure time survives consecutive non-passing observations.
+A passing case that disappears from a comparable report remains in the
+denominator as a skip with reason `missing_in_current_report`. Its JSONL
+scope is `missing_corpus_case`. The measurement total counts only rows
+actually supplied. The dashboard records a regression from pass to fail,
+error or skip. A pass ends the failure interval.
 
 ```json
 {
@@ -109,6 +134,14 @@ The dashboard produces a machine-readable JSON artifact conforming to `schemas/c
 - **Release Gate**: Core band pass_rate < 1.0 blocks release; high-value < 0.95 warns
 - **Public Scoreboard**: Dashboard feeds into the public compatibility scoreboard
 - **Trend Storage**: Historical snapshots stored in `artifacts/dashboard/`
+
+Verification reads both files, recomputes the dashboard and policy view
+digests and reconstructs every public scoreboard field. A consistent RED
+pair passes diagnostic verification and fails `--require-release-green`.
+Missing policies, incomplete coverage of the live manifest, unresolved
+stubs, failed floors or unverified divergence bindings block release.
+Publication integrity alone cannot establish runtime provenance or
+authenticate a release.
 
 ## 6. References
 

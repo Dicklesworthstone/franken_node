@@ -170,3 +170,36 @@ def test_registry_bindings_flag_stubs_and_reject_whole_api_claim():
     bad_res = check_corpus_and_divergence_bindings(registry_data=bad)
     assert bad_res["status"] == "FAIL"
 
+
+def test_fixture_ownership_includes_the_declared_manifest_and_family():
+    from check_compat_registry import check_corpus_and_divergence_bindings
+
+    raw = (ROOT / "docs" / "COMPATIBILITY_REGISTRY.json").read_bytes()
+    for update in (
+        {"fixture_ids": ["tc::stream::0046", "tc::stream::0067", "tc::stream::0068"]},
+        {"fixture_ref": "README.md"},
+        {"fixture_ids": ["tc::os::0001", "tc::os::0002", "tc::os::0003"]},
+        {"fixture_ids": [["tc::stream::0066"]]},
+        {"fixture_ids": ["tc::stream::0066"], "oracle_status": "validated"},
+    ):
+        registry = json.loads(raw)
+        row = next(r for r in registry["behaviors"] if r["id"] == "compat:stream:Readable")
+        row.update(update)
+        check = check_corpus_and_divergence_bindings(registry)
+        assert check["status"] == "FAIL"
+        assert any(row["id"] in error for error in check["details"]["errors"])
+    assert check_corpus_and_divergence_bindings(corpus_ids=set())["status"] == "FAIL"
+
+
+def test_lookup_preserves_pending_platform_and_fork_coverage():
+    from check_compat_registry import check_corpus_and_divergence_bindings
+    from scripts.project_scanner import load_registry
+
+    registry = load_registry()
+    assert registry["os", "platform"]["oracle_status"] == "pending"
+    assert registry["cluster", "fork"]["oracle_status"] == "pending"
+    check = check_corpus_and_divergence_bindings()
+    counts = {r["id"]: r["fixture_count"] for r in check["details"]["below_three_fixture_floor"]}
+    assert counts["compat:os:platform"] == 1
+    assert counts["compat:http:createServer"] == 1
+

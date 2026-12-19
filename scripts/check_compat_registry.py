@@ -17,12 +17,14 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import NamedTuple
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging
 from datetime import datetime, timezone
 
 REGISTRY_PATH = ROOT / "docs" / "COMPATIBILITY_REGISTRY.json"
+CORPUS_DIR = ROOT / "crates/franken-node/tests/fixtures/compat_corpus"
 SCHEMA_PATH = ROOT / "schemas" / "compatibility_registry.schema.json"
 
 EVIDENCE_PATHS = {
@@ -122,14 +124,27 @@ def check_schema_exists() -> dict:
     return check
 
 
+def read_json_object(path: Path) -> dict:
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError(f"duplicate JSON key in {path.name}")
+        return obj
+
+    obj = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    if not isinstance(obj, dict):
+        raise ValueError(f"{path.name} must contain a JSON object")
+    return obj
+
+
 def load_registry() -> tuple[dict | None, str | None]:
     """Load and parse the registry JSON."""
     if not REGISTRY_PATH.exists():
         return None, "File not found"
     try:
-        data = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+        data = read_json_object(REGISTRY_PATH)
         return data, None
-    except json.JSONDecodeError as e:
+    except (OSError, ValueError, RecursionError) as e:
         return None, f"Invalid JSON: {e}"
 
 
@@ -400,30 +415,39 @@ def check_error_parity_table() -> dict:
     return check
 
 
-def _load_corpus_fixture_ids() -> set[str]:
-    corpus_root = ROOT / "crates" / "franken-node" / "tests" / "fixtures" / "compat_corpus"
-    ids: set[str] = set()
-    if not corpus_root.is_dir():
-        return ids
-    for path in sorted(corpus_root.rglob("*.json")):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        cases = payload.get("cases") or payload.get("tests") or (payload if isinstance(payload, list) else [])
-        if isinstance(cases, list):
-            for case in cases:
-                if isinstance(case, dict):
-                    tid = case.get("id") or case.get("test_id")
-                    if isinstance(tid, str) and tid:
-                        ids.add(tid)
-    return ids
+class Fixture(NamedTuple):
+    family: str
+    band: str
+    risk_band: str
+    manifest: str
+
+
+def read_fixture_index(corpus_dir: Path = CORPUS_DIR) -> dict[str, Fixture]:
+    """Only direct family manifests own IDs. Guest package JSON never contributes cases."""
+    fixtures = {}
+    for path in sorted(corpus_dir.glob("*/manifest.json")):
+        manifest = read_json_object(path)
+        if manifest.get("schema_version") not in ("compat-corpus-fixture-v1", "compat-corpus-fixture-v2"):
+            raise ValueError(f"unsupported corpus manifest {path}")
+        if not isinstance(manifest.get("cases"), list) or not manifest["cases"]:
+            raise ValueError(f"empty corpus manifest {path}")
+        ref = (CORPUS_DIR.relative_to(ROOT) / path.relative_to(corpus_dir)).as_posix()
+        for case in manifest["cases"]:
+            tid = case["id"]
+            if not isinstance(tid, str) or not tid.strip() or tid in fixtures:
+                raise ValueError(f"invalid or duplicate fixture_id: {tid}")
+            fixtures[tid] = Fixture(manifest["api_family"], case["band"], case["risk_band"], ref)
+    if not fixtures:
+        raise ValueError("no corpus fixtures found")
+    return fixtures
 
 
 def check_corpus_and_divergence_bindings(
     registry_data: dict | None = None,
     ledger_data: dict | None = None,
     corpus_ids: set[str] | None = None,
+    *,
+    fixtures: dict[str, Fixture] | None = None,
 ) -> dict:
     """REG-BINDINGS: Bind operations to specs, policies, real corpus fixture IDs,
     runtime versions, and signed divergences; flag unresolved stubs and <3-fixture APIs."""
@@ -443,20 +467,41 @@ def check_corpus_and_divergence_bindings(
             check["status"] = "FAIL"
             check["details"]["error"] = err
             return check
-    if ledger_data is None:
-        ledger_path = ROOT / "docs" / "DIVERGENCE_LEDGER.json"
-        ledger_data = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.is_file() else {"entries": []}
-    if corpus_ids is None:
-        corpus_ids = _load_corpus_fixture_ids()
+    try:
+        if ledger_data is None:
+            ledger_data = read_json_object(ROOT / "docs" / "DIVERGENCE_LEDGER.json")
+        if fixtures is None:
+            fixtures = read_fixture_index()
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        check["status"] = "FAIL"
+        check["details"]["errors"].append(f"invalid binding inputs: {error}")
+        return check
 
-    ledger_by_id = {
-        e.get("id"): e for e in ledger_data.get("entries", []) if isinstance(e, dict) and e.get("id")
-    }
+    ledger_by_id = {}
+    for row in ledger_data.get("entries", []):
+        did = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(did, str) or not did or did in ledger_by_id:
+            check["status"] = "FAIL"
+            check["details"]["errors"].append("invalid or duplicate divergence ID")
+            return check
+        ledger_by_id[did] = row
     valid_scopes = {"measured_subset", "actual_stub", "policy_diverged_unsafe"}
     required_policies = {"legacy-risky", "balanced", "strict"}
 
-    for entry in registry_data.get("behaviors", []):
-        bid = entry.get("id", "<missing>")
+    seen = set()
+    behaviors = registry_data.get("behaviors")
+    if not isinstance(behaviors, list) or not behaviors:
+        check["status"] = "FAIL"
+        check["details"]["errors"].append("no registry behaviors")
+        return check
+    for entry in behaviors:
+        bid = entry.get("id") if isinstance(entry, dict) else None
+        if (not isinstance(bid, str) or bid in seen
+                or bid != f"compat:{entry.get('api_family')}:{entry.get('api_name')}"):
+            check["status"] = "FAIL"
+            check["details"]["errors"].append(f"{bid}: duplicate or mismatched behavior ID")
+            continue
+        seen.add(bid)
         scope = entry.get("implementation_scope")
         if scope not in valid_scopes:
             check["status"] = "FAIL"
@@ -479,31 +524,42 @@ def check_corpus_and_divergence_bindings(
             check["details"]["errors"].append(f"{bid}: policy_support must cover {sorted(required_policies)}")
 
         obs_ver = entry.get("observed_runtime_versions")
-        if not isinstance(obs_ver, dict) or not {"node", "bun", "franken_node"}.issubset(obs_ver.keys()):
+        if not isinstance(obs_ver, dict) or any(
+            not isinstance(obs_ver.get(key), str) or not obs_ver[key].strip()
+            for key in ("node", "bun", "franken_node")
+        ):
             check["status"] = "FAIL"
             check["details"]["errors"].append(f"{bid}: observed_runtime_versions must pin node/bun/franken_node")
 
         fids = entry.get("fixture_ids")
-        if not isinstance(fids, list) or len(fids) != len(set(fids)):
+        if (not isinstance(fids, list) or not all(isinstance(fid, str) for fid in fids)
+                or len(fids) != len(set(fids))):
             check["status"] = "FAIL"
             check["details"]["errors"].append(f"{bid}: fixture_ids must be a list of unique IDs")
             fids = []
 
-        unknown_fids = [fid for fid in fids if corpus_ids and fid not in corpus_ids]
+        unknown_fids = [fid for fid in fids if fid not in fixtures or (corpus_ids is not None and fid not in corpus_ids)]
         if unknown_fids:
             check["status"] = "FAIL"
             check["details"]["errors"].append(f"{bid}: unknown corpus fixture_ids={unknown_fids}")
 
         fref = entry.get("fixture_ref")
-        if fref is not None and not (ROOT / fref).is_file():
+        wrong_owner = any(
+            fid in fixtures and (fixtures[fid].manifest != fref or fixtures[fid].family != entry.get("api_family"))
+            for fid in fids
+        )
+        if wrong_owner or bool(fids) != (fref is not None):
             check["status"] = "FAIL"
-            check["details"]["errors"].append(f"{bid}: fixture_ref path missing: {fref}")
+            check["details"]["errors"].append(f"{bid}: fixture IDs do not belong to declared family and manifest {fref}")
 
         if scope == "measured_subset":
             if not fids or fref is None:
                 check["status"] = "FAIL"
                 check["details"]["errors"].append(f"{bid}: measured_subset requires non-empty fixture_ids and fixture_ref")
             if entry.get("band") in ("core", "high-value") and len(fids) < 3:
+                if entry.get("oracle_status") != "pending":
+                    check["status"] = "FAIL"
+                    check["details"]["errors"].append(f"{bid}: fewer than three fixtures must remain pending")
                 check["details"]["below_three_fixture_floor"].append(
                     {"id": bid, "band": entry.get("band"), "fixture_count": len(fids)}
                 )
@@ -523,6 +579,9 @@ def check_corpus_and_divergence_bindings(
                 if did not in ledger_by_id:
                     check["status"] = "FAIL"
                     check["details"]["errors"].append(f"{bid}: unknown divergence_id={did}")
+                elif ledger_by_id[did].get("status") != "accepted":
+                    check["status"] = "FAIL"
+                    check["details"]["errors"].append(f"{bid}: divergence {did} is not accepted")
                 elif ledger_by_id[did].get("behavior_id") != bid:
                     check["status"] = "FAIL"
                     check["details"]["errors"].append(

@@ -1,8 +1,11 @@
 """Tests for scripts/check_compat_dashboard.py."""
 
 import json
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -225,4 +228,235 @@ def test_dsr_reader_verifies_shared_dashboard_and_scoreboard_digest(tmp_path: Pa
     bad_res = occ.verify_compat_dashboard_digest_for_dsr(dp, sp, require_green=False)
     assert bad_res["digest_match"] is False
     assert bad_res["qualified"] is False
+
+
+def test_scoreboard_must_match_every_published_field_and_type(tmp_path):
+    import check_compat_dashboard as cd
+    import check_oracle_close_condition as occ
+
+    dp, sp = cd.DEFAULT_DASHBOARD_PATH, tmp_path / "scoreboard.json"
+    original = cd.DEFAULT_SCOREBOARD_PATH.read_text()
+    sp.write_text(original)
+    assert occ.verify_compat_dashboard_digest_for_dsr(dp, sp)["qualified"]
+    for key, value in (("passed", 0), ("core_losses", 0), ("errored", False),
+                       ("view_digest", "sha256:" + "a" * 64)):
+        board = json.loads(original)
+        board["policy_summaries"]["legacy-risky"][key] = value
+        sp.write_text(json.dumps(board))
+        routed = occ.verify_compat_dashboard_digest_for_dsr(dp, sp)
+        assert not routed["qualified"] and "projection" in routed["errors"][0]
+    sp.write_text('{"release_blocked":false,' + original.lstrip()[1:])
+    routed = occ.verify_compat_dashboard_digest_for_dsr(dp, sp)
+    assert not routed["qualified"] and "duplicate" in routed["errors"][0]
+
+
+def test_rehashed_red_measurement_cannot_claim_green(tmp_path):
+    import check_compat_dashboard as cd
+    import check_oracle_close_condition as occ
+
+    dp, sp = tmp_path / "d.json", tmp_path / "s.json"
+    dash = json.loads(cd.DEFAULT_DASHBOARD_PATH.read_bytes())
+    board = json.loads(cd.DEFAULT_SCOREBOARD_PATH.read_bytes())
+    for doc in (dash, board):
+        doc.update(release_qualification_verdict="GREEN", release_blockers=[], release_blocked=False)
+    del dash["dashboard_digest"]
+    dash["dashboard_digest"] = board["dashboard_digest"] = cd.canonical_digest(dash)
+    dp.write_text(json.dumps(dash))
+    sp.write_text(json.dumps(board))
+    result = occ.verify_compat_dashboard_digest_for_dsr(dp, sp, require_green=True)
+    assert not result["qualified"] and "GREEN" in result["errors"][0]
+
+
+def test_green_policy_checks_integer_floors_even_if_the_summary_claims_success():
+    import check_compat_dashboard as cd
+
+    refs = {"node": "v26.15.0", "bun": "1.4.5"}
+    rows = [{"fixture_id": str(i), "api_family": "fs", "band": "core", "status": "pass"}
+            for i in range(100)]
+    measurement = {"total": len(rows), "product_version": "0.2.0", "binary_sha256": "sha256:" + "a"*64,
+                   "result_digest": "sha256:" + "b"*64, "runtime_observations_digest": "sha256:" + "c"*64}
+    view = cd.build_policy_view(policy_mode="balanced", corpus_version="sample",
+                                reference_runtime_versions=refs, observations=rows,
+                                measurement=measurement, timestamp="2026-07-31T12:00:00Z")
+    dash = {"policies": {"legacy-risky": {"reference_runtime_versions": refs, "measurement": measurement}},
+            "corpus_version": "sample", "live_corpus_1046_contract": {
+                "total_cases": 100, "bands": {"core": 100}, "families": {"fs": {"total": 100}}}}
+    cd._validate_green_policy("balanced", view, dash)
+    mixed = dict(view, measurement=dict(measurement, binary_sha256="sha256:" + "d"*64))
+    with pytest.raises(ValueError, match="GREEN contradicts"):
+        cd._validate_green_policy("balanced", mixed, dash)
+    view["dashboard_v1"]["by_band"][0]["passing"] = 99
+    with pytest.raises(ValueError, match="band floor"):
+        cd._validate_green_policy("balanced", view, dash)
+
+
+def test_same_observations_cannot_be_relabelled_as_another_policy(tmp_path):
+    import check_compat_dashboard as cd
+
+    source = cd.DEFAULT_LEGACY_CORPUS_RESULTS
+    report = json.loads(source.read_bytes())
+    report["corpus"]["policy_mode"] = "strict"
+    other = tmp_path / "strict.json"
+    other.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="provenance"):
+        cd.build_dashboard_and_scoreboard(policy_inputs={"strict": other})
+    report["run_provenance"]["policy_mode"] = "strict"
+    other.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="reused across policies"):
+        cd.build_dashboard_and_scoreboard(policy_inputs={"legacy-risky": source, "strict": other})
+
+
+def test_current_policies_require_one_build_and_report_invalid_clocks(tmp_path):
+    import check_compat_dashboard as cd
+    from scripts.check_compatibility_corpus_pass_gate import compute_runtime_observations_digest
+
+    source = cd.DEFAULT_LEGACY_CORPUS_RESULTS
+    report = json.loads(source.read_bytes())
+    report["corpus"]["policy_mode"] = report["run_provenance"]["policy_mode"] = "strict"
+    report["run_provenance"]["binary_sha256"] = "sha256:" + "a" * 64
+    report["per_test_results"][0]["runtime_observations"]["node"]["elapsed_ms"] += 1
+    report["corpus"]["runtime_observations_digest"] = compute_runtime_observations_digest(report)
+    path = tmp_path / "strict.json"
+    path.write_text(json.dumps(report))
+    dash, _ = cd.build_dashboard_and_scoreboard(policy_inputs={"legacy-risky": source, "strict": path})
+    assert "incomparable_product:strict" in dash["release_blockers"]
+
+    for stamp in ("20261219?012233Z", "0001-01-01T00:00:00+03:00", "0001-01-01T00:00:00Z"):
+        report["corpus"]["generated_at_utc"] = stamp
+        path.write_text(json.dumps(report))
+        proc = subprocess.run([sys.executable, cd.__file__, "--strict-input", path, "--json"],
+                              capture_output=True, timeout=30)
+        assert proc.returncode == 1
+        assert json.loads(proc.stdout)["checks"][-1]["details"]["errors"]
+
+
+def test_dashboard_blocks_withdrawn_or_changed_divergence_reviews(tmp_path):
+    import check_compat_dashboard as cd
+
+    for update in ({"status": "expired"}, {"behavior_id": "compat:unknown:operation"},
+                   {"policy_profiles": ["strict"]}):
+        data = json.loads(cd.LEDGER_PATH.read_bytes())
+        data["entries"][0].update(update)
+        path = tmp_path / "ledger.json"
+        path.write_text(json.dumps(data))
+        dash, _ = cd.build_dashboard_and_scoreboard(ledger_path=path)
+        assert "divergence_ledger_binding_or_signature_failed" in dash["release_blockers"]
+
+
+def test_cli_missing_and_malformed_publications_fail_with_structured_errors(tmp_path):
+    import check_compat_dashboard as cd
+
+    dp, sp = tmp_path / "d.json", tmp_path / "s.json"
+    dp.write_text('{"release_qualification_verdict":"GREEN"}')
+    for raw in (None, "[]", "{", '{"release_blocked":true,"release_blocked":false}'):
+        if raw is not None:
+            sp.write_text(raw)
+        proc = subprocess.run(
+            [sys.executable, cd.__file__, "--dashboard-out", dp, "--scoreboard-out", sp,
+             "--require-release-green", "--json"], capture_output=True, timeout=30,
+        )
+        assert proc.returncode == 1
+        report = json.loads(proc.stdout)
+        assert (report["verdict"], report["release_qualification_verdict"]) == ("FAIL", "RED")
+        assert report["checks"][-1]["details"]["errors"]
+
+
+def test_duplicate_fixture_in_second_manifest_is_ambiguous(tmp_path):
+    import check_compat_dashboard as cd
+
+    case = {"id": "tc::example::1", "band": "core", "risk_band": "high"}
+    for family in ("example", "other"):
+        directory = tmp_path / family
+        directory.mkdir()
+        (directory / "manifest.json").write_text(json.dumps({
+            "schema_version": "compat-corpus-fixture-v1", "api_family": family, "cases": [case]
+        }))
+    with pytest.raises(ValueError, match="duplicate fixture_id"):
+        cd.scan_live_corpus_manifest(tmp_path)
+
+
+def test_dashboard_validates_the_measured_run_before_counting_passes(tmp_path):
+    import check_compat_dashboard as cd
+    from scripts.check_compatibility_corpus_pass_gate import compute_result_digest
+
+    path = tmp_path / "measured.json"
+    original = cd.DEFAULT_LEGACY_CORPUS_RESULTS.read_bytes()
+    for kind, reason in (("timeout", "timed.out|termination"), ("metadata", "policy"),
+                         ("count", "count"), ("changed", "runtime_observations_digest"),
+                         ("invented_pass", "cannot pass")):
+        report = json.loads(original)
+        rows = report["per_test_results"]
+        native = next(r for r in rows if r["status"] == "pass")["runtime_observations"]["franken-engine-native"]
+        if kind == "timeout":
+            native["timed_out"] = True
+        elif kind == "metadata":
+            del report["corpus"]["policy_mode"]
+        elif kind == "count":
+            report["totals"]["failed_test_cases"] = False
+        elif kind == "changed":
+            native["elapsed_ms"] += 1
+        else:
+            next(r for r in rows if r["status"] == "fail")["status"] = "pass"
+            report["corpus"]["result_digest"] = compute_result_digest(rows)
+        path.write_text(json.dumps(report))
+        with pytest.raises(ValueError, match=reason):
+            cd.build_dashboard_and_scoreboard(policy_inputs={"legacy-risky": path})
+
+
+def test_cli_history_uses_previous_comparable_measurements_and_retains_disappearance(tmp_path):
+    import check_compat_dashboard as cd
+    from scripts.check_compatibility_corpus_pass_gate import compute_result_digest, compute_runtime_observations_digest
+
+    original = cd.DEFAULT_LEGACY_CORPUS_RESULTS.read_bytes()
+    def report(day, *, omit=False, fail=False, version=None):
+        data = json.loads(original)
+        meta = data["corpus"]
+        meta["generated_at_utc"] = f"2026-07-{day:02d}T12:00:00Z"
+        if version:
+            meta["reference_runtimes"][0]["version"] = version
+        rows = data["per_test_results"]
+        first = next(r for r in rows if r["status"] == "pass")
+        if omit:
+            rows.remove(first)
+            data["totals"]["total_test_cases"] -= 1
+            data["totals"]["passed_test_cases"] -= 1
+        elif fail:
+            first["status"] = "fail"
+            first["runtime_observations"]["franken-engine-native"]["exit_code"] = 1
+            data["totals"]["passed_test_cases"] -= 1
+            data["totals"]["failed_test_cases"] += 1
+        meta["result_digest"] = compute_result_digest(rows)
+        meta["runtime_observations_digest"] = compute_runtime_observations_digest(data)
+        path = tmp_path / f"day{day}.json"
+        path.write_text(json.dumps(data))
+        return path
+
+    oldest, week, previous = report(1), report(24), report(27, fail=True)
+    unrelated = report(30, version="different")
+    current = report(31, omit=True)
+    dashboard, board, log = (tmp_path / name for name in ("dash.json", "board.json", "obs.jsonl"))
+    cmd = [sys.executable, cd.__file__, "--legacy-input", current, "--build", "--json",
+           "--dashboard-out", dashboard, "--scoreboard-out", board, "--jsonl-out", log]
+    for path in (previous, oldest, unrelated, week):
+        cmd.extend(["--history-input", path])
+    subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+    view = json.loads(dashboard.read_bytes())["policies"]["legacy-risky"]
+    assert view["trend_7d"]["comparable_points"] == 3
+    assert view["trend_30d"]["comparable_points"] == 4
+    assert view["trend_7d"]["skipped_incomparable_points"] == 1
+    assert view["raw_counts"]["total"] == view["measurement"]["total"] + 1
+    missing, = (r for r in map(json.loads, log.read_text().splitlines()) if r["scope"] == "missing_corpus_case")
+    assert (missing["decision"], missing["prior_status"]) == ("skip", "fail")
+    assert missing["first_failed"] == "2026-07-27T12:00:00Z"
+    assert view["trend_7d"]["delta_from_previous"] == 0
+    assert "incomplete_corpus:legacy-risky" in json.loads(board.read_bytes())["release_blockers"]
+
+    for changed, expected in ((previous, "fail"), (current, "skip")):
+        dash, _ = cd.build_dashboard_and_scoreboard(
+            policy_inputs={"legacy-risky": changed}, history_inputs=[week],
+        )
+        regressions = dash["policies"]["legacy-risky"]["dashboard_v1"]["regressions"]
+        assert [(r["fixture_id"], r["now"]) for r in regressions] == [(missing["fixture_id"], expected)]
+    with pytest.raises(ValueError, match="duplicate"):
+        cd.build_dashboard_and_scoreboard(policy_inputs={"legacy-risky": current}, history_inputs=[week, week])
 

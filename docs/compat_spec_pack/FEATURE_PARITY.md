@@ -1,12 +1,17 @@
 # Feature Parity Tracker
 
-> Reconciles Node.js (`v26.3.0`) and Bun (`1.4.4`) compatibility parity against
+> Reconciles the Node.js (`v26.3.0`) and Bun (`1.4.4`) baseline against
 > the typed behavior registry, signed divergence ledger, committed 1046-case
 > live fixture corpus across 16 API families, and per-policy dashboards
 > (`legacy-risky`, `balanced`, `strict`). A passing fixture subset NEVER
 > certifies an entire API surface.
 
-**Status**: Live-reconciled against `docs/COMPATIBILITY_REGISTRY.json`, `docs/DIVERGENCE_LEDGER.json`, `crates/franken-node/tests/fixtures/compat_corpus` (1046 cases / 16 families), and `artifacts/dashboard/compatibility_dashboard.json` (`bd-reality-20260923-26n9r.76`)
+The committed dashboard records the historical 560-case run. For each
+operation, `observed_runtime_versions` gives the references used to check
+the listed fixtures. The 19 December 2026 recheck used Node v26.15.0, Bun
+1.4.5 and the published Linux x86_64 franken-node v0.2.0. It covered
+1,045 single-file cases twice. The released runner rejected the multi-file
+manifest for `tc::path::0076`. The two runs agreed by case and policy.
 **Authority**: [ADR-001: Hybrid Baseline Strategy](../adr/ADR-001-hybrid-baseline-strategy.md)
 **Data Sources**: [COMPATIBILITY_REGISTRY.json](../COMPATIBILITY_REGISTRY.json), [DIVERGENCE_LEDGER.json](../DIVERGENCE_LEDGER.json), [compatibility_dashboard.json](../../artifacts/dashboard/compatibility_dashboard.json)
 
@@ -16,7 +21,7 @@
 
 | Metric | Value | Notes |
 |--------|-------|-------|
-| Tracked typed registry behaviors | 24 | 16 measured subsets, 2 actual stubs (`process:env`, `module:resolve`), 6 signed unsafe divergences (`DIV-001..DIV-006`) |
+| Tracked typed registry behaviors | 25 | 17 measured subsets, 2 actual stubs (`process:env`, `module:resolve`), 6 signed unsafe divergences (`DIV-001..DIV-006`) |
 | Whole-API certifications | 0 | `whole_api_certified` is strictly `false`; passing fixtures prove only their measured subset |
 | Live fixture corpus size | 1046 cases / 16 families | `core`: 571, `high-value`: 377, `edge`: 98 |
 | Committed L1 triad artifact (`artifacts/13/compatibility_corpus_results.json`) | 560 cases (`545/560`, 97.32%) | `core`: 249/254 (98.03% < 99% L1 floor), `verdict: RED`, `release_blocked: true` |
@@ -31,13 +36,13 @@
 |------------|----------------|------|------------|------|---------------------------|-------|
 | `buffer` | 70 | 45 | 19 | 6 | `compat:buffer:from` (3 fixtures) | `measured_subset` (native) |
 | `child_process` | 50 | 29 | 16 | 5 | `compat:child_process:exec`, `compat:child_process:spawn` (`DIV-003`, `DIV-004`) | `policy_diverged_unsafe` (bridge) |
-| `cluster` | 30 | 17 | 10 | 3 | `compat:cluster:fork` (3 fixtures) | `measured_subset` (bridge, pending) |
+| `cluster` | 30 | 17 | 10 | 3 | `compat:cluster:fork` (2 worker exit fixtures, both failed on every policy) | `measured_subset` (bridge, pending) |
 | `crypto` | 75 | 45 | 23 | 7 | `compat:crypto:createHash` (3 fixtures) | `measured_subset` (native, pending) |
 | `events` | 65 | 41 | 18 | 6 | `compat:events:EventEmitter` (3 fixtures) | `measured_subset` (native) |
 | `fs` | 90 | 53 | 28 | 9 | `compat:fs:readFile` (3), `compat:fs:writeFile` (3) | `measured_subset` (native) |
 | `http` | 85 | 46 | 32 | 7 | `compat:http:request` (3), `compat:http:createServer` (1 — flagged `<3` floor) | `measured_subset` (native) |
 | `net` | 65 | 32 | 24 | 9 | `compat:net:createServer` (3 fixtures) | `measured_subset` (native) |
-| `os` | 55 | 35 | 15 | 5 | `compat:os:platform` (3 fixtures) | `measured_subset` (native) |
+| `os` | 55 | 35 | 15 | 5 | `compat:os:platform` (1 fixture, below the floor) | `measured_subset` (native, pending) |
 | `path` | 76 | 48 | 21 | 7 | `compat:path:join` (3 fixtures) | `measured_subset` (native) |
 | `querystring` | 50 | 32 | 13 | 5 | `compat:querystring:parse` (3 fixtures) | `measured_subset` (native) |
 | `stream` | 100 | 20 | 77 | 3 | `compat:stream:Readable` (3 fixtures) | `measured_subset` (native) |
@@ -60,11 +65,14 @@
 
 ---
 
-## 3. Dual Release Gate Reconciliation & Per-Policy Integer Floors (1046-Case Cut)
+## 3. Release floors and historical 1,046-case baseline
 
 Both contracts are enforced simultaneously without weakening either:
 - **L1 Release Floors (integer ceilings):** overall `>= ceil(95% * 1046) = 994/1046`, `core >= ceil(99% * 571) = 566/571`, `high-value >= ceil(95% * 377) = 359/377`, `edge >= ceil(90% * 98) = 89/98`, every family `>= ceil(80% * N)` (`child_process >= 40/50`).
 - **Dashboard `bd-80g` Core 100% Contract:** `core == 571/571` (`100%`) AND `>= 3` fixtures per core/high-value API.
+
+The following historical figures describe the 1,046-case campaign at
+`c970b31da`. Keep them separate from measurements of installed packages.
 
 | Policy Mode | Core Denominator | Observed Core Losses | L1 Core Gap (`566/571`) | Dashboard 100% Core Gap (`571/571`) | Joint Minimum Gains (No Regressions) |
 |---|---|---|---|---|---|
@@ -73,6 +81,25 @@ Both contracts are enforced simultaneously without weakening either:
 | `strict` | `571` | `130` (`441/571`, preserved in own denominator) | `125` core | `130` core | Measured independently under `strict` |
 
 ---
+
+### Installed Linux x86_64 v0.2.0 observations, 19 December 2026
+
+The published executable reported product revision `577591cf9a17` and
+engine revision `2b3bfb6366ba`. Its SHA-256 is
+`04c80d565718c558b701c80fd091d287ecf855d03f43e902b242a627c5495e2d`.
+Both runs used `ops compat-corpus-run --require-node-reference` on all
+17 v1 manifests, corpus `compat-corpus-v2-69cfd7c0ce1bb49405eace0fd37ba149`.
+
+| Policy | Passed | Core passed | Core losses |
+|---|---:|---:|---:|
+| `legacy-risky` | 848/1,045 | 471/571 | 100 |
+| `balanced` | 791/1,045 | 441/571 | 130 |
+| `strict` | 713/1,045 | 397/571 | 174 |
+
+Across the same 1,045 IDs, 713 passed all policies, 78 failed only under
+strict, 57 passed only under legacy-risky and 197 failed all three. The
+multi-file case remains outside this denominator. All policies missed
+their floors and the incomplete inventory independently blocks release.
 
 ## 4. Known Divergences
 

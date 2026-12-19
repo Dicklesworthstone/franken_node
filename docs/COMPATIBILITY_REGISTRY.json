@@ -166,7 +166,7 @@
       "spec_ref": "docs/specs/section_10_2/bd-80g_contract.md#high-value-http; Node.js http.request; Bun node:http compatibility",
       "spec_version": "node-v26.3.0/bun-1.4.4/bd-80g-v1",
       "fixture_ref": "crates/franken-node/tests/fixtures/compat_corpus/http/manifest.json",
-      "fixture_ids": ["tc::http::0001", "tc::http::0005", "tc::http::0015"],
+      "fixture_ids": ["tc::http::0005", "tc::http::0018", "tc::http::0020"],
       "oracle_status": "validated",
       "implementation_scope": "measured_subset",
       "whole_api_certified": false,
@@ -176,8 +176,8 @@
         "strict": "capability_and_ssrf_gated"
       },
       "observed_runtime_versions": {
-        "node": "v26.3.0",
-        "bun": "1.4.4",
+        "node": "v26.15.0",
+        "bun": "1.4.5",
         "franken_node": "0.2.0"
       },
       "divergence_ids": [],
@@ -194,7 +194,7 @@
         "max_side_effects": 1
       },
       "policy_hooks": ["capability", "ssrf", "profile"],
-      "notes": "First-tranche outbound HTTP operation bound to committed http corpus subset; SSRF policy mandatory before egress."
+      "notes": "Direct http.request calls exercise a multipart write, a custom header and the default method. The installed v0.2.0 strict profile failed all three. SSRF policy remains mandatory before egress."
     },
     {
       "id": "compat:http:createServer",
@@ -387,12 +387,12 @@
       "spec_ref": "docs/specs/section_10_2/bd-80g_contract.md#high-value-net; Node.js net.createServer; Bun node:net compatibility",
       "spec_version": "node-v26.3.0/bun-1.4.4/bd-80g-v1",
       "fixture_ref": "crates/franken-node/tests/fixtures/compat_corpus/net/manifest.json",
-      "fixture_ids": ["tc::net::0001", "tc::net::0002", "tc::net::0003"],
+      "fixture_ids": ["tc::net::0005", "tc::net::0015", "tc::net::0037"],
       "oracle_status": "validated",
       "implementation_scope": "measured_subset",
       "whole_api_certified": false,
       "policy_support": {"legacy-risky": "measured_subset_pass", "balanced": "capability_gated", "strict": "capability_gated"},
-      "observed_runtime_versions": {"node": "v26.3.0", "bun": "1.4.4", "franken_node": "0.2.0"},
+      "observed_runtime_versions": {"node": "v26.15.0", "bun": "1.4.5", "franken_node": "0.2.0"},
       "divergence_ids": [],
       "args_schema": "compat-net-create-server-args-v1",
       "result_schema": "compat-net-create-server-result-v1",
@@ -402,7 +402,7 @@
       "side_effect_category": "network_listener",
       "resource_budget": {"max_input_bytes": 65536, "max_output_bytes": 65536, "max_duration_ms": 5000, "max_side_effects": 1},
       "policy_hooks": ["capability", "profile"],
-      "notes": "High-value net TCP measured subset from compat_corpus."
+      "notes": "Loopback net.createServer fixtures cover an echo exchange, connection handling and listening state before and after close."
     },
     {
       "id": "compat:os:platform",
@@ -413,12 +413,12 @@
       "spec_ref": "docs/specs/section_10_2/bd-80g_contract.md#core-os; Node.js os.platform; Bun node:os compatibility",
       "spec_version": "node-v26.3.0/bun-1.4.4/bd-80g-v1",
       "fixture_ref": "crates/franken-node/tests/fixtures/compat_corpus/os/manifest.json",
-      "fixture_ids": ["tc::os::0001", "tc::os::0002", "tc::os::0003"],
-      "oracle_status": "validated",
+      "fixture_ids": ["tc::os::0002"],
+      "oracle_status": "pending",
       "implementation_scope": "measured_subset",
       "whole_api_certified": false,
-      "policy_support": {"legacy-risky": "measured_subset_pass", "balanced": "capability_gated", "strict": "capability_gated"},
-      "observed_runtime_versions": {"node": "v26.3.0", "bun": "1.4.4", "franken_node": "0.2.0"},
+      "policy_support": {"legacy-risky": "measured_subset_below_3_fixture_floor", "balanced": "capability_gated", "strict": "capability_gated"},
+      "observed_runtime_versions": {"node": "v26.15.0", "bun": "1.4.5", "franken_node": "0.2.0"},
       "divergence_ids": [],
       "args_schema": "compat-os-platform-args-v1",
       "result_schema": "compat-os-platform-result-v1",
@@ -428,7 +428,7 @@
       "side_effect_category": "environment_read",
       "resource_budget": {"max_input_bytes": 1024, "max_output_bytes": 4096, "max_duration_ms": 100, "max_side_effects": 0},
       "policy_hooks": ["capability", "profile"],
-      "notes": "Core os metadata measured subset from compat_corpus."
+      "notes": "Only tc::os::0002 calls os.platform. It passed under legacy-risky and failed under balanced and strict in the installed v0.2.0 runs."
     },
     {
       "id": "compat:querystring:parse",
@@ -543,12 +543,12 @@
       "spec_ref": "docs/specs/section_10_2/bd-80g_contract.md#core-zlib; Node.js zlib.gzipSync; Bun node:zlib compatibility",
       "spec_version": "node-v26.3.0/bun-1.4.4/bd-80g-v1",
       "fixture_ref": "crates/franken-node/tests/fixtures/compat_corpus/zlib/manifest.json",
-      "fixture_ids": ["tc::zlib::0001", "tc::zlib::0002", "tc::zlib::0003"],
+      "fixture_ids": ["tc::zlib::0001", "tc::zlib::0011", "tc::zlib::0012"],
       "oracle_status": "validated",
       "implementation_scope": "measured_subset",
       "whole_api_certified": false,
       "policy_support": {"legacy-risky": "measured_subset_pass", "balanced": "measured_subset_pass", "strict": "measured_subset_pass"},
-      "observed_runtime_versions": {"node": "v26.3.0", "bun": "1.4.4", "franken_node": "0.2.0"},
+      "observed_runtime_versions": {"node": "v26.15.0", "bun": "1.4.5", "franken_node": "0.2.0"},
       "divergence_ids": [],
       "args_schema": "compat-zlib-gzip-args-v1",
       "result_schema": "compat-zlib-gzip-result-v1",
@@ -569,12 +569,12 @@
       "spec_ref": "docs/specs/section_10_2/bd-80g_contract.md#edge-cluster; Node.js cluster.fork; Bun node:cluster compatibility",
       "spec_version": "node-v26.3.0/bun-1.4.4/bd-80g-v1",
       "fixture_ref": "crates/franken-node/tests/fixtures/compat_corpus/cluster/manifest.json",
-      "fixture_ids": ["tc::cluster::0001", "tc::cluster::0002", "tc::cluster::0003"],
+      "fixture_ids": ["tc::cluster::0015", "tc::cluster::0016"],
       "oracle_status": "pending",
       "implementation_scope": "measured_subset",
       "whole_api_certified": false,
-      "policy_support": {"legacy-risky": "measured_subset_partial", "balanced": "capability_gated", "strict": "capability_gated"},
-      "observed_runtime_versions": {"node": "v26.3.0", "bun": "1.4.4", "franken_node": "0.2.0"},
+      "policy_support": {"legacy-risky": "measured_subset_failed", "balanced": "capability_gated", "strict": "capability_gated"},
+      "observed_runtime_versions": {"node": "v26.15.0", "bun": "1.4.5", "franken_node": "0.2.0"},
       "divergence_ids": [],
       "args_schema": "compat-cluster-fork-args-v1",
       "result_schema": "compat-cluster-fork-result-v1",
@@ -584,7 +584,7 @@
       "side_effect_category": "environment_read",
       "resource_budget": {"max_input_bytes": 4096, "max_output_bytes": 65536, "max_duration_ms": 5000, "max_side_effects": 1},
       "policy_hooks": ["capability", "profile"],
-      "notes": "Cluster family retains residual failures (bd-zyp0c); kept pending honestly."
+      "notes": "Both fixtures call cluster.fork and observe a worker exit. Neither passed on any policy in the installed v0.2.0 runs (bd-zyp0c)."
     },
     {
       "id": "compat:process:binding",

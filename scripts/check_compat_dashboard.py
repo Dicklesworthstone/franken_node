@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
+import re
 import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -35,6 +37,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging  # noqa: E402
+from scripts.check_compat_registry import Fixture, read_fixture_index, read_json_object  # noqa: E402
 
 SPEC_PATH = ROOT / "docs" / "COMPAT_DASHBOARD_SPEC.md"
 SCHEMA_PATH = ROOT / "schemas" / "compat_dashboard.schema.json"
@@ -137,39 +140,21 @@ def ceil_pct_threshold(total: int, pct: int) -> int:
 
 
 def canonical_digest(payload: Any) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     return "sha256:" + hashlib.sha256(DIGEST_DOMAIN + raw).hexdigest()
 
 
-def scan_live_corpus_manifest(corpus_dir: Path = CORPUS_DIR) -> dict[str, Any]:
-    total = 0
+def _inventory(fixtures: dict[str, Fixture]) -> dict[str, Any]:
+    total = len(fixtures)
     by_band: Counter[str] = Counter()
     by_family: dict[str, dict[str, int]] = {}
-    fixture_ids: set[str] = set()
-    if corpus_dir.is_dir():
-        for p in sorted(corpus_dir.rglob("*.json")):
-            try:
-                d = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            cases = d.get("cases") or d.get("tests") or (d if isinstance(d, list) else [])
-            if not (isinstance(cases, list) and cases and isinstance(cases[0], dict)):
-                continue
-            for c in cases:
-                if not isinstance(c, dict):
-                    continue
-                tid = c.get("id") or c.get("test_id")
-                if not isinstance(tid, str) or not tid:
-                    continue
-                fam = str(c.get("api_family") or d.get("api_family") or p.parent.name)
-                band = str(c.get("band") or "unknown")
-                total += 1
-                fixture_ids.add(tid)
-                by_band[band] += 1
-                bucket = by_family.setdefault(fam, {"total": 0, "core": 0, "high-value": 0, "edge": 0})
-                bucket["total"] += 1
-                if band in bucket:
-                    bucket[band] += 1
+    for fixture in fixtures.values():
+        fam, band = fixture.family, fixture.band
+        by_band[band] += 1
+        bucket = by_family.setdefault(fam, {"total": 0, "core": 0, "high-value": 0, "edge": 0})
+        bucket["total"] += 1
+        if band in bucket:
+            bucket[band] += 1
 
     return {
         "total_cases": total,
@@ -186,18 +171,24 @@ def scan_live_corpus_manifest(corpus_dir: Path = CORPUS_DIR) -> dict[str, Any]:
                 fam: ceil_pct_threshold(vals["total"], 80) for fam, vals in sorted(by_family.items())
             },
         },
-        "fixture_count_unique": len(fixture_ids),
+        "fixture_count_unique": total,
     }
 
 
+def scan_live_corpus_manifest(corpus_dir: Path = CORPUS_DIR) -> dict[str, Any]:
+    return _inventory(read_fixture_index(corpus_dir))
+
+
 def _parse_rfc3339(ts: str) -> datetime | None:
+    if not isinstance(ts, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", ts
+    ):
+        return None
     try:
-        parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
+        return datetime.fromisoformat(ts.upper().replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
 
 
 def compute_trend_window(
@@ -212,7 +203,10 @@ def compute_trend_window(
     anchor = _parse_rfc3339(anchor_ts)
     if anchor is None:
         raise ValueError(f"invalid RFC-3339 timestamp: {anchor_ts!r}")
-    cutoff = anchor - timedelta(days=window_days)
+    try:
+        cutoff = anchor - timedelta(days=window_days)
+    except OverflowError as error:
+        raise ValueError("trend window outside the supported date range") from error
     comparable: list[tuple[datetime, float]] = []
     skipped = 0
     for snap in history:
@@ -224,15 +218,18 @@ def compute_trend_window(
             skipped += 1
             continue
         parsed = _parse_rfc3339(str(snap.get("timestamp", "")))
-        if parsed is None:
+        if parsed is None or parsed >= anchor:
             skipped += 1
             continue
-        if cutoff <= parsed <= anchor:
-            tot = int(snap.get("total", 0))
-            pas = int(snap.get("passing", 0))
-            comparable.append((parsed, (pas / tot) if tot > 0 else 0.0))
+        if cutoff <= parsed:
+            tot, pas = snap.get("total"), snap.get("passing")
+            if type(tot) is not int or type(pas) is not int or not (tot > 0 and 0 <= pas <= tot):
+                raise ValueError("invalid historical observation counts")
+            comparable.append((parsed, pas / tot))
 
     comparable.sort(key=lambda item: item[0])
+    if len({ts for ts, _ in comparable}) != len(comparable):
+        raise ValueError("duplicate comparable observation timestamp")
     delta = (current_rate - comparable[-1][1]) if comparable else None
     all_rates = [r for _, r in comparable] + [current_rate]
     return {
@@ -256,6 +253,7 @@ def build_policy_view(
     observations: list[dict[str, Any]],
     previous: list[dict[str, Any]] | None = None,
     history: list[dict[str, Any]] | None = None,
+    measurement: dict[str, Any] | None = None,
     apis_below_fixture_floor: list[str] | None = None,
     timestamp: str,
 ) -> dict[str, Any]:
@@ -282,10 +280,12 @@ def build_policy_view(
     band_failing: Counter[str] = Counter()
     fam_failing: Counter[str] = Counter()
 
-    prev_map = {
-        str(r.get("fixture_id") or r.get("test_id")): str(r.get("status", ""))
-        for r in (previous or [])
-    }
+    prev_map = {}
+    for row in previous or []:
+        fid = row.get("fixture_id") or row.get("test_id")
+        if not fid or fid in prev_map or row.get("status") not in VALID_STATUSES:
+            raise ValueError(f"invalid or duplicate previous fixture_id: {fid}")
+        prev_map[fid] = row["status"]
     regressions: list[dict[str, Any]] = []
     first_failures: list[dict[str, Any]] = []
 
@@ -339,7 +339,7 @@ def build_policy_view(
 
         prior_first = row.get("prior_first_failed")
         prev_status = prev_map.get(fid)
-        if prev_status == "pass" and status in ("fail", "error"):
+        if prev_status == "pass" and status != "pass":
             regressions.append(
                 {
                     "fixture_id": fid,
@@ -354,7 +354,7 @@ def build_policy_view(
                 {
                     "fixture_id": fid,
                     "band": band,
-                    "previously": prev_status or ("fail" if prior_first else "pass"),
+                    "previously": prev_status or ("fail" if prior_first else "unknown"),
                     "now": status,
                     "first_failed": str(prior_first) if prior_first else timestamp,
                 }
@@ -503,24 +503,96 @@ def build_policy_view(
         "trend_30d": trend_30d,
         "first_failures": first_failures,
     }
+    if measurement is not None:
+        view["measurement"] = measurement
     view["view_digest"] = canonical_digest(view)
     return view
 
 
-def _load_corpus_results_as_observations(path: Path) -> tuple[str, str, dict[str, str], str, list[dict[str, Any]]]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    corpus = data.get("corpus") or {}
-    policy_mode = str(corpus.get("policy_mode") or "legacy-risky")
-    corpus_version = str(corpus.get("corpus_version") or "unknown")
-    timestamp = str(corpus.get("generated_at_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    ref_vers: dict[str, str] = {}
-    for ref in corpus.get("reference_runtimes") or []:
-        if isinstance(ref, dict) and ref.get("runtime_id"):
-            ref_vers[str(ref["runtime_id"])] = str(ref.get("version") or "unknown")
-    if not ref_vers and corpus.get("reference_runtime"):
-        ref_vers["reference"] = str(corpus["reference_runtime"])
-    rows = data.get("per_test_results") or []
-    return policy_mode, corpus_version, ref_vers, timestamp, rows
+def _read_run(path: Path) -> dict:
+    """Validate measurements independently of whether the run met its floors."""
+    from scripts.check_compatibility_corpus_pass_gate import (
+        ONLINE_PROVENANCE, _canonical_sha256, compute_result_digest, compute_runtime_observations_digest,
+    )
+    from scripts.check_oracle_close_condition import _validate_release_runtime_triad
+
+    data = read_json_object(path)
+    errors = _validate_release_runtime_triad(data)
+    if errors:
+        raise ValueError("; ".join(errors))
+    meta = data["corpus"]
+    if (meta.get("provenance") != ONLINE_PROVENANCE or meta.get("policy_mode") not in VALID_POLICIES
+            or not isinstance(meta.get("corpus_version"), str) or not meta["corpus_version"].strip()
+            or _parse_rfc3339(meta.get("generated_at_utc")) is None):
+        raise ValueError(f"missing or invalid corpus identity, policy or timestamp in {path.name}")
+    provenance = data.get("run_provenance")
+    if (not isinstance(provenance, dict) or provenance.get("policy_mode") != meta["policy_mode"]
+            or not _canonical_sha256(provenance.get("binary_sha256"))
+            or provenance.get("source_revision") != meta.get("source_revision")
+            or meta["product_runtime"].get("runtime_name") != "franken-engine-native"
+            or meta.get("franken_node_version") != meta["product_runtime"]["version"]):
+        raise ValueError(f"missing or inconsistent run provenance for {path.name}")
+    rows = data["per_test_results"]
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("expected nonempty per-test observations")
+    if not hmac.compare_digest(compute_result_digest(rows), meta.get("result_digest", "")):
+        raise ValueError("corpus result_digest mismatch")
+    if not hmac.compare_digest(compute_runtime_observations_digest(data), meta.get("runtime_observations_digest", "")):
+        raise ValueError("corpus runtime_observations_digest mismatch")
+    counts = Counter(row["status"] for row in rows)
+    totals = data["totals"]
+    for key, actual in (("total", len(rows)), ("passed", counts["pass"]), ("failed", counts["fail"]),
+                        ("skipped", counts["skip"]), ("errored", counts["error"])):
+        declared = totals[f"{key}_test_cases"]
+        if type(declared) is not int or declared != actual:
+            raise ValueError(f"{key} count disagrees with observations")
+    # Keep only the measured fields. A report cannot declare its own prior
+    # status or first failure, or shadow test_id with a different fixture_id.
+    cases = [{k: row[k] for k in ("test_id", "api_family", "band", "risk_band", "status")} for row in rows]
+    return {
+        "policy_mode": meta["policy_mode"], "corpus_version": meta["corpus_version"],
+        "timestamp": meta["generated_at_utc"],
+        "reference_runtime_versions": {r["runtime_id"]: r["version"] for r in meta["reference_runtimes"]},
+        "product_version": meta["product_runtime"]["version"],
+        "binary_sha256": provenance["binary_sha256"],
+        "result_digest": meta["result_digest"], "runtime_observations_digest": meta["runtime_observations_digest"],
+        "passing": counts["pass"], "total": len(rows), "cases": cases,
+    }
+
+
+def _join_history(run: dict, history: list[dict], fixtures: dict) -> tuple[list[dict], list[dict]]:
+    """Keep gaps in the denominator until the fixture is observed again."""
+    identity = ("policy_mode", "corpus_version", "reference_runtime_versions")
+    prior = [snap for snap in history if all(snap[k] == run[k] for k in identity)]
+    prior.sort(key=lambda snap: _parse_rfc3339(snap["timestamp"]))
+    previous: dict[str, dict] = {}
+    last = None
+    for snap in [*prior, run]:
+        stamp = _parse_rfc3339(snap["timestamp"])
+        if last is not None and stamp <= last:
+            raise ValueError("duplicate or non-historical comparable timestamp")
+        last = stamp
+        current = {}
+        for case in snap["cases"]:
+            fid = case["test_id"]
+            fixture = fixtures.get(fid)
+            if fixture is None or fixture[:3] != (case["api_family"], case["band"], case["risk_band"]):
+                raise ValueError(f"unknown or mismatched corpus fixture: {fid}")
+            current[fid] = dict(case)
+        for fid, before in previous.items():
+            if fid not in current:
+                current[fid] = dict(before, status="skip", skip_or_missing_reason="missing_in_current_report")
+            current[fid]["prior_status"] = before["status"]
+            if current[fid]["status"] != "pass" and before["status"] != "pass":
+                current[fid]["prior_first_failed"] = before["prior_first_failed"]
+        if snap is run:
+            return list(current.values()), list(previous.values())
+        for row in current.values():
+            if row["status"] != "pass":
+                row.setdefault("prior_first_failed", snap["timestamp"])
+        snap["total"] = len(current)
+        previous = current
+    raise ValueError("current run missing")
 
 
 def classify_old_vs_new_decision(old_structural_pass: bool, new_release_pass: bool) -> str:
@@ -533,58 +605,101 @@ def classify_old_vs_new_decision(old_structural_pass: bool, new_release_pass: bo
     return "neither"
 
 
+def _bindings(registry_path: Path, ledger_path: Path, fixtures: dict[str, Fixture]) -> tuple[dict, dict, list[str]]:
+    from scripts import check_compat_registry as registry, check_divergence_ledger as ledger
+
+    reg = read_json_object(registry_path)
+    div = read_json_object(ledger_path)
+    bindings = registry.check_corpus_and_divergence_bindings(reg, div, fixtures=fixtures)
+    linked = ledger.check_behavior_id_bindings(div, reg)
+    reviewed = ledger.check_signed_divergences(div)
+    summary = {
+        "status": bindings["status"],
+        "behavior_count": len(reg["behaviors"]),
+        "scope_counts": bindings["details"]["scope_counts"],
+        "unresolved_stubs": bindings["details"]["unresolved_stubs"],
+        "below_three_fixture_floor": bindings["details"]["below_three_fixture_floor"],
+        "whole_api_certified_count": sum(row.get("whole_api_certified") is True for row in reg["behaviors"]),
+    }
+    decisions = {
+        "behavior_binding_status": linked["status"],
+        "signature_status": reviewed["status"],
+        "bound_entries": linked["details"]["bound"],
+        "verified_signatures": reviewed["details"]["verified"],
+    }
+    blockers = []
+    if not reg["behaviors"] or bindings["status"] != "PASS":
+        blockers.append("registry_bindings_failed")
+    if (linked["status"] != "PASS" or reviewed["status"] != "PASS"
+            or decisions["verified_signatures"] < ledger.MIN_DIVERGENCE_ENTRIES
+            or decisions["verified_signatures"] != decisions["bound_entries"]):
+        blockers.append("divergence_ledger_binding_or_signature_failed")
+    if summary["unresolved_stubs"]:
+        blockers.append(f"unresolved_registry_stubs:{len(summary['unresolved_stubs'])}")
+    below = [row["id"] for row in summary["below_three_fixture_floor"]]
+    if below:
+        blockers.append(f"apis_below_3_fixture_floor:{','.join(below)}")
+    return summary, decisions, blockers
+
+
 def build_dashboard_and_scoreboard(
     *,
     policy_inputs: dict[str, Path] | None = None,
     registry_path: Path = REGISTRY_PATH,
     ledger_path: Path = LEDGER_PATH,
     corpus_dir: Path = CORPUS_DIR,
-    history: list[dict[str, Any]] | None = None,
+    history_inputs: list[Path] | None = None,
     jsonl_out: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    import scripts.check_compat_registry as reg_mod
-    import scripts.check_divergence_ledger as div_mod
+    fixtures = read_fixture_index(corpus_dir)
+    registry, ledger, release_blockers = _bindings(registry_path, ledger_path, fixtures)
+    live_corpus = _inventory(fixtures)
+    history = [_read_run(path) for path in history_inputs or []]
 
-    reg_data = json.loads(registry_path.read_text(encoding="utf-8"))
-    div_data = json.loads(ledger_path.read_text(encoding="utf-8"))
-    reg_bind = reg_mod.check_corpus_and_divergence_bindings(reg_data, div_data)
-    div_bind = div_mod.check_behavior_id_bindings(div_data, reg_data)
-    div_sig = div_mod.check_signed_divergences(div_data)
-    live_corpus = scan_live_corpus_manifest(corpus_dir)
-
-    below_floor_apis = [
-        item["id"] for item in reg_bind["details"].get("below_three_fixture_floor", [])
-    ]
+    below_floor_apis = [item["id"] for item in registry["below_three_fixture_floor"]]
 
     if policy_inputs is None:
-        policy_inputs = {}
-        if DEFAULT_LEGACY_CORPUS_RESULTS.is_file():
-            policy_inputs["legacy-risky"] = DEFAULT_LEGACY_CORPUS_RESULTS
+        policy_inputs = {"legacy-risky": DEFAULT_LEGACY_CORPUS_RESULTS}
+    if not policy_inputs or set(policy_inputs) - set(VALID_POLICIES):
+        raise ValueError("expected at least one known policy input")
 
     policies_block: dict[str, Any] = {}
+    seen_measurements = set()
     jsonl_lines: list[dict[str, Any]] = []
-    corpus_ver = "compat-corpus-1046"
+    corpus_ver = None
     gen_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     for pol in VALID_POLICIES:
         in_path = policy_inputs.get(pol)
-        if in_path is None or not in_path.is_file():
+        if in_path is None:
             policies_block[pol] = {
                 "policy_mode": pol,
                 "status": "missing_policy_observation",
                 "reason": f"no live corpus observation supplied for policy {pol}; never inferred from another policy",
             }
             continue
-        obs_pol, c_ver, ref_vers, obs_ts, rows = _load_corpus_results_as_observations(in_path)
+        run = _read_run(in_path)
+        obs_pol, c_ver = run["policy_mode"], run["corpus_version"]
+        ref_vers, obs_ts = run["reference_runtime_versions"], run["timestamp"]
         if obs_pol != pol:
             raise ValueError(f"policy mismatch: expected {pol}, artifact declares {obs_pol}")
+        if run["runtime_observations_digest"] in seen_measurements:
+            raise ValueError("same runtime observations reused across policies")
+        seen_measurements.add(run["runtime_observations_digest"])
+        if corpus_ver is not None and c_ver != corpus_ver:
+            raise ValueError("different corpus versions across current policies")
         corpus_ver = c_ver
+        rows, previous = _join_history(run, history, fixtures)
         view = build_policy_view(
             policy_mode=pol,
             corpus_version=c_ver,
             reference_runtime_versions=ref_vers,
             observations=rows,
-            history=history or [],
+            previous=previous,
+            history=history,
+            measurement={k: run[k] for k in (
+                "product_version", "binary_sha256", "result_digest", "runtime_observations_digest", "total",
+            )},
             apis_below_fixture_floor=below_floor_apis,
             timestamp=obs_ts,
         )
@@ -600,7 +715,8 @@ def build_dashboard_and_scoreboard(
                     "policy_mode": pol,
                     "corpus_version": c_ver,
                     "revisions": {
-                        "franken_node": "0.2.0",
+                        "franken_node": run["product_version"],
+                        "binary_sha256": run["binary_sha256"],
                         "references": ref_vers,
                     },
                     "fixture_id": fid,
@@ -608,7 +724,8 @@ def build_dashboard_and_scoreboard(
                     "band": r.get("band"),
                     "decision": st,
                     "prior_status": r.get("prior_status") or "none",
-                    "scope": "measured_corpus_case",
+                    "scope": "missing_corpus_case" if st == "skip" else "measured_corpus_case",
+                    "first_failed": (r.get("prior_first_failed") or obs_ts) if st != "pass" else None,
                     "skip_or_missing_reason": r.get("skip_or_missing_reason"),
                     "digest": view["view_digest"],
                 }
@@ -616,23 +733,19 @@ def build_dashboard_and_scoreboard(
 
     # Release qualification requires: registry & divergence bindings PASS, all 3 policies observed,
     # L1 floors PASS, AND bd-80g core 100% + >=3 fixtures/API PASS (never weakened!).
-    release_blockers: list[str] = []
-    if reg_bind["status"] != "PASS":
-        release_blockers.append("registry_bindings_failed")
-    if div_bind["status"] != "PASS" or div_sig["status"] != "PASS":
-        release_blockers.append("divergence_ledger_binding_or_signature_failed")
-    if reg_bind["details"].get("unresolved_stubs"):
-        release_blockers.append(
-            f"unresolved_registry_stubs:{len(reg_bind['details']['unresolved_stubs'])}"
-        )
-    if below_floor_apis:
-        release_blockers.append(f"apis_below_3_fixture_floor:{','.join(below_floor_apis)}")
-
     for pol in VALID_POLICIES:
         pv = policies_block[pol]
         if pv.get("status") != "observed":
             release_blockers.append(f"missing_policy_observation:{pol}")
             continue
+        if pv["measurement"]["total"] != live_corpus["total_cases"] or pv["raw_counts"]["skipped"]:
+            release_blockers.append(f"incomplete_corpus:{pol}")
+        if ("reference_runtime_versions" in policies_block["legacy-risky"]
+                and pv["reference_runtime_versions"] != policies_block["legacy-risky"]["reference_runtime_versions"]):
+            release_blockers.append(f"incomparable_references:{pol}")
+        baseline = policies_block["legacy-risky"].get("measurement")
+        if baseline and any(pv["measurement"][k] != baseline[k] for k in ("binary_sha256", "product_version")):
+            release_blockers.append(f"incomparable_product:{pol}")
         if not pv["l1_floors"]["l1_passed"]:
             release_blockers.append(
                 f"l1_floor_failed:{pol}:{','.join(pv['l1_floors']['failing_scopes'])}"
@@ -669,20 +782,8 @@ def build_dashboard_and_scoreboard(
         "generated_at": gen_ts,
         "corpus_version": corpus_ver,
         "live_corpus_1046_contract": live_corpus,
-        "registry_binding": {
-            "status": reg_bind["status"],
-            "behavior_count": len(reg_data.get("behaviors", [])),
-            "scope_counts": reg_bind["details"]["scope_counts"],
-            "unresolved_stubs": reg_bind["details"]["unresolved_stubs"],
-            "below_three_fixture_floor": reg_bind["details"]["below_three_fixture_floor"],
-            "whole_api_certified_count": 0,
-        },
-        "divergence_ledger_binding": {
-            "behavior_binding_status": div_bind["status"],
-            "signature_status": div_sig["status"],
-            "bound_entries": div_bind["details"]["bound"],
-            "verified_signatures": div_sig["details"]["verified"],
-        },
+        "registry_binding": registry,
+        "divergence_ledger_binding": ledger,
         "policies": policies_block,
         "release_qualification_verdict": "GREEN" if release_pass else "RED",
         "release_blocked": not release_pass,
@@ -692,41 +793,6 @@ def build_dashboard_and_scoreboard(
     digest = canonical_digest(dashboard_unsigned)
     dashboard = dict(dashboard_unsigned)
     dashboard["dashboard_digest"] = digest
-
-    scoreboard = {
-        "schema_version": SCOREBOARD_SCHEMA,
-        "bead_id": "bd-reality-20260923-26n9r.76",
-        "generated_at": gen_ts,
-        "dashboard_artifact": "artifacts/dashboard/compatibility_dashboard.json",
-        "dashboard_digest": digest,
-        "corpus_version": corpus_ver,
-        "live_corpus_total_cases": live_corpus["total_cases"],
-        "live_corpus_families": live_corpus["family_count"],
-        "release_qualification_verdict": dashboard["release_qualification_verdict"],
-        "release_blocked": dashboard["release_blocked"],
-        "release_blockers": release_blockers,
-        "policy_summaries": {
-            pol: (
-                {
-                    "status": "observed",
-                    "total": pv["raw_counts"]["total"],
-                    "passed": pv["raw_counts"]["passed"],
-                    "failed": pv["raw_counts"]["failed"],
-                    "errored": pv["raw_counts"]["errored"],
-                    "skipped": pv["raw_counts"]["skipped"],
-                    "core_passing": pv["l1_floors"]["core"]["passing"],
-                    "core_total": pv["l1_floors"]["core"]["total"],
-                    "core_losses": pv["dashboard_core_100"]["core_losses"],
-                    "l1_passed": pv["l1_floors"]["l1_passed"],
-                    "core_100_passed": pv["dashboard_core_100"]["core_100_passed"],
-                    "view_digest": pv["view_digest"],
-                }
-                if pv.get("status") == "observed"
-                else {"status": pv.get("status"), "reason": pv.get("reason")}
-            )
-            for pol, pv in policies_block.items()
-        },
-    }
 
     if jsonl_out is not None:
         jsonl_out.parent.mkdir(parents=True, exist_ok=True)
@@ -747,44 +813,157 @@ def build_dashboard_and_scoreboard(
             encoding="utf-8",
         )
 
-    return dashboard, scoreboard
+    return dashboard, _public_scoreboard(dashboard)
+
+
+def _public_scoreboard(dashboard: dict) -> dict:
+    """Derive every public field from the same digest-bound document."""
+    summaries = {}
+    for policy, view in dashboard["policies"].items():
+        if view["status"] == "missing_policy_observation":
+            summaries[policy] = {"status": view["status"], "reason": view["reason"]}
+            continue
+        if view["status"] != "observed":
+            raise ValueError(f"unsupported observation status for {policy}")
+        raw = view["raw_counts"]
+        core = view["l1_floors"]["core"]
+        summaries[policy] = {
+            "status": "observed",
+            **{k: raw[k] for k in ("total", "passed", "failed", "errored", "skipped")},
+            "core_passing": core["passing"],
+            "core_total": core["total"],
+            "core_losses": view["dashboard_core_100"]["core_losses"],
+            "l1_passed": view["l1_floors"]["l1_passed"],
+            "core_100_passed": view["dashboard_core_100"]["core_100_passed"],
+            "view_digest": view["view_digest"],
+        }
+    live = dashboard["live_corpus_1046_contract"]
+    return {
+        "schema_version": SCOREBOARD_SCHEMA,
+        "dashboard_artifact": "artifacts/dashboard/compatibility_dashboard.json",
+        **{k: dashboard[k] for k in (
+            "bead_id", "generated_at", "dashboard_digest", "corpus_version",
+            "release_qualification_verdict", "release_blocked", "release_blockers",
+        )},
+        "live_corpus_total_cases": live["total_cases"],
+        "live_corpus_families": live["family_count"],
+        "policy_summaries": summaries,
+    }
+
+
+def _validate_green_policy(policy: str, view: dict, dash: dict) -> None:
+    """Recheck the integer floors against the full inventory, including every family."""
+    from scripts.check_compatibility_corpus_pass_gate import _canonical_sha256
+
+    inventory = dash["live_corpus_1046_contract"]
+    counts = view["raw_counts"]
+    refs = view["reference_runtime_versions"]
+    measurement = view["measurement"]
+    baseline = dash["policies"]["legacy-risky"]["measurement"]
+    if (measurement["total"] != inventory["total_cases"]
+            or not all(_canonical_sha256(measurement[k]) for k in (
+                "result_digest", "runtime_observations_digest", "binary_sha256"))
+            or not isinstance(measurement["product_version"], str) or not measurement["product_version"].strip()
+            or any(measurement[k] != baseline[k] for k in ("binary_sha256", "product_version"))
+            or set(refs) != {"node", "bun"} or not all(isinstance(v, str) and v.strip() for v in refs.values())
+            or refs != dash["policies"]["legacy-risky"]["reference_runtime_versions"]
+            or view["corpus_version"] != dash["corpus_version"]
+            or counts["total"] != inventory["total_cases"] or counts["errored"] or counts["skipped"]
+            or counts["passed"] < ceil_pct_threshold(counts["total"], 95)
+            or view["l1_floors"]["l1_passed"] is not True
+            or view["dashboard_core_100"]["contract_passed"] is not True
+            or view["dashboard_core_100"]["core_losses"] != 0):
+        raise ValueError(f"GREEN contradicts the observed policy {policy}")
+
+    def check_groups(groups, label, expected, targets):
+        if len(groups) != len(expected) or {g[label] for g in groups} != set(expected):
+            raise ValueError(f"missing or duplicate {label} for {policy}")
+        for group in groups:
+            name, passing = group[label], group["passing"]
+            total = expected[name]
+            if (group["total_fixtures" if label == "band" else "total_behaviors"] != total
+                    or type(passing) is not int
+                    or not ceil_pct_threshold(total, targets.get(name, 80)) <= passing <= total):
+                raise ValueError(f"invalid {label} floor for {policy}/{name}")
+        if sum(g["passing"] for g in groups) != counts["passed"]:
+            raise ValueError(f"{label} passes disagree with {policy} total")
+
+    v1 = view["dashboard_v1"]
+    check_groups(v1["by_band"], "band", inventory["bands"], {"core": 100, "high-value": 95, "edge": 90})
+    check_groups(v1["by_family"], "family", {k: v["total"] for k, v in inventory["families"].items()}, {})
+
+
+def _validate_green_bindings(dash: dict) -> None:
+    # An unkeyed digest cannot attest to the registry or to a signature check.
+    fixtures = read_fixture_index(CORPUS_DIR)
+    if not hmac.compare_digest(canonical_digest(dash["live_corpus_1046_contract"]), canonical_digest(_inventory(fixtures))):
+        raise ValueError("GREEN disagrees with the live corpus")
+    registry, ledger, blockers = _bindings(REGISTRY_PATH, LEDGER_PATH, fixtures)
+    published = [dash["registry_binding"], dash["divergence_ledger_binding"]]
+    if blockers or not hmac.compare_digest(canonical_digest(published), canonical_digest([registry, ledger])):
+        raise ValueError("GREEN contradicts live registry or divergence ledger")
+
+
+def _validate_publication(dash: dict, board: dict, details: dict) -> None:
+    if dash["schema_version"] != DASHBOARD_V2_SCHEMA or board["schema_version"] != SCOREBOARD_SCHEMA:
+        raise ValueError("unrecognized dashboard or scoreboard schema")
+    unsigned = {k: v for k, v in dash.items() if k != "dashboard_digest"}
+    digest = canonical_digest(unsigned)
+    details.update(recomputed_digest=digest, dashboard_digest=dash["dashboard_digest"],
+                   scoreboard_digest=board["dashboard_digest"])
+    if not hmac.compare_digest(digest, dash["dashboard_digest"]):
+        raise ValueError("dashboard_digest does not match canonical payload")
+    if not hmac.compare_digest(digest, board["dashboard_digest"]):
+        raise ValueError("scoreboard dashboard_digest disagrees with dashboard artifact")
+    # Compare canonical bytes via their digest. Python considers 0 and False equal.
+    if not hmac.compare_digest(canonical_digest(board), canonical_digest(_public_scoreboard(dash))):
+        raise ValueError("scoreboard does not match the dashboard projection")
+
+    policies = dash["policies"]
+    if set(policies) != set(VALID_POLICIES):
+        raise ValueError("dashboard must account for all three policies")
+    verdict = dash["release_qualification_verdict"]
+    blockers = dash["release_blockers"]
+    if (verdict not in ("RED", "GREEN") or dash["release_blocked"] is not (verdict == "RED")
+            or not isinstance(blockers, list) or bool(blockers) != (verdict == "RED")):
+        raise ValueError("contradictory release verdict and blockers")
+    measured = set()
+    for policy, view in policies.items():
+        if view["policy_mode"] != policy:
+            raise ValueError(f"mislabeled policy {policy}")
+        if view["status"] != "observed":
+            if verdict == "GREEN":
+                raise ValueError(f"GREEN with missing observations for {policy}")
+            continue
+        payload = {k: v for k, v in view.items() if k not in ("status", "view_digest")}
+        if not hmac.compare_digest(canonical_digest(payload), view["view_digest"]):
+            raise ValueError(f"stale view digest for {policy}")
+        counts = view["raw_counts"]
+        keys = ("passed", "failed", "errored", "skipped")
+        if (any(type(counts[k]) is not int or counts[k] < 0 for k in (*keys, "total"))
+                or not counts["total"] or sum(counts[k] for k in keys) != counts["total"]):
+            raise ValueError(f"inconsistent observation counts for {policy}")
+        if verdict == "GREEN":
+            _validate_green_policy(policy, view, dash)
+            measured.add(view["measurement"]["runtime_observations_digest"])
+    if verdict == "GREEN":
+        if len(measured) != len(VALID_POLICIES):
+            raise ValueError("GREEN requires separate measurements for each policy")
+        _validate_green_bindings(dash)
+    details["release_qualification_verdict"] = verdict
 
 
 def verify_dashboard_and_scoreboard_digest(
     dashboard_path: Path = DEFAULT_DASHBOARD_PATH,
     scoreboard_path: Path = DEFAULT_SCOREBOARD_PATH,
 ) -> dict[str, Any]:
-    """Verify dashboard + scoreboard integrity and exact shared SHA-256 digest."""
+    """Verify the exact pair read by the CLI and the release consumer."""
     check = {"id": "DASH-DIGEST-ROUTING", "status": "PASS", "details": {"errors": []}}
-    if not dashboard_path.is_file() or not scoreboard_path.is_file():
-        check["status"] = "FAIL"
-        check["details"]["errors"].append("dashboard or scoreboard artifact missing")
-        return check
     try:
-        dash = json.loads(dashboard_path.read_text(encoding="utf-8"))
-        board = json.loads(scoreboard_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        _validate_publication(read_json_object(dashboard_path), read_json_object(scoreboard_path), check["details"])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
         check["status"] = "FAIL"
-        check["details"]["errors"].append(f"json parse error: {exc}")
-        return check
-
-    unsigned = {k: v for k, v in dash.items() if k != "dashboard_digest"}
-    recomp = canonical_digest(unsigned)
-    dash_dig = str(dash.get("dashboard_digest", ""))
-    board_dig = str(board.get("dashboard_digest", ""))
-    check["details"]["recomputed_digest"] = recomp
-    check["details"]["dashboard_digest"] = dash_dig
-    check["details"]["scoreboard_digest"] = board_dig
-    check["details"]["release_qualification_verdict"] = dash.get("release_qualification_verdict")
-    if dash_dig != recomp:
-        check["status"] = "FAIL"
-        check["details"]["errors"].append("dashboard_digest does not match canonical payload")
-    if board_dig != dash_dig:
-        check["status"] = "FAIL"
-        check["details"]["errors"].append("scoreboard dashboard_digest disagrees with dashboard artifact")
-    if board.get("release_qualification_verdict") != dash.get("release_qualification_verdict"):
-        check["status"] = "FAIL"
-        check["details"]["errors"].append("scoreboard verdict disagrees with dashboard verdict")
+        check["details"]["errors"].append(f"invalid dashboard or scoreboard: {error}")
     return check
 
 
@@ -882,6 +1061,8 @@ def main() -> int:
     parser.add_argument("--legacy-input", type=Path, default=None)
     parser.add_argument("--balanced-input", type=Path, default=None)
     parser.add_argument("--strict-input", type=Path, default=None)
+    parser.add_argument("--history-input", type=Path, action="append", default=[],
+                        help="Earlier raw compat-corpus-run report. Repeat for multiple snapshots.")
     parser.add_argument("--dashboard-out", type=Path, default=DEFAULT_DASHBOARD_PATH)
     parser.add_argument("--scoreboard-out", type=Path, default=DEFAULT_SCOREBOARD_PATH)
     parser.add_argument("--jsonl-out", type=Path, default=None)
@@ -907,17 +1088,6 @@ def main() -> int:
         if args.strict_input:
             policy_inputs["strict"] = args.strict_input
 
-    dash_built: dict[str, Any] | None = None
-    if args.build or policy_inputs is not None or args.jsonl_out is not None:
-        dash_built, board_built = build_dashboard_and_scoreboard(
-            policy_inputs=policy_inputs, jsonl_out=args.jsonl_out
-        )
-        if args.build:
-            args.dashboard_out.parent.mkdir(parents=True, exist_ok=True)
-            args.scoreboard_out.parent.mkdir(parents=True, exist_ok=True)
-            args.dashboard_out.write_text(json.dumps(dash_built, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            args.scoreboard_out.write_text(json.dumps(board_built, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
     checks = [
         check_spec_exists(),
         check_schema_exists(),
@@ -925,31 +1095,35 @@ def main() -> int:
         check_data_sources(),
         check_ci_integration(),
     ]
-    if args.dashboard_out.is_file() and args.scoreboard_out.is_file():
-        checks.append(verify_dashboard_and_scoreboard_digest(args.dashboard_out, args.scoreboard_out))
-    elif dash_built is not None:
-        checks.append(
-            {
-                "id": "DASH-DIGEST-ROUTING",
-                "status": "PASS",
-                "details": {
-                    "dashboard_digest": dash_built["dashboard_digest"],
-                    "release_qualification_verdict": dash_built["release_qualification_verdict"],
-                },
-            }
-        )
+    dash_built: dict[str, Any] | None = None
+    routing = {"id": "DASH-DIGEST-ROUTING", "status": "PASS", "details": {"errors": []}}
+    try:
+        if args.build or policy_inputs is not None or args.jsonl_out is not None or args.history_input:
+            dash_built, board_built = build_dashboard_and_scoreboard(
+                policy_inputs=policy_inputs, history_inputs=args.history_input, jsonl_out=args.jsonl_out
+            )
+            _validate_publication(dash_built, board_built, routing["details"])
+            if args.build:
+                args.dashboard_out.parent.mkdir(parents=True, exist_ok=True)
+                args.scoreboard_out.parent.mkdir(parents=True, exist_ok=True)
+                args.dashboard_out.write_text(json.dumps(dash_built, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                args.scoreboard_out.write_text(json.dumps(board_built, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        # A standalone verification always requires both artifacts. A dry run
+        # checks its own projection, never a different pair left on disk.
+        if args.build or dash_built is None:
+            routing = verify_dashboard_and_scoreboard_digest(args.dashboard_out, args.scoreboard_out)
+            if dash_built is not None and routing["status"] == "PASS" and (
+                routing["details"]["dashboard_digest"] != dash_built["dashboard_digest"]
+            ):
+                raise ValueError("published dashboard differs from this build")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+        routing["status"] = "FAIL"
+        routing["details"]["errors"].append(str(error))
+    checks.append(routing)
 
     failing = [c for c in checks if c["status"] == "FAIL"]
     verdict = "PASS" if not failing else "FAIL"
-    release_verdict = (
-        dash_built["release_qualification_verdict"]
-        if dash_built is not None
-        else (
-            json.loads(args.dashboard_out.read_text(encoding="utf-8")).get("release_qualification_verdict", "RED")
-            if args.dashboard_out.is_file()
-            else "RED"
-        )
-    )
+    release_verdict = routing["details"].get("release_qualification_verdict", "RED") if not failing else "RED"
     if args.require_release_green and release_verdict != "GREEN":
         verdict = "FAIL"
 
