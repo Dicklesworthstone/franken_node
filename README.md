@@ -6641,10 +6641,20 @@ with the same lock, omit both `--npm-cache` and `--archive`. Omit them for
   locations. The installer checks direct, development, nested, scoped,
   aliased and peer dependencies. Missing optional routes appear with a null
   target. Every package present in the lock still requires a verified archive.
-- Supported version requests are stable numeric triples, a caret or tilde
-  followed by a full triple, and `*`. Overrides, workspace links, bundled
-  dependencies, platform filters, native addons, bin links and lifecycle
-  work require separate handling. Unsupported inputs fail before publication.
+- Each locked version must be a stable numeric triple. Requests support
+  partial versions and trailing wildcards (`4`, `1.2.x`, `*`), caret and
+  tilde ranges, comparison operators, space-separated intersections,
+  inclusive hyphen ranges and `||` alternatives. For example, `>= 2.1.2 < 3`
+  accepts `2.1.2` and excludes `3.0.0`. The installer checks the nearest
+  locked placement. It never searches for a different version to make a
+  range fit. Tags, prereleases, build metadata and malformed alternatives
+  stop the installation even when another alternative matches.
+- An optional peer may be absent. If present, its version must satisfy the
+  request. An optional annotation with no peer request must still match
+  the archive manifest and creates no dependency route.
+- Overrides, workspace links, bundled dependencies, platform filters,
+  native addons, bin links and lifecycle work require separate handling.
+  Unsupported inputs fail before publication.
 - Supply ordinary tar files and directories under `package/`. Links, special
   entries, extended headers and embedded `node_modules` are refused. Limits
   include 2,000 placements, 50,000 files, 16 MiB per compressed archive,

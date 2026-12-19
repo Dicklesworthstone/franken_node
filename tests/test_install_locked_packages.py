@@ -705,6 +705,107 @@ def test_root_and_cache_symlinks_refused_before_any_write(tmp_path):
     ("^0.0.2", "0.0.3", False), ("^0.0.0", "0.0.1", False),
     ("~1.2.3", "1.2.2", False), ("~1.2.3", "1.3.0", False),
     ("^1.0.0", "1.99.0", True), ("^1.0.0", "2.0.0", False),
+    ("4", "4.4.3", True), ("4", "5.0.0", False),
+    ("1.2.x", "1.2.999", True), ("1.X", "2.0.0", False),
+    ("= 2.*", "2.3.0", True), ("~1", "1.7.2", True),
+    ("^0.0", "0.0.9", True), ("^0.0.x", "0.1.0", False),
+    ("^0", "0.8.2", True), ("^0.2", "0.3.0", False),
+    ("^3 || ^4", "4.0.4", True), ("^3||^4", "5.0.0", False),
+    (">= 2.1.2 < 3.0.0", "2.1.2", True), (">= 2.1.2 < 3.0.0", "3.0.0", False),
+    (">1.2", "1.2.99", False), (">1.2", "1.3.0", True),
+    ("<=1.2", "1.2.99", True), ("<1.2", "1.2.0", False),
+    (">=2.3 <3 || >=4 <5", "3.1.0", False), (">=2.3 <3 || >=4 <5", "4.9.9", True),
+    ("1.2 - 2.3", "2.3.99", True), ("1.2 - 2.3", "2.4.0", False),
+    ("1 - 2.3.4", "2.3.4", True), ("1 - 2.3.4", "2.3.5", False),
+    (">=999999999.999999999.999999999", "999999999.999999999.999999999", True),
 ])
 def test_locked_version_boundaries(spec, version, expected):
     assert installer.accepts(spec, installer.numeric(version)) is expected
+
+
+@pytest.mark.parametrize("spec", [
+    "1 || latest", "* || file:local", "1 ||", "|| 1", "1 || || 2", "1 | 2",
+    "<0.0.0 bad", "<1 - 2", "1.2.3 -", "1.x.2", "1..2", "01", "1.02", "1.2.003", "1.2.3.4",
+    "1.2.3-beta", "1.2.3+build", "~>", ">=", "^ ~1", ">=1.0.0<2", "1 - 3 <2",
+])
+def test_invalid_range_never_hides_behind_a_matching_or_impossible_term(spec):
+    with pytest.raises(installer.Refusal) as error:
+        installer.accepts(spec, (1, 0, 0))
+    assert error.value.code == "unsupported_version"
+
+
+@pytest.mark.parametrize("version", ["1", "2.0", "1.x", "1.2.*", ">=1.0.0", "1.0.0 || 2.0.0",
+                                     "1000000000.0.0", "." * 2000, None])
+def test_ranges_are_only_for_requests_and_never_for_lock_versions(tmp_path, version):
+    project, cache, archives = fixture(tmp_path)
+    lock = project / "package-lock.json"
+    doc = json.loads(lock.read_bytes())
+    doc["packages"]["node_modules/peer"]["version"] = version
+    lock.write_text(json.dumps(doc))
+    result = invoke(project, cache, archives, error="unsupported_version")
+    assert "node_modules/peer" in result["error"] and len(result["error"]) < 200
+    assert not cache.exists() and not (project / "node_modules").exists()
+
+
+def test_optional_peer_ranges_and_annotations_survive_install_and_refusal(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    lock = project / "package-lock.json"
+    doc = json.loads(lock.read_bytes())
+    packages = doc["packages"]
+    packages[""]["dependencies"]["peer"] = "1.x"
+    (project / "package.json").write_text(json.dumps(packages[""]))
+    dual = packages["node_modules/@fixture/dual"]
+    dual["peerDependencies"] = {"peer": "^0.5 || >= 1.2 < 2", "missing-peer": "^3 || ^4"}
+    dual["peerDependenciesMeta"] = {"peer": {"optional": True}, "missing-peer": {"optional": True},
+                                    "annotation-only": {"optional": True}}
+    dual["dependencies"]["leaf"] = "1.0 - 1.9"
+    manifest = {"name": "@fixture/dual", "version": dual["version"],
+                **{k: dual[k] for k in ("peerDependencies", "peerDependenciesMeta", "dependencies")}}
+    raw = archive([("package.json", json.dumps(manifest)), ("index.js", 'module.exports = require("peer");')])
+    archives[0].write_bytes(raw)
+    dual["integrity"] = sri(raw)
+    lock.write_text(json.dumps(doc))
+    result = invoke(project, cache, archives)
+    peers = {r["name"]: r["to"] for r in result["routes"] if r["section"] == "peerDependencies"}
+    assert peers == {"peer": "node_modules/peer", "missing-peer": None}
+    before = read_tree(project)
+    for spec, code in [("^0 || >= 2", "version_conflict"), ("1.x || unsupported", "unsupported_version")]:
+        dual["peerDependencies"]["peer"] = spec
+        lock.write_text(json.dumps(doc))
+        invoke(project, cache, error=code)
+        assert read_tree(project) == before
+    dual["peerDependencies"]["peer"] = "^0.5 || >= 1.2 < 2"
+    dual["peerDependencies"]["missing-peer"] = "3 || git:local"
+    lock.write_text(json.dumps(doc))
+    result = invoke(project, cache, error="unsupported_version")
+    assert "node_modules/@fixture/dual requests missing-peer@3 || git:local" in result["error"]
+    dual["peerDependencies"]["missing-peer"] = "^3 || ^4"
+    del dual["peerDependenciesMeta"]["annotation-only"]
+    lock.write_text(json.dumps(doc))
+    invoke(project, cache, error="archive_drift")
+    assert read_tree(project) == before
+
+
+@pytest.mark.parametrize("flags", [None, {}, {"optional": False}, {"optional": 1},
+                                    {"optional": True, "extra": True}])
+def test_annotation_without_a_peer_requires_exact_optional_metadata(tmp_path, flags):
+    project, cache, archives = fixture(tmp_path)
+    lock = project / "package-lock.json"
+    doc = json.loads(lock.read_bytes())
+    doc["packages"]["node_modules/peer"]["peerDependenciesMeta"] = {"unrequested": flags}
+    lock.write_text(json.dumps(doc))
+    invoke(project, cache, archives, error="invalid_metadata")
+    assert not cache.exists() and not (project / "node_modules").exists()
+
+
+def test_nested_conflict_never_falls_back_to_matching_hoisted_version(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    lock = project / "package-lock.json"
+    doc = json.loads(lock.read_bytes())
+    dual = doc["packages"]["node_modules/@fixture/dual"]
+    # Private leaf@1.0.0 wins lookup even though only hoisted leaf@2.0.0 fits.
+    dual["dependencies"]["leaf"] = ">= 2 < 3 || 4.x"
+    lock.write_text(json.dumps(doc))
+    result = invoke(project, cache, archives, error="version_conflict")
+    assert "node_modules/@fixture/dual/node_modules/leaf@1.0.0" in result["error"]
+    assert not cache.exists() and not (project / "node_modules").exists()

@@ -45,7 +45,8 @@ LIFECYCLE = frozenset(("preinstall", "install", "postinstall", "prepublish", "pr
                        "prepare", "postprepare", "predependencies", "dependencies", "postdependencies"))
 POLICY = {"network": "denied", "lifecycle_scripts": "denied", "native_addons": "denied"}
 SCHEMA = "franken-node/install-locked-packages/v1"
-VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+VERSION_COMPONENT = re.compile(r"0|[1-9][0-9]{0,8}")
+COMPARATOR = re.compile(r"(<=|>=|[<>=~^])?([0-9xX*.]*)")
 
 
 class Refusal(Exception):
@@ -100,22 +101,64 @@ def placement(location):
     return parent, name
 
 
-def numeric(value):
-    match = isinstance(value, str) and VERSION.fullmatch(value)
-    require(match, "unsupported_version", f"expected a stable numeric version, got {value!r}")
-    return tuple(map(int, match.groups()))
+def numeric(value, *, partial=False):
+    """Lock entries require a triple. Only request operands can omit trailing components."""
+    require(isinstance(value, str) and 1 <= len(value) <= 3 * 9 + 2,
+            "unsupported_version", "expected one to three numeric components of at most nine digits")
+    parts = value.split(".", 3)
+    require(len(parts) == 3 or (partial and 1 <= len(parts) <= 3),
+            "unsupported_version", f"expected a stable numeric version, got {value!r}")
+    if partial:
+        while parts and parts[-1] in ("x", "X", "*"):
+            parts.pop()
+    require(all(VERSION_COMPONENT.fullmatch(part) for part in parts),
+            "unsupported_version", f"expected a stable numeric version, got {value!r}")
+    return tuple(map(int, parts))
+
+
+def matches_comparator(operator, operand, version):
+    bound = numeric(operand, partial=True)
+    # Compare only the specified components. For example, >1.2 excludes
+    # every 1.2 patch and <=1.2 includes them all.
+    actual = version[:len(bound)]
+    if operator == "<":
+        return actual < bound
+    if operator == "<=":
+        return actual <= bound
+    if operator == ">":
+        return actual > bound
+    if operator == ">=":
+        return actual >= bound
+    if operator in ("~", "^"):
+        # A caret fixes through the first nonzero component, or through
+        # the last specified zero for ^0, ^0.0 and ^0.0.0.
+        fixed = 2 if operator == "~" else next((i + 1 for i, n in enumerate(bound) if n), len(bound))
+        return actual >= bound and actual[:fixed] == bound[:fixed]
+    return actual == bound
 
 
 def accepts(spec, version):
-    if spec == "*":
-        return True
-    operator = spec[:1] if spec.startswith(("~", "^")) else ""
-    low = numeric(spec[len(operator):])
-    if not operator:
-        return version == low
-    # A caret locks the leftmost nonzero component. Tilde locks major and minor.
-    prefix = 2 if operator == "~" else next((i + 1 for i, n in enumerate(low) if n), 3)
-    return version >= low and version[:prefix] == low[:prefix]
+    """Match stable npm ranges without selecting a different package from the lock."""
+    matched = False
+    for branch in spec.split("||"):
+        tokens = branch.split()
+        require(tokens, "unsupported_version", f"empty alternative in {spec!r}")
+        if len(tokens) == 3 and tokens[1] == "-":
+            lower = matches_comparator(">=", tokens[0], version)
+            upper = matches_comparator("<=", tokens[2], version)
+            matched |= lower and upper
+            continue
+        terms = iter(tokens)
+        satisfies = True
+        for token in terms:
+            match = COMPARATOR.fullmatch(token)
+            require(match, "unsupported_version", f"unsupported version request {spec!r}")
+            operator, operand = match.groups()
+            # Validate every operand even after a failed test or a matching
+            # alternative. Unsupported tags and protocols must still refuse.
+            satisfies &= matches_comparator(operator, operand or next(terms, ""), version)
+        matched |= satisfies
+    return matched
 
 
 def check_policy(doc, where):
@@ -149,8 +192,12 @@ def declarations(doc, where):
     meta = doc.get("peerDependenciesMeta", {})
     require(isinstance(meta, dict), "invalid_metadata", f"invalid peer metadata in {where}")
     for name, flags in meta.items():
-        require(name in result["peerDependencies"] and isinstance(flags, dict)
-                and set(flags) <= {"optional"} and isinstance(flags.get("optional", False), bool),
+        package_name(name)
+        # A package may annotate an optional peer without requesting a
+        # version. Keep the metadata for lock comparison, never add an edge.
+        require(isinstance(flags, dict) and set(flags) <= {"optional"}
+                and isinstance(flags.get("optional", False), bool)
+                and (name in result["peerDependencies"] or flags.get("optional") is True),
                 "invalid_metadata", f"invalid peer metadata in {where}")
     result["peerDependenciesMeta"] = meta
     return result
@@ -209,7 +256,10 @@ def plan(inputs, checkpoint):
         for flag in ("hasInstallScript", "link", "dev", "optional", "devOptional", "inBundle"):
             inventory._bool(record, flag)
         actual = package_name(record.get("name", name))
-        numeric(record.get("version"))
+        try:
+            numeric(record.get("version"))
+        except Refusal as exc:
+            raise Refusal(exc.code, f"{path} has an invalid locked version: {exc}") from exc
         declarations(record, path)
         locations[path] = {
             "path": path, "name": actual, "version": record["version"],
@@ -236,7 +286,10 @@ def plan(inputs, checkpoint):
                 target = inventory._locked_from_workspace(path, name, locations)
                 actual, constraint = inventory._alias(name, request)
                 package_name(actual)
-                matches = accepts(constraint, numeric(target["version"]) if target else (0, 0, 0))
+                try:
+                    matches = accepts(constraint, numeric(target["version"]) if target else (0, 0, 0))
+                except Refusal as exc:
+                    raise Refusal(exc.code, f"{path or 'root'} requests {name}@{request}: {exc}") from exc
                 if target is None:
                     require(optional, "missing_dependency", f"{path or 'root'} requires {name}")
                 else:
