@@ -167,13 +167,18 @@ def integrity(value, where):
     return digest.hex()
 
 
-def capture(project):
-    require(not os.path.lexists(project / "binding.gyp"), "native_denied", "root contains binding.gyp")
+def lock_name(project):
     names = [name for name in LOCK_NAMES if os.path.lexists(project / name)]
     require(len(names) == 1 and names[0] in LOCK_NAMES[:2], "unsupported_lock",
             "expected one package-lock.json or npm-shrinkwrap.json and no competing lock")
-    return (names[0], read_file(project / "package.json", inventory.MAX_MANIFEST_BYTES),
-            read_file(project / names[0], inventory.MAX_LOCK_BYTES))
+    return names[0]
+
+
+def capture(project):
+    require(not os.path.lexists(project / "binding.gyp"), "native_denied", "root contains binding.gyp")
+    filename = lock_name(project)
+    return (filename, read_file(project / "package.json", inventory.MAX_MANIFEST_BYTES),
+            read_file(project / filename, inventory.MAX_LOCK_BYTES))
 
 
 def plan(inputs, checkpoint):

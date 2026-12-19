@@ -4,12 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -50,7 +50,7 @@ class OfflinePackageProbeTests(unittest.TestCase):
                      "--bin", sys.executable, "--node-modules-dir", str(packages),
                      "--out-jsonl", str(target)],
                     cwd=root, env={"PATH": os.environ["PATH"], **overrides},
-                    text=True, capture_output=True, timeout=15,
+                    text=True, capture_output=True, timeout=15, check=False,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(reason, result.stderr)
@@ -429,7 +429,8 @@ class ExecutionTests(unittest.TestCase):
         runner.stage(captured["cases"][0], destination)
         for name, raw in raw_links.items():
             self.assertEqual(os.readlink(destination / name), raw)
-        result = subprocess.run([self.node, "./main.mjs"], cwd=destination, capture_output=True, timeout=10)
+        result = subprocess.run([self.node, "./main.mjs"], cwd=destination, capture_output=True,
+                                timeout=10, check=True)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"service-v1 app-v2\n", b""))
 
     def test_npm_workspace_capture_replays_after_source_moves(self):
@@ -460,7 +461,8 @@ class ExecutionTests(unittest.TestCase):
         source.rename(self.root / "archived-source")
         destination = self.root / "fresh-project"
         runner.stage(captured["cases"][0], destination)
-        result = subprocess.run([self.node, "main.cjs"], cwd=destination, capture_output=True)
+        result = subprocess.run([self.node, "main.cjs"], cwd=destination, capture_output=True,
+                                timeout=10, check=True)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"42\n", b""))
 
     def setUp(self):
@@ -909,6 +911,75 @@ console.log(42);
                     receipt = self.root / "artifacts" / value["id"] / role / "execution/watchdog.json"
                     argv = json.loads(receipt.read_text())["command"]
                     self.assertEqual(argv[2 if role == "candidate" else 1], operand)
+
+    def test_verified_empty_installation_is_replayed_without_claiming_another_cache_check(self):
+        project = self.root / "application"
+        runner.stage(case(), project)
+        (project / "package.json").write_text("{}")
+        (project / "npm-shrinkwrap.json").write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+        (project / "node_modules").mkdir()
+        request = contract(self.root / "capture.json", ["main.js", "answer.js"])
+        cache = self.root / "absent-cache"
+        artifacts = self.root / "observed"
+        args = ["--bin", str(self.native), "--node", str(self.node)]
+        with patch("sys.stdout"):
+            status = runner.main([*args, "--project-dir", str(project), "--project-contract", str(request),
+                                  "--verify-installed-cache", str(cache), "--artifacts-dir", str(artifacts)])
+        self.assertEqual(status, 0)
+        self.assertFalse(cache.exists())
+        report = json.loads((artifacts / "report.json").read_bytes())
+        verified = report["installed_dependencies"]
+        self.assertEqual(verified["lock"], "npm-shrinkwrap.json")
+        self.assertEqual((verified["package_count"], verified["file_count"]), (0, 0))
+        self.assertEqual(verified["tree_sha256"], hashlib.sha256(b"franken-node/npm-install-tree/v1\0").hexdigest())
+        record = json.loads((artifacts / "observations.jsonl").read_bytes())
+        self.assertEqual(record["installed_dependencies"], verified)
+        project.rename(self.root / "offline")
+        corpus_path = artifacts / "corpus.json"
+        replay = self.root / "replay"
+        with patch("sys.stdout"):
+            self.assertEqual(runner.main([*args, "--corpus", str(corpus_path),
+                                          "--expect-corpus-sha256", report["corpus_sha256"],
+                                          "--artifacts-dir", str(replay)]), 0)
+            self.assertEqual(runner.main([*args, "--corpus", str(corpus_path),
+                                          "--verify-installed-cache", str(cache),
+                                          "--artifacts-dir", str(self.root / "invalid")]), 2)
+        self.assertFalse((self.root / "invalid").exists())
+        for root in (artifacts, replay):
+            for role in ("reference", "candidate"):
+                modules = root / "answer" / role / "project" / "node_modules"
+                self.assertEqual(list(modules.iterdir()), [])
+        self.assertNotIn("installed_dependencies", json.loads((replay / "report.json").read_bytes()))
+        self.assertNotIn("installed_dependencies", json.loads((replay / "observations.jsonl").read_bytes()))
+
+    def test_candidate_initialization_must_preserve_the_captured_dependency_tree(self):
+        # A harness-only adapter adds an extra resolution candidate without
+        # editing any listed file. No guest should run in this workspace.
+        self.native.write_text(f"#!{sys.executable}\n" + """
+from pathlib import Path
+import sys
+if sys.argv[1] == "--version":
+    print("test adapter")
+elif sys.argv[1] == "init":
+    Path("node_modules/extra.js").write_text("module.exports = 42;")
+else:
+    Path("entered").touch()
+""")
+        project = self.root / "application"
+        runner.stage(case(), project)
+        (project / "package.json").write_text("{}")
+        (project / "package-lock.json").write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+        (project / "node_modules").mkdir()
+        request = contract(self.root / "capture.json", ["main.js", "answer.js"])
+        captured = runner.capture_project(project, request, include_installed=True)
+        artifacts = self.root / "result"
+        report = runner.run_corpus(captured, self.native, self.node, artifacts,
+                                   installed_project=(project, self.root / "absent-cache"))
+        row = report["results"][0]
+        self.assertEqual(row["verdict"], "ERROR")
+        self.assertIn("changed installed dependencies", row["detail"])
+        self.assertNotIn("candidate", row)
+        self.assertFalse((artifacts / "answer/candidate/project/entered").exists())
 
     def test_project_capture_executes_installed_package_and_replays_without_source(self):
         package = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("npm-packages.corpus.json"))["cases"][0]

@@ -14,6 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts import install_locked_packages as installer
+from scripts import project_compat_runner as runner
 
 
 def archive(entries):
@@ -104,6 +105,129 @@ def read_tree(project):
     return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
+def project_request(tmp_path, entry="main.js", sources=None):
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps({
+        "schema_version": runner.CAPTURE_SCHEMA, "id": "installed-project",
+        "category": "npm", "entry": entry, "sources": sources or [entry],
+        "expected": {"stdout": ("import\n" if entry == "main.mjs" else "require:inner:peer:outer:optional\n"),
+                     "stderr": "", "exit_code": 0},
+    }))
+    return path
+
+
+@pytest.mark.parametrize("entry", ["main.js", "main.mjs"])
+def test_frozen_installation_replays_both_conditions_without_project_or_cache(tmp_path, entry):
+    project, cache, archives = fixture(tmp_path)
+    installed = invoke(project, cache, archives)
+    request = project_request(tmp_path, entry)
+    captured = runner.capture_project(project, request, include_installed=True)
+    case = captured["cases"][0]
+    verified = runner.verify_installed_capture(case, project, cache, runner.Cancellation())
+    assert verified["status"] == "verified" and verified["package_count"] == 5
+    for key in ("tree_sha256", "manifest_sha256", "lock_sha256", "file_count"):
+        assert verified[key] == installed[key]
+    assert case["node_modules_sha256"] == installed["tree_sha256"]
+    assert len(case["files"]) == 14 and entry in case["files"]
+    assert runner.captured_modules(case["files"]) == read_tree(project)
+    manifest = tmp_path / "corpus.json"
+    manifest.write_bytes(runner.encoded(captured))
+    project.rename(tmp_path / "unavailable-project")
+    cache.rename(tmp_path / "unavailable-cache")
+    target = tmp_path / "replay"
+    runner.stage(runner.load_corpus(manifest)["cases"][0], target)
+    result = subprocess.run(["node", entry], cwd=target, capture_output=True, check=True,
+                            env={"PATH": os.environ["PATH"]}, timeout=10)
+    assert result.stdout == case["expected"]["stdout"].encode()
+    assert result.stderr == b""
+
+
+@pytest.mark.parametrize("change", ["package.json", "package-lock.json", "node_modules/peer/index.js"])
+def test_frozen_installation_refuses_valid_but_different_current_bytes(tmp_path, change):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    path = project / change
+    genuine = path.read_bytes()
+    path.write_bytes(genuine + b"\n")
+    captured = runner.capture_project(project, project_request(tmp_path), include_installed=True)
+    path.write_bytes(genuine)
+    # The current installation is independently valid. The selected bytes are stale.
+    invoke(project, cache, (), "--verify-only")
+    with pytest.raises(ValueError, match="differs from the verified installation"):
+        runner.run_corpus(captured, Path("absent-candidate"), Path("absent-node"),
+                          tmp_path / "artifacts", installed_project=(project, cache))
+    assert not (tmp_path / "artifacts").exists()
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("cache", "integrity_mismatch"), ("cold-cache", "cache_miss"),
+    ("file", "tree_conflict"), ("shadow", "unverified dependency tree"),
+    ("unselected-shadow", "unverified dependency tree"),
+    ("partial", "entire node_modules"), ("link", "package link"),
+    ("extra-lock", "unsupported_lock"), ("ambient", "ancestor node_modules"),
+    ("cache-output", "outside the project and offline cache"),
+])
+def test_comparison_refuses_unverified_inputs_before_runtime_probes(tmp_path, change, reason):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    sources = ["main.js"]
+    output = tmp_path / "comparison"
+    if change == "cache":
+        next(cache.glob("*.tgz")).write_bytes(b"corrupt")
+    elif change == "cold-cache":
+        cache = tmp_path / "cold"
+    elif change == "file":
+        (project / "node_modules/extra/other.js").write_bytes(b"untracked")
+    elif change in ("shadow", "unselected-shadow"):
+        shadow = project / "src/node_modules/peer"
+        shadow.mkdir(parents=True)
+        (shadow / "index.js").write_text("module.exports = 'another';")
+        (project / "src/handler.js").write_text("module.exports = require('peer');")
+        sources.append("src" if change == "shadow" else "src/handler.js")
+    elif change == "partial":
+        sources.append("node_modules/extra")
+    elif change == "link":
+        (project / "node_modules/alias").symlink_to("peer")
+    elif change == "extra-lock":
+        (project / "yarn.lock").write_text("")
+    elif change == "ambient":
+        (tmp_path / "node_modules").mkdir()
+    elif change == "cache-output":
+        output = cache / "comparison"
+    request = project_request(tmp_path, sources=sources)
+    before = read_tree(project)
+    # Both executable arguments are real, distinct binaries. Neither should
+    # even be probed when input verification fails.
+    result = subprocess.run(
+        [sys.executable, str(runner.__file__), "--project-dir", str(project),
+         "--project-contract", str(request), "--verify-installed-cache", str(cache),
+         "--artifacts-dir", str(output), "--bin", sys.executable, "--node", "node"],
+        text=True, capture_output=True, timeout=15, check=False, env={"PATH": os.environ["PATH"]},
+    )
+    assert result.returncode == 2, (result.stdout, result.stderr)
+    report = json.loads(result.stdout)
+    assert report["verdict"] == "ERROR" and reason in report["detail"]
+    assert "installed_dependencies" not in report and not output.exists()
+    assert read_tree(project) == before
+    if change == "cold-cache":
+        assert not cache.exists()
+
+
+def test_captured_dependency_digest_detects_a_changed_replay_and_cancelled_verification(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    request = project_request(tmp_path, sources=["main.js", "package.json", "node_modules"])
+    captured = runner.capture_project(project, request, include_installed=True)
+    case = captured["cases"][0]
+    cancelled = runner.Cancellation()
+    cancelled.request(2)
+    with pytest.raises(ValueError, match="cancelled"):
+        runner.verify_installed_capture(case, project, cache, cancelled)
+    case["files"]["node_modules/extra/index.js"] = "module.exports = false;"
+    with pytest.raises(ValueError, match="inconsistent captured node_modules"):
+        runner.validate_corpus(captured)
+
+
 def test_offline_layout_matches_node_routes_and_conditional_exports(tmp_path):
     project, cache, archives = fixture(tmp_path)
     result = invoke(project, cache, archives)
@@ -117,6 +241,26 @@ def test_offline_layout_matches_node_routes_and_conditional_exports(tmp_path):
     assert routes[dual, "leaf"] == dual + "/node_modules/leaf"
     assert routes[dual, "missing-peer"] is None
     assert routes["", "absent"] is None
+    # Ask Node which files each loader would select without loading the packages.
+    probe = """
+        import {createRequire} from 'node:module';
+        import {fileURLToPath} from 'node:url';
+        import {relative} from 'node:path';
+        const app = createRequire(import.meta.url);
+        const cjs = app.resolve('@fixture/dual');
+        const nested = createRequire(cjs);
+        console.log(JSON.stringify([
+          cjs, fileURLToPath(import.meta.resolve('@fixture/dual')),
+          app.resolve('leaf'), nested.resolve('leaf'), nested.resolve('peer'), app.resolve('extra')
+        ].map(file => relative(process.cwd(), file))));
+    """
+    resolved = subprocess.run(["node", "--input-type=module", "-e", probe], cwd=project,
+                              env={"PATH": os.environ["PATH"]}, capture_output=True, check=True, timeout=10)
+    assert json.loads(resolved.stdout) == [
+        routes["", "@fixture/dual"] + "/main.cjs", routes["", "@fixture/dual"] + "/main.mjs",
+        routes["", "leaf"] + "/index.js", routes[dual, "leaf"] + "/index.js",
+        routes[dual, "peer"] + "/index.js", routes["", "extra"] + "/index.js",
+    ]
     for entry, output in [("main.js", "require:inner:peer:outer:optional\n"), ("main.mjs", "import\n")]:
         run = subprocess.run(["node", entry], cwd=project, check=True, capture_output=True,
                              env={"PATH": os.environ["PATH"]}, text=True, timeout=10)

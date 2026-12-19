@@ -14,6 +14,9 @@ ids or an invalid manifest reject the collection before any runtime starts.
 Use --project-dir with --project-contract to capture selected files and
 installed packages from a local project. The saved corpus.json can be replayed
 without access to the original project.
+For a locked npm installation, add --verify-installed-cache DIR to include the
+root manifest, lock and entire node_modules tree. The selected application and
+its packages must be trusted for execution, even after byte verification.
 For npm workspaces and pnpm installs, select each package link and the
 physical package it names, including transitive virtual-store packages. Pass
 --frozen-module-symlinks to exercise native contained-link resolution for
@@ -40,30 +43,42 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-from contextlib import ExitStack
-from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path, PurePosixPath
 import platform
 import posixpath
 import re
 import shutil
 import stat
 import tempfile
-from typing import Any, Sequence
+import time
+from collections.abc import Sequence
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 try:
+    from scripts import install_locked_packages as locked
     from scripts import project_workspace_effects as workspace_effects
     from scripts.runtime_invoke_watchdog import (
-        Cancellation, cancellation_signals, positive_bytes, positive_ms, supervise,
+        Cancellation,
+        cancellation_signals,
+        positive_bytes,
+        positive_ms,
+        supervise,
     )
 except ModuleNotFoundError:
+    import install_locked_packages as locked
     import project_workspace_effects as workspace_effects
     from runtime_invoke_watchdog import (
-        Cancellation, cancellation_signals, positive_bytes, positive_ms, supervise,
+        Cancellation,
+        cancellation_signals,
+        positive_bytes,
+        positive_ms,
+        supervise,
     )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -177,6 +192,37 @@ def directory_entry_namespace_paths(case: dict[str, Any]) -> list[str]:
     return [entry + "/.franken-node"]
 
 
+def captured_modules(files: dict) -> dict[str, bytes]:
+    """Return only the captured root installation, with installer-relative keys."""
+    tree = {}
+    for path, content in files.items():
+        if path.startswith("node_modules/"):
+            tree[path.removeprefix("node_modules/")] = content_bytes(content, path)
+        elif any(part.casefold() == "node_modules" for part in path.split("/")):
+            raise ValueError(f"unverified dependency tree outside root node_modules: {path}")
+    return tree
+
+
+def check_application_search_paths(directory: Path, files: dict) -> None:
+    """A selected src/main.js can import from an unselected src/node_modules."""
+    seen = set()
+    for name in files:
+        if name.startswith("node_modules/"):
+            continue
+        for parent in PurePosixPath(name).parents:
+            if parent == PurePosixPath(".") or parent in seen:
+                break
+            seen.add(parent)
+            path = directory / parent
+            if not stat.S_ISDIR(path.lstat().st_mode):
+                raise ValueError(f"captured application directory changed: {parent}")
+            try:
+                (path / "node_modules").lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError(f"unverified dependency tree under {parent}")
+
+
 def validate_corpus(corpus: Any) -> dict[str, Any]:
     _keys(corpus, {"schema_version", "cases"}, {"description"}, "corpus")
     if corpus["schema_version"] != SCHEMA:
@@ -189,7 +235,7 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
     ids: set[str] = set()
     for case in cases:
         _keys(case, {"id", "category", "entry", "files", "expected"},
-              {"description", "args", "stdin", "conditions", "package_links"}, "case")
+              {"description", "args", "stdin", "conditions", "package_links", "node_modules_sha256"}, "case")
         name = _text(case["id"], "case id", 80)
         if not ID.fullmatch(name) or name in ids:
             raise ValueError(f"invalid or duplicate case id: {name!r}")
@@ -215,6 +261,13 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
             if target + "/package.json" not in paths or link in paths:
                 raise ValueError(f"{name}: link must have a captured package target and own its path")
         leaves = paths.union(links)
+        if "node_modules_sha256" in case:
+            tree = captured_modules(files)
+            locks = paths.intersection(locked.LOCK_NAMES)
+            if (links or "package.json" not in paths or len(locks) != 1
+                    or not locks.issubset(locked.LOCK_NAMES[:2]) or (not tree and len(paths) >= MAX_FILES)
+                    or case["node_modules_sha256"] != locked.tree_digest(tree)):
+                raise ValueError(f"{name}: inconsistent captured node_modules tree")
         for path in leaves:
             if any(str(parent) in leaves for parent in PurePosixPath(path).parents):
                 raise ValueError(f"{name}: file/directory collision at {path}")
@@ -287,7 +340,8 @@ def load_corpus(path: Path) -> dict[str, Any]:
     return validate_corpus(read_manifest(path))
 
 
-def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
+def capture_project(directory: Path, contract_path: Path, *,
+                    include_installed: bool = False) -> dict[str, Any]:
     """Freeze selected on-disk inputs into a byte-exact replayable project corpus."""
     contract = read_manifest(contract_path)
     _keys(contract, {"schema_version", "id", "category", "entry", "sources", "expected"},
@@ -301,6 +355,12 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
     selected = set(paths)
     if len(paths) != len(selected) or any(selected.intersection(path.parents) for path in paths):
         raise ValueError("capture sources overlap")
+    if include_installed:
+        if any(path.parts[0] == "node_modules" and len(path.parts) > 1 for path in paths):
+            raise ValueError("select the entire node_modules directory or omit it with --verify-installed-cache")
+        for required in ("package.json", locked.lock_name(directory), "node_modules"):
+            if PurePosixPath(required) not in selected:
+                paths.append(PurePosixPath(required))
     files: dict[str, str | dict[str, str]] = {}
     links: dict[str, str] = {}
     remaining = MAX_PROJECT_BYTES
@@ -312,6 +372,9 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
     def capture(parent: int, path: PurePosixPath) -> None:
         nonlocal remaining
         name = relative_path(str(path))
+        if include_installed and path.parts[0] != "node_modules" and any(
+                part.casefold() == "node_modules" for part in path.parts):
+            raise ValueError(f"unverified dependency tree outside root node_modules: {name}")
         before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         if stat.S_ISDIR(before.st_mode):
             fd = os.open(path.name, dir_flags, dir_fd=parent)
@@ -322,7 +385,7 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
                     file_count = len(files) + len(links)
                     for entry in entries:
                         capture(fd, path / entry.name)
-                    if len(files) + len(links) == file_count:
+                    if len(files) + len(links) == file_count and not (include_installed and name == "node_modules"):
                         raise ValueError(f"empty directory cannot be staged: {name}")
             finally:
                 os.close(fd)
@@ -346,6 +409,8 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
                 files[name] = text
             remaining -= len(data)
         elif stat.S_ISLNK(before.st_mode):
+            if include_installed:
+                raise ValueError(f"verified npm capture cannot include a package link: {name}")
             raw = os.readlink(path.name, dir_fd=parent)
             target = posixpath.normpath(posixpath.join(str(path.parent), raw))
             if len(files) + len(links) >= MAX_FILES or raw != package_link_text(name, target):
@@ -369,7 +434,39 @@ def capture_project(directory: Path, contract_path: Path) -> dict[str, Any]:
     case = {**contract, "files": files}
     if links:
         case["package_links"] = links
+    if include_installed:
+        # A digest here describes the frozen files. Only a separate cache
+        # verification in this invocation can establish installation evidence.
+        case["node_modules_sha256"] = locked.tree_digest(captured_modules(files))
     return validate_corpus({"schema_version": SCHEMA, "cases": [case]})
+
+
+def verify_installed_capture(case: dict, directory: Path, cache: Path,
+                             cancellation: Cancellation) -> dict:
+    """Bind the frozen bytes to a fresh read-only check, before any runtime probe."""
+    deadline = time.monotonic() + 120
+
+    def checkpoint() -> None:
+        if cancellation.signum is not None or time.monotonic() >= deadline:
+            raise ValueError("installed dependency verification cancelled or timed out")
+
+    files = case["files"]
+    check_application_search_paths(directory, files)
+    checked = locked.install(directory, cache, [], checkpoint, verify_only=True)
+    if set(files).intersection(locked.LOCK_NAMES) != {checked["lock"]}:
+        raise ValueError("captured lock differs from the verified installation")
+    for name, key in (("package.json", "manifest_sha256"), (checked["lock"], "lock_sha256")):
+        if name not in files or hashlib.sha256(content_bytes(files[name], name)).hexdigest() != checked[key]:
+            raise ValueError(f"captured {name} differs from the verified installation")
+    if (case.get("package_links") or case.get("node_modules_sha256") != checked["tree_sha256"]
+            or locked.tree_digest(captured_modules(files)) != checked["tree_sha256"]):
+        raise ValueError("captured node_modules differs from the verified installation")
+    return {
+        "status": "verified",
+        "scope": "captured_npm_manifest_lock_and_installed_files",
+        "package_count": len(checked["packages"]),
+        **{key: checked[key] for key in ("lock", "manifest_sha256", "lock_sha256", "tree_sha256", "file_count")},
+    }
 
 
 def executable(name: str) -> Path:
@@ -495,6 +592,8 @@ def probe_source_revision(binary: Path, directory: Path, expected: dict[str, str
 
 def stage(case: dict[str, Any], workspace: Path, output_dirs: Sequence[str] = ()) -> None:
     workspace.mkdir(parents=True, exist_ok=False)
+    if "node_modules_sha256" in case:
+        (workspace / "node_modules").mkdir()
     for name, content in sorted(case["files"].items()):
         target = workspace / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -953,6 +1052,23 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
     if setup["outcome"] != "completed":
         result["detail"] = "candidate initialization failed"
         return result
+    if "node_modules_sha256" in case:
+        # Checking just the listed files would miss a new private dependency
+        # that changes resolution without changing any captured file.
+        tree = captured_modules(case["files"])
+        directories = {str(parent) for path in tree for parent in PurePosixPath(path).parents
+                       if parent != PurePosixPath(".")}
+
+        def checkpoint() -> None:
+            if limits["cancellation"].signum is not None:
+                raise ValueError("cancelled during installed dependency check")
+
+        try:
+            check_application_search_paths(workspace, case["files"])
+            locked.verify_tree(workspace / "node_modules", tree, directories, checkpoint)
+        except (locked.Refusal, OSError, ValueError) as error:
+            result["detail"] = f"candidate initialization changed installed dependencies: {error}"
+            return result
     for name, content in case["files"].items():
         target = workspace / name
         if target.is_symlink() or not target.is_file() or target.read_bytes() != content_bytes(content, name):
@@ -1079,6 +1195,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
         "output_grants_sha256": report.get("output_grants_sha256"),
         "staged_output_dirs_sha256": report.get("staged_output_dirs_sha256"),
     }
+    if "installed_dependencies" in report:
+        binding["installed_dependencies"] = report["installed_dependencies"]
     with path.open("xb") as output:
         for case in report["selection"]:
             row = rows.get(case["id"], {})
@@ -1223,6 +1341,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                grant_output_roots: Sequence[Sequence[str]] = (),
                wall_time_ms: int = 10000, max_output_bytes: int = 1024 * 1024,
                cancellation: Cancellation | None = None,
+               installed_project: tuple[Path, Path] | None = None,
                expected_corpus_sha256: str | None = None,
                expected_selection_sha256: str | None = None,
                expected_output_grants_sha256: str | None = None,
@@ -1245,6 +1364,13 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
         raise ValueError("corpus digest does not match --expect-corpus-sha256")
     cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
+    cancellation = cancellation or Cancellation()
+    installation = None
+    if installed_project is not None:
+        if len(corpus["cases"]) != 1:
+            raise ValueError("installed dependency verification requires one captured project")
+        project, cache = installed_project
+        installation = verify_installed_capture(cases[0], project, cache, cancellation)
     scope = output_scope(cases, grant_outputs, stage_output_dirs, grant_output_roots,
                          expected_output_grants_sha256, expected_staged_output_dirs_sha256)
     compare_filesystem = compare_filesystem or bool(scope)
@@ -1275,6 +1401,13 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
             raise ValueError(f"{pair} must be different runtime binaries")
         seen[identity["sha256"]] = role
     artifacts = artifacts.resolve()
+    if any("node_modules_sha256" in case for case in cases):
+        # A missing optional dependency must not resolve via the operator's
+        # application or a different checkout containing the artifact directory.
+        if any(os.path.lexists(parent / "node_modules") for parent in artifacts.parents):
+            raise ValueError("choose --artifacts-dir outside ancestor node_modules search paths")
+        if installed_project and any(artifacts.is_relative_to(path.resolve()) for path in installed_project):
+            raise ValueError("choose --artifacts-dir outside the project and offline cache")
     artifacts.mkdir(parents=True, exist_ok=False)
     (artifacts / "corpus.json").write_bytes(encoded(corpus))
     report: dict[str, Any] = {
@@ -1299,6 +1432,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         "claim_scope": "selected project cases only; not the micro-corpus compatibility score",
     }
     report.update(scope)
+    if installation is not None:
+        report["installed_dependencies"] = installation
     if "staged_output_dirs" in scope:
         report["claim_scope"] += "; extra empty directories staged on every leg"
     if "output_grants" in scope:
@@ -1325,7 +1460,6 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     if policy == "all":
         report["policies"] = list(POLICIES)
         report["headline_policy"] = "balanced"
-    cancellation = cancellation or Cancellation()
     limits = {"wall_time_ms": wall_time_ms, "max_output_bytes": max_output_bytes,
               "cancellation": cancellation}
     report_path = artifacts / "report.json"
@@ -1428,6 +1562,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     inputs.add_argument("--corpus-dir", type=Path, help="all JSON project manifests in this directory")
     inputs.add_argument("--project-dir", type=Path, help="capture selected inputs from this project on disk")
     parser.add_argument("--project-contract", type=Path, help="capture contract with sources, entry and expected observations")
+    parser.add_argument("--verify-installed-cache", type=Path, metavar="DIR",
+                        help="include the full installed npm tree and verify its bytes against this offline cache before execution")
     parser.add_argument("--bin", default=os.environ.get(
         "FRANKEN_NODE_BIN", str(ROOT / "target/release/franken-node")))
     parser.add_argument("--node", default="node")
@@ -1465,8 +1601,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if (args.project_dir is None) != (args.project_contract is None):
             raise ValueError("--project-dir and --project-contract must be supplied together")
+        installed_project = None
+        if args.verify_installed_cache is not None:
+            if args.project_dir is None:
+                raise ValueError("--verify-installed-cache requires --project-dir and --project-contract")
+            installed_project = (args.project_dir, args.verify_installed_cache)
         if args.project_dir is not None:
-            corpus_value = capture_project(args.project_dir, args.project_contract)
+            corpus_value = capture_project(args.project_dir, args.project_contract,
+                                           include_installed=installed_project is not None)
         elif args.corpus_dir is not None:
             corpus_value = load_corpus_directory(args.corpus_dir)
         else:
@@ -1481,14 +1623,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
                 grant_output_roots=args.grant_output_root,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
+                installed_project=installed_project,
                 expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
                 expected_selection_sha256=args.expect_selection_sha256,
                 expected_output_grants_sha256=args.expect_output_grants_sha256,
                 expected_staged_output_dirs_sha256=args.expect_staged_output_dirs_sha256,
                 baseline_report=args.baseline_report, reference_change=args.reference_change)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, locked.Refusal) as error:
         schema = MATRIX_REPORT_SCHEMA if args.policy == "all" else REPORT_SCHEMA
-        print(json.dumps({"schema_version": schema, "verdict": "ERROR", "detail": str(error)}))
+        detail = f"{error.code}: {error}" if isinstance(error, locked.Refusal) else str(error)
+        print(json.dumps({"schema_version": schema, "verdict": "ERROR", "detail": detail}))
         return 2
     print(json.dumps(report, sort_keys=True))
     return 0 if report["verdict"] == "PASS" else 1

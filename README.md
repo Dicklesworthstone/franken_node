@@ -4869,6 +4869,36 @@ Replay from `/tmp/answer-comparison/corpus.json` with `--corpus` and supply
 the original report's `corpus_sha256` to `--expect-corpus-sha256` to verify
 the frozen inputs and expectations before the next run.
 
+#### Compare a verified offline npm installation
+
+For an application prepared with the [offline installer](#install-locked-application-dependencies-offline),
+list just the application inputs in the capture contract. For the example
+above, set `"sources": ["src"]`. The following command also captures
+`package.json`, the npm lock and the entire installed `node_modules` tree.
+
+```bash
+python3 scripts/project_compat_runner.py --project-dir ./app --project-contract ./case.json \
+  --verify-installed-cache "$HOME/.cache/franken-packages" \
+  --bin ./target/release/franken-node --node node --bun bun --policy all \
+  --artifacts-dir /tmp/answer-locked-comparison
+```
+
+Only run trusted applications and packages. The runner verifies the installation
+against the offline archives before launching any runtime, then compares the
+captured bytes with the verified manifest, lock and tree digests. It checks
+the staged dependencies again after candidate initialization. A partial
+package selection, a second `node_modules` under a selected application source
+directory, links or inputs beyond the capture limits stop the comparison.
+Choose a new artifact directory outside the project and cache, with no
+ancestor containing `node_modules` that could supply a missing package.
+
+`report.json` and `observations.jsonl` record the fresh check under
+`installed_dependencies`. Check the runtime verdict separately. For a replay
+use `--corpus` and `--expect-corpus-sha256` without `--verify-installed-cache`.
+The retained corpus preserves the package tree digest, including an empty
+installation. Replays check those frozen inputs without claiming a fresh
+observation of the original project or cache.
+
 #### Capture binary data and linked packages
 
 The runner has two explicit representations for inputs outside that
@@ -6603,9 +6633,9 @@ The JSON report includes dependency routes, archive identities and a
 `tree_sha256` over sorted relative paths and file content hashes.
 `--verify-only` requires the existing tree and never populates the cache.
 The scanner's optional `installed_dependencies` section confirms package
-placements and bytes. It preserves the scanner's risk findings. Exercise the
-application separately under the intended runtime and policy to check
-conditional exports and behavior.
+placements and bytes. It preserves the scanner's risk findings. Use the
+[project compatibility runner](#compare-a-verified-offline-npm-installation)
+to compare conditional exports and behavior under the intended runtime and policy.
 
 ### Native smoke sequences
 
