@@ -105,6 +105,132 @@ def read_tree(project):
     return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
+def npm_object(root, archive):
+    digest = hashlib.sha512(archive.read_bytes()).hexdigest()
+    return root / "_cacache" / "content-v2" / "sha512" / digest[:2] / digest[2:4] / digest[4:]
+
+
+def seed_npm_cache(root, archives):
+    for path in archives:
+        target = npm_object(root, path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(path.read_bytes())
+
+
+def test_npm_cache_only_supplies_missing_digests_and_is_disposable(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    source = tmp_path / "npm"
+    seed_npm_cache(source, archives[2:])
+    # One explicit file, one already in the installer cache, three in npm.
+    cache.mkdir()
+    raw = archives[1].read_bytes()
+    (cache / (hashlib.sha512(raw).hexdigest() + ".tgz")).write_bytes(raw)
+    # Cached content is addressed by digest. No npm index or URL lookup.
+    (source / "_cacache/index-v5").write_bytes(b"not an index")
+    before = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    invoke(project, cache, archives[:1], error="cache_miss")
+    installed = invoke(project, cache, archives[:1], "--npm-cache", source)
+    assert installed["cache_imports"] == 4 and installed["npm_cache_imports"] == 3
+    assert {p: p.read_bytes() for p in source.rglob("*") if p.is_file()} == before
+    assert {p.read_bytes() for p in cache.glob("*.tgz")} == {p.read_bytes() for p in archives}
+    assert invoke(project, cache, (), "--npm-cache", source)["npm_cache_imports"] == 0
+    source.rename(tmp_path / "offline-npm")
+    assert invoke(project, cache, (), "--verify-only")["tree_sha256"] == installed["tree_sha256"]
+    fresh = tmp_path / "new"
+    fresh.mkdir()
+    for name in ("package.json", "package-lock.json", "main.js", "main.mjs"):
+        (fresh / name).write_bytes((project / name).read_bytes())
+    assert invoke(fresh, cache)["tree_sha256"] == installed["tree_sha256"]
+    assert read_tree(fresh) == read_tree(project)
+    for entry, output in [("main.js", b"require:inner:peer:outer:optional\n"), ("main.mjs", b"import\n")]:
+        run = subprocess.run(["node", "--no-global-search-paths", entry], cwd=fresh, capture_output=True,
+                             env={"PATH": os.environ["PATH"]}, timeout=10, check=True)
+        assert run.stdout == output and not run.stderr
+
+
+@pytest.mark.parametrize("kind,error", [
+    ("absent", "cache_miss"), ("corrupt", "integrity_mismatch"), ("link", "invalid_file"),
+    ("shard-link", "invalid_layout"), ("too-large", "invalid_file"), ("existing", "integrity_mismatch"),
+])
+def test_npm_cache_refusal_preserves_installation_and_cache(tmp_path, kind, error):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, tmp_path / "initial", archives)
+    before = read_tree(project)
+    source = tmp_path / "npm"
+    seed_npm_cache(source, archives[:-1])
+    target = npm_object(source, archives[-1])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    cache.mkdir()
+    if kind == "corrupt":
+        target.write_bytes(archives[1].read_bytes())
+    elif kind == "link":
+        target.symlink_to(archives[-1])
+    elif kind == "shard-link":
+        target.write_bytes(archives[-1].read_bytes())
+        shard = target.parent.rename(tmp_path / "outside")
+        target.parent.symlink_to(shard, target_is_directory=True)
+    elif kind == "too-large":
+        with target.open("xb") as stream:
+            stream.truncate(installer.MAX_ARCHIVE + 1)
+    elif kind == "existing":
+        target.write_bytes(archives[-1].read_bytes())
+        digest = hashlib.sha512(archives[-1].read_bytes()).hexdigest()
+        (cache / (digest + ".tgz")).write_bytes(b"bad")
+    existing = {p: p.read_bytes() for p in cache.iterdir()}
+    invoke(project, cache, (), "--npm-cache", source, error=error)
+    assert read_tree(project) == before
+    assert {p: p.read_bytes() for p in cache.iterdir()} == existing
+
+
+def test_npm_import_rejects_overlaps_and_read_only_verification(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    source = tmp_path / "npm"
+    seed_npm_cache(source, archives)
+    link = tmp_path / "alias"
+    link.symlink_to(source, target_is_directory=True)
+    for dest, origin in [(cache, project), (cache, project / "npm"), (cache, tmp_path),
+                         (source, source), (source / "inner", source), (cache, cache / "npm"),
+                         (cache, link), (link / "inner", source)]:
+        invoke(project, dest, (), "--npm-cache", origin, error="invalid_layout")
+    invoke(project, cache, (), "--verify-only", "--npm-cache", source, error="invalid_option")
+    assert not cache.exists() and not (source / "inner").exists()
+    assert not (project / "node_modules").exists()
+
+
+def test_npm_import_resumes_after_partial_cache_fill(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    source = tmp_path / "npm"
+    seed_npm_cache(source, archives)
+
+    def interrupt():
+        if cache.exists() and next(cache.glob("*.tgz"), None):
+            raise installer.Refusal("cancelled", "interrupt cache population")
+
+    with pytest.raises(installer.Refusal, match="interrupt cache population"):
+        installer.install(project, cache, [], interrupt, npm_cache=source)
+    assert not (project / "node_modules").exists()
+    cached, = cache.glob("*.tgz")
+    assert cached.name == hashlib.sha512(cached.read_bytes()).hexdigest() + ".tgz"
+    result = invoke(project, cache, (), "--npm-cache", source)
+    assert result["cache_imports"] == result["npm_cache_imports"] == 4
+    assert invoke(project, cache, (), "--verify-only")["tree_sha256"] == result["tree_sha256"]
+
+
+def test_npm_import_shares_the_input_byte_limit_with_explicit_archives(tmp_path, monkeypatch):
+    project, cache, archives = fixture(tmp_path)
+    source = tmp_path / "npm"
+    seed_npm_cache(source, archives[1:])
+    total = sum(path.stat().st_size for path in archives)
+    monkeypatch.setattr(installer, "MAX_INPUT", total - 1)
+    with pytest.raises(installer.Refusal) as error:
+        installer.install(project, cache, archives[:1], lambda: None, npm_cache=source)
+    assert error.value.code == "invalid_file"
+    assert not list(cache.iterdir()) and not (project / "node_modules").exists()
+    monkeypatch.setattr(installer, "MAX_INPUT", total)
+    result = installer.install(project, cache, archives[:1], lambda: None, npm_cache=source)
+    assert (result["cache_imports"], result["npm_cache_imports"]) == (5, 4)
+
+
 def project_request(tmp_path, entry="main.js", sources=None):
     path = tmp_path / "request.json"
     path.write_text(json.dumps({
@@ -521,6 +647,12 @@ def test_shared_archive_at_two_locations_and_offline_retry(tmp_path):
     assert invoke(project, cache)["tree_sha256"] == result["tree_sha256"]
     tree = read_tree(project)
     assert tree["leaf/index.js"] == tree["@fixture/dual/node_modules/leaf/index.js"]
+    source = tmp_path / "npm"
+    seed_npm_cache(source, archives)
+    other_cache = tmp_path / "new-cache"
+    imported = invoke(project, other_cache, (), "--npm-cache", source)
+    assert imported["cache_imports"] == imported["npm_cache_imports"] == 4
+    assert imported["tree_sha256"] == result["tree_sha256"]
 
 
 def test_archive_limit_and_no_process_spawn_on_refusal(tmp_path):

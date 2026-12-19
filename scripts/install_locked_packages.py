@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import errno
 import hashlib
 import json
 import math
@@ -21,7 +22,7 @@ import tarfile
 import tempfile
 import time
 import zlib
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 if __package__:
@@ -301,7 +302,32 @@ def archive_files(raw, label, checkpoint):
     raise Refusal("invalid_archive", f"{label} has no tar terminator")
 
 
-def assemble(locations, packages, cache, archives, checkpoint):
+@contextmanager
+def open_directory(path, parent_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_npm_archive(root, digest, limit, location):
+    """Read one cacache content-v2 object by the lock digest, never by URL or index."""
+    try:
+        with ExitStack() as stack:
+            fd = None
+            for part in (root, "_cacache", "content-v2", "sha512", digest[:2], digest[2:4]):
+                fd = stack.enter_context(open_directory(part, fd))
+            return read_file(Path(digest[4:]), limit, dir_fd=fd)
+    except FileNotFoundError as exc:
+        raise Refusal("cache_miss", f"missing npm cache object {digest} for {location}") from exc
+    except OSError as exc:
+        if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise Refusal("invalid_layout", f"expected real npm cache directories for {location}") from exc
+        raise
+
+
+def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None):
     expected = {value["sha512"] for value in locations.values()}
     supplied = {}
     remaining = MAX_INPUT
@@ -312,7 +338,7 @@ def assemble(locations, packages, cache, archives, checkpoint):
         digest = hashlib.sha512(raw).hexdigest()
         require(digest in expected and digest not in supplied, "integrity_mismatch",
                 f"{path.name} is duplicated or does not match any locked SHA-512")
-        supplied[digest] = raw
+        supplied[digest] = (raw, "archive")
         remaining -= len(raw)
 
     tree = {}
@@ -324,11 +350,18 @@ def assemble(locations, packages, cache, archives, checkpoint):
         checkpoint()
         digest = target["sha512"]
         if digest not in decoded:
-            raw = supplied.get(digest)
-            if raw is None:
+            if digest in supplied:
+                raw, _ = supplied[digest]
+            else:
                 cached = cache / f"{digest}.tgz"
-                require(os.path.lexists(cached), "cache_miss", f"missing {digest}.tgz for {path}")
-                raw = read_file(cached, min(MAX_ARCHIVE, remaining))
+                limit = min(MAX_ARCHIVE, remaining)
+                if os.path.lexists(cached):
+                    raw = read_file(cached, limit)
+                elif npm_cache is not None:
+                    raw = read_npm_archive(npm_cache, digest, limit, path)
+                    supplied[digest] = (raw, "npm_cache")
+                else:
+                    raise Refusal("cache_miss", f"missing {digest}.tgz for {path}")
                 remaining -= len(raw)
                 require(hashlib.sha512(raw).hexdigest() == digest, "integrity_mismatch",
                         f"cached archive for {path} does not match lock")
@@ -384,8 +417,7 @@ def verify_tree(root, tree, directories, checkpoint):
     def visit(path, parent_fd, prefix):
         info = os.stat(path, dir_fd=parent_fd, follow_symlinks=False)
         require(stat.S_ISDIR(info.st_mode), "tree_conflict", f"{path.name} must be a real directory")
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-        try:
+        with open_directory(path, parent_fd) as fd:
             with os.scandir(fd) as entries:
                 for entry in entries:
                     checkpoint()
@@ -404,8 +436,6 @@ def verify_tree(root, tree, directories, checkpoint):
             require(os.path.samestat(info, os.fstat(fd)) and os.path.samestat(info, after)
                     and info.st_ctime_ns == after.st_ctime_ns,
                     "input_changed", f"directory changed under {prefix}")
-        finally:
-            os.close(fd)
 
     visit(root, None, "")
     if remaining:
@@ -415,20 +445,17 @@ def verify_tree(root, tree, directories, checkpoint):
 @contextmanager
 def locked_directory(path):
     import fcntl
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
+    with open_directory(path) as fd:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise Refusal("busy", f"another installation owns {path.name}") from exc
         yield fd
-    finally:
-        os.close(fd)
 
 
 def store_archives(cache, supplied, checkpoint):
-    imported = 0
-    for digest, raw in supplied.items():
+    imported = npm_imported = 0
+    for digest, (raw, source) in supplied.items():
         checkpoint()
         final = cache / f"{digest}.tgz"
         if os.path.lexists(final):
@@ -442,10 +469,12 @@ def store_archives(cache, supplied, checkpoint):
             os.fsync(stream.fileno())
         os.rename(temp, final)
         imported += 1
-    return imported
+        if source == "npm_cache":
+            npm_imported += 1
+    return imported, npm_imported
 
 
-def install(project, cache, archives, checkpoint, *, verify_only=False):
+def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cache=None):
     require(os.name == "posix" and hasattr(os, "O_NOFOLLOW"), "unsupported_host",
             "requires a POSIX host with no-follow file opens")
     require(not project.is_symlink() and not cache.is_symlink(), "invalid_layout",
@@ -455,27 +484,36 @@ def install(project, cache, archives, checkpoint, *, verify_only=False):
     require(not cache.is_relative_to(project) and not project.is_relative_to(cache),
             "invalid_layout", "choose a cache outside the project")
     checkpoint()
-    require(not (verify_only and archives), "invalid_option", "--verify-only only reads the cache")
+    require(not (verify_only and (archives or npm_cache is not None)),
+            "invalid_option", "--verify-only only reads the installer cache")
+    if npm_cache is not None:
+        require(not npm_cache.is_symlink(), "invalid_layout", "npm cache root cannot be a symlink")
+        npm_cache = npm_cache.resolve()
+        for root in (project, cache):
+            require(not root.is_relative_to(npm_cache) and not npm_cache.is_relative_to(root),
+                    "invalid_layout", "keep the npm cache separate from the project and installer cache")
     with locked_directory(project):
         inputs = capture(project)
         locations, packages, routes = plan(inputs, checkpoint)
-        if archives and locations:
+        if (archives or npm_cache is not None) and locations:
             cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         require(not locations or cache.is_dir(), "cache_miss", "offline cache directory missing")
         # A dependency-free lock needs no cache, even on a read-only verification.
         with locked_directory(cache) if locations else nullcontext():
-            tree, directories, supplied = assemble(locations, packages, cache, archives, checkpoint)
+            tree, directories, supplied = assemble(locations, packages, cache, archives, checkpoint,
+                                                   npm_cache=npm_cache)
             destination = project / "node_modules"
             present = os.path.lexists(destination)
             require(present or not verify_only, "missing_tree", "node_modules is absent")
             if present:
                 verify_tree(destination, tree, directories, checkpoint)
-            imported = store_archives(cache, supplied, checkpoint)
+            imported, npm_imported = store_archives(cache, supplied, checkpoint)
             report = {
                 "lock": inputs[0], "manifest_sha256": hashlib.sha256(inputs[1]).hexdigest(),
                 "lock_sha256": hashlib.sha256(inputs[2]).hexdigest(), "tree_sha256": tree_digest(tree),
                 "packages": list(locations.values()), "routes": routes,
                 "file_count": len(tree), "cache_imports": imported,
+                "npm_cache_imports": npm_imported,
                 "outcome": "verified_existing" if present else "installed",
             }
             if not present:
@@ -504,6 +542,8 @@ def main():
     parser.add_argument("--cache", required=True, type=Path, help="external offline SHA-512 archive cache")
     parser.add_argument("--archive", type=Path, action="append", default=[],
                         help="local .tgz matching one lock integrity value, repeatable")
+    parser.add_argument("--npm-cache", type=Path, metavar="DIR",
+                        help="read missing SHA-512 archives from DIR/_cacache (content-v2), offline")
     parser.add_argument("--timeout", type=float, default=120, help="time budget in seconds")
     parser.add_argument("--verify-only", action="store_true", help="require an exact existing tree and cache")
     parser.add_argument("--json", action="store_true")
@@ -526,7 +566,7 @@ def main():
         require(math.isfinite(args.timeout) and args.timeout >= 0, "invalid_deadline",
                 "timeout must be finite and nonnegative")
         report.update(install(args.project, args.cache, args.archive, checkpoint,
-                              verify_only=args.verify_only))
+                              verify_only=args.verify_only, npm_cache=args.npm_cache))
         report["ok"] = True
     except Refusal as exc:
         report.update(code=exc.code, error=str(exc))
@@ -539,6 +579,8 @@ def main():
     elif report["ok"]:
         print(f"{report['outcome']} {len(report['packages'])} packages, "
               f"{report['file_count']} files, tree SHA-256 {report['tree_sha256']}")
+        if args.npm_cache is not None:
+            print(f"Imported {report['npm_cache_imports']} archives from the npm cache")
     else:
         print(f"{report['code']} — {report['error']}", file=sys.stderr)
     return 0 if report["ok"] else 1

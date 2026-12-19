@@ -6603,6 +6603,21 @@ builds an ordinary `node_modules` directory for a fresh application. It runs
 separately from the runtime and uses the Python standard library. Start with
 a trusted application manifest, its npm v3 lock and the exact local gzip tar
 archives identified by that lock. Point `--cache` outside the project.
+If npm has already cached the archives, pass the directory that contains
+`_cacache` as a read-only source.
+
+```bash
+python3 scripts/install_locked_packages.py ./app --cache "$HOME/.cache/franken-packages" \
+  --npm-cache "$HOME/.npm" --json
+```
+
+Keep the project, installer cache and npm cache in separate directories.
+The installer reads only missing SHA-512 objects from npm's `content-v2`
+store, using the lock digests. It ignores the npm index. A missing object
+fails the install unless you supply that archive explicitly. Corrupt
+installer cache entries fail even when npm has a valid copy.
+
+You can also supply individual archives, alone or with `--npm-cache`.
 
 ```bash
 python3 scripts/install_locked_packages.py ./app --cache "$HOME/.cache/franken-packages" \
@@ -6615,8 +6630,10 @@ python3 scripts/project_scanner.py ./app --verify-installed-cache "$HOME/.cache/
 Supply one `--archive` per uncached digest. Filenames are incidental. The
 installer compares the compressed bytes with the lock's SHA-512 integrity
 value, checks the package manifest and writes verified objects as
-`<sha512-hex>.tgz`. For another fresh copy with the same lock, omit the
-archive arguments. The tool rechecks the cache on each use. It never fetches a
+`<sha512-hex>.tgz`. The JSON report counts new objects in `cache_imports`
+and the subset read from npm in `npm_cache_imports`. For another fresh copy
+with the same lock, omit both `--npm-cache` and `--archive`. Omit them for
+`--verify-only` as well. The tool rechecks the cache on each use. It never fetches a
 `resolved` URL, calls a package manager or runs an install hook.
 
 - Use one `package-lock.json` or `npm-shrinkwrap.json` with
