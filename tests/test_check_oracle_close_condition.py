@@ -267,6 +267,7 @@ def release_corpus(proof, generated_at, *, case_count=None, topology="triad"):
     document = {
         "corpus": {
             "corpus_version": version,
+            "policy_mode": "balanced",
             "provenance": "lockstep-oracle-run",
             "generated_at_utc": generated_at,
             "result_digest": compute_result_digest(rows),
@@ -1650,6 +1651,29 @@ class TestReleaseEvidenceBinding:
             _RELEASE_TEST_KEY_ID,
         )
 
+    def test_l1_v2_input_digest_matches_rust_vector(self, tmp_path):
+        from scripts.check_compatibility_corpus_pass_gate import (
+            compute_result_digest, compute_runtime_observations_digest,
+        )
+
+        doc = release_corpus({}, "2026-12-13T15:08:00+00:00", case_count=2)
+        metadata = doc["corpus"]
+        metadata["corpus_version"] = "compat-corpus-test"
+        for runtime in [*metadata["reference_runtimes"], metadata["product_runtime"]]:
+            runtime["version"] += "-test"
+        for i, row in enumerate(doc["per_test_results"]):
+            row.update(test_id=f"tc-pass-{i}", api_family="fs", band=("core", "high-value")[i],
+                       risk_band="low")
+            for runtime in row["runtime_observations"]:
+                row["runtime_observations"][runtime] = successful_runtime_observation(i + 1)
+        metadata["result_digest"] = compute_result_digest(doc["per_test_results"])
+        metadata["runtime_observations_digest"] = compute_runtime_observations_digest(doc)
+        verdict = tmp_path / "verdict.json"
+        verdict.write_text('{"verdict":"GREEN"}')
+        assert mod._l1_digest_from_document(doc, verdict)["digest"] == (
+            "sha256:750ff935ea8610c0addc95e83d644588843806caf45b037ff90ea25976d904d2"
+        )
+
     def test_release_mode_accepts_signed_dsr_receipt_and_full_triad(self, tmp_path):
         generated_at = datetime.now(timezone.utc).isoformat()
         fixture = write_release_fixture(tmp_path, generated_at, l2_green=True)
@@ -1823,6 +1847,8 @@ class TestReleaseEvidenceBinding:
             assert mod._release_corpus_findings(changed), field
         stale = dict(doc, corpus={**doc["corpus"], "corpus_version": "previous"})
         assert "corpus_version" in str(mod._release_corpus_findings(stale))
+        permissive = dict(doc, corpus={**doc["corpus"], "policy_mode": "legacy-risky"})
+        assert "balanced or strict" in str(mod._release_corpus_findings(permissive))
 
         # Isolate each floor. All of these reports clear the overall floor.
         for matches, allowed, scope in (
@@ -1838,6 +1864,20 @@ class TestReleaseEvidenceBinding:
             assert not mod._release_corpus_findings(report)
             candidates[allowed]["status"] = "fail"
             assert scope in str(mod._release_corpus_findings(report))
+
+    def test_signed_observation_cannot_be_relabelled_as_another_valid_policy(self, tmp_path):
+        fixture = write_release_fixture(tmp_path, datetime.now(timezone.utc).isoformat())
+        path = fixture["corpus_path"]
+        report = json.loads(path.read_text())
+        report["corpus"]["policy_mode"] = "strict"
+        path.write_text(json.dumps(report))
+        proc = subprocess.run(
+            self._cli_release_args(fixture), cwd=ROOT, capture_output=True, text=True, timeout=30
+        )
+        assert proc.returncode == 1
+        verdict = json.loads(proc.stdout)
+        assert verdict["qualifies_for_release"] is False
+        assert "does not match live recomputed" in verdict["dsr_verification"]["error"]
 
     def test_release_mode_rejects_signed_1000_case_subset(self, tmp_path):
         fixture = write_release_fixture(

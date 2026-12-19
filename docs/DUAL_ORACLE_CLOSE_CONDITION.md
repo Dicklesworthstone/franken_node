@@ -340,7 +340,7 @@ In `--release-mode`, release linkage NEVER trusts URL syntax or self-signed keys
 1. **Independently Trusted Ed25519 Key**: `--trusted-dsr-public-key` (and `--trusted-close-receipt-public-key` in Python, defaulting to `--trusted-dsr-public-key`) must match the signer public key and derived `key_id` (`SHA-256("franken_node_artifact_signing_key_id_v1:" || u64_le(32) || pk)[0..8]`).
 2. **Domain-Separated Signed Preimage**: `b"dsr_release_receipt_v1:" || u64_le(len(canonical_core_json)) || canonical_core_json`, binding `provider == "dsr"`, `repository`, `run_id`, `attempt >= 1`, `started_at_utc <= completed_at_utc` (fresh within `--max-age-hours`, not >5m in the future), `run_status == "completed"`, exact 5-repo `source_pins`, `build.{compiler,profile,binary_path,binary_sha256}`, `oracles.{l1_product,l2_engine_boundary}`, `consumed_oracles`, and `verdict`.
 3. **Recomputed Oracle Input Digests (Cross-Language Parity Pinned)**:
-   - **L1 (`oracle_l1_case_observations_digest_v1:`)**: Recomputed directly from `compatibility_corpus_results.json` (`per_test_results` `result_digest` + `runtime_observations_digest` + `l1_product_verdict.json` verdict + total/passed/failed counts). Release qualification requires `>= 1,000` cases and triad (`node` + `bun` + `franken-engine-native`) observations.
+   - **L1** uses the domain `oracle_l1_case_observations_digest_v2:`. The SHA-256 input continues with six strings in order, each prefixed by its UTF-8 byte length as a little-endian u64. These are `corpus_version`, `policy_mode`, `generated_at_utc`, recomputed `result_digest`, recomputed `runtime_observations_digest` and the L1 verdict. Total, passed and failed counts follow as little-endian u64 values. The enclosing receipt stays at v1. Issuers must recompute the L1 digest and sign a fresh receipt. A prior v1 L1 digest cannot bind the input bytes, policy or observation time.
    - **L2 (`oracle_l2_case_observations_digest_v1:`)**: Recomputed directly from sorted per-case JSONL rows in `artifacts/compat/test262_language_slice_cases.jsonl` (or `--l2-case-log`) cross-checked against `l2_engine_boundary_verdict.json` counts (`tests_passed`, `tests_failed`, `test262_language_slice.*`). Cross-language parity is pinned in both Rust (`dsr_oracle_digests_cross_language_parity_pin_r62`) and Python (`test_dsr_oracle_digests_cross_language_parity_pin_r62`) at `sha256:1cbc121a31c45dfda70e2813b2d3340a665b50b9b9a428f1aed66ea213721694`.
 4. **Honest Authenticated RED Consumption**: When a real `/dsr` run signs and consumes measured RED oracle(s) with matching recomputed digests and honest `verdict: "RED"`, both gates report `consumption_authenticated: true`, `qualifies_for_release: false`, composite verdict `RED`/`FAIL`, and exit code `1`. Any mixed receipt claiming `verdict: "GREEN"` over a RED oracle fails closed (`consumption_authenticated: false`).
 5. **Structured JSONL audit log**. Use `scripts/check_oracle_close_condition.py --jsonl-out PATH` or `franken-node doctor --structured-logs-jsonl close-condition --json --receipt-signing-key PATH`. Release diagnostics include run ID, attempt, receipt SHA-256, signer key ID, signer ID, recomputed L1/L2 digests, `consumption_authenticated`, `qualifies_for_release`, verdict, and reasons.
@@ -355,6 +355,39 @@ Enforced by `tests/test_check_oracle_close_condition.py::TestReleaseEvidenceBind
 | **New-only** (admitted now) | **1** | `R62-NEW-01` (Signed `/dsr` completion receipt with trusted key, 5 source pins, `>=1,000` triad L1, recomputed L1+L2 digests, all GREEN) | Authentic `/dsr` release runs (no GitHub Actions URL required or accepted). |
 | **Both** | **2** | `R62-BOTH-01` (local 3-dimension GREEN diagnostic), `R62-BOTH-02` (`--consistency-mode` honest RED L1) | Non-release local & consistency diagnostics preserved unchanged. |
 | **Neither** | **6** | `R62-NEITHER-01` (dyad corpus), `R62-NEITHER-02` (stale receipt), `R62-NEITHER-03` (forged Ed25519 signature), `R62-NEITHER-04` (source pin mismatch), `R62-NEITHER-05` (authenticated `/dsr` consumption of measured RED L2 oracle), `R62-NEITHER-06` (mixed GREEN over RED L2) | Invalid, tampered, stale, mismatched, or RED oracle candidates remain rejected. |
+
+#### Checkout inventory and release policy (GitHub #12, bd-reality-20260923-26n9r.164)
+
+A GREEN release candidate must measure every checkout fixture exactly once and
+include at least 1,000 cases. The reader chooses
+`crates/franken-node/tests/fixtures/compat_corpus`, recomputes its content version
+over manifests, sources, support files and project members, and joins results by
+case ID. Family, band and risk must agree. Each row needs Node, Bun and native
+observations under balanced or strict policy. Legacy-risky remains diagnostic.
+The minima remain 95% overall, 80% per family, 99% core, 95% high-value and
+90% edge even when a report omits thresholds. A report may impose stricter
+floors. The separate dashboard contract still requires 100% core.
+
+The following comparisons used the Python release CLI with test keys and
+synthetic observations. They establish reader behavior only. The first
+comparison used identical signed inputs before and after the inventory check,
+before switching digest domains. The second used identical corpus bytes with
+test receipts signed separately for each digest format.
+
+| Comparison | Both accept | Earlier only | Later only | Both reject |
+|---|---:|---:|---:|---:|
+| Inventory and mandatory floors, 16 controls | 4 | 10 | 0 | 2 |
+| L1 v1 to v2 and policy requirement, 18 controls | 5 | 1 | 0 | 12 |
+| Original 16 v1 bundles unchanged against the final reader, compared with the original reader | 0 | 14 | 0 | 2 |
+
+The four common positives were explicit floors, default floors, reordered
+rows and 566/571 core. The first ten exclusions were 1,000 invented IDs,
+a stale version, one missing case, a 1,000-case subset, one invented ID,
+changed band, changed family, changed risk, 565/571 core and a failing stream
+family. Both readers rejected 998 cases and an explicitly declared failing
+core floor. The second comparison added strict (accepted by both) and
+legacy-risky (excluded by the new policy). Its other sixteen cases declared
+balanced policy. None of the original v1 bundles qualify under v2.
 
 Consistency mode exists so an honest RED corpus does not block every `src`
 change. The committed L1 artifact (`artifacts/13/compatibility_corpus_results.json`,

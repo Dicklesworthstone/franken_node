@@ -67,7 +67,7 @@ _GITHUB_ACTIONS_RUN_URL_RE = re.compile(
 )
 _CLOSE_RECEIPT_PREIMAGE_DOMAIN = b"close_condition_receipt_v1:"
 _DSR_RELEASE_RECEIPT_PREIMAGE_DOMAIN = b"dsr_release_receipt_v1:"
-_ORACLE_L1_CASE_DIGEST_DOMAIN = b"oracle_l1_case_observations_digest_v1:"
+_ORACLE_L1_CASE_DIGEST_DOMAIN = b"oracle_l1_case_observations_digest_v2:"
 _ORACLE_L2_CASE_DIGEST_DOMAIN = b"oracle_l2_case_observations_digest_v1:"
 _ED25519_SUBJECT_PUBLIC_KEY_INFO_PREFIX = bytes.fromhex("302a300506032b6570032100")
 _ARTIFACT_SIGNING_KEY_ID_DOMAIN = b"artifact_signing_keyid_v1:"
@@ -681,6 +681,8 @@ def _release_corpus_findings(corpus: dict) -> list[str]:
     metadata = corpus.get("corpus")
     if not isinstance(metadata, dict) or metadata.get("provenance") != ONLINE_PROVENANCE:
         errors.append("release corpus requires lockstep-oracle-run provenance")
+    if not isinstance(metadata, dict) or metadata.get("policy_mode") not in ("balanced", "strict"):
+        errors.append("release corpus requires balanced or strict policy")
     rows = corpus.get("per_test_results")
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         return [*errors, "release corpus requires an array of measured cases"]
@@ -1259,7 +1261,8 @@ def _l1_digest_from_document(corpus_doc: dict, l1_verdict_path: Path) -> dict:
         compute_runtime_observations_digest,
     )
 
-    verdict_doc = json.loads(l1_verdict_path.read_text(encoding="utf-8"))
+    from scripts.check_compat_registry import read_json_object
+    verdict_doc = read_json_object(l1_verdict_path)
     if not isinstance(corpus_doc, dict) or not isinstance(verdict_doc, dict):
         raise ValueError("L1 corpus results and verdict artifact must be JSON objects")
     per_tests = corpus_doc.get("per_test_results")
@@ -1294,6 +1297,11 @@ def _l1_digest_from_document(corpus_doc: dict, l1_verdict_path: Path) -> dict:
 
     hasher = hashlib.sha256()
     hasher.update(_ORACLE_L1_CASE_DIGEST_DOMAIN)
+    for key in ("corpus_version", "policy_mode", "generated_at_utc"):
+        value = corpus_doc["corpus"].get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"L1 corpus results missing corpus.{key}")
+        _hash_len_prefixed_str(hasher, value)
     _hash_len_prefixed_str(hasher, recomputed_result_digest)
     _hash_len_prefixed_str(hasher, runtime_obs_digest)
     _hash_len_prefixed_str(hasher, verdict)
@@ -1843,6 +1851,10 @@ def verify_dsr_release_receipt(
             recomputed_l1 = _l1_digest_from_document(corpus_doc, l1_verdict_path)
             if core.get("verdict") == "GREEN":
                 errors.extend(_release_corpus_findings(corpus_doc))
+                errors.extend(validate_evidence_freshness(
+                    corpus_doc["corpus"]["generated_at_utc"],
+                    label="release corpus generated_at_utc", max_age=max_age, now=now,
+                ))
             result["l1_recomputed_digest"] = recomputed_l1["digest"]
             recomputed_l1_count = recomputed_l1["case_count"]
             if not hmac.compare_digest(

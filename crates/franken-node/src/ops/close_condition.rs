@@ -13,6 +13,7 @@ use super::compat_corpus_run::{
 
 pub const CLOSE_CONDITION_RECEIPT_PATH: &str = "artifacts/oracle/close_condition_receipt.json";
 const COMPATIBILITY_CORPUS_RESULTS_PATH: &str = "artifacts/13/compatibility_corpus_results.json";
+const RELEASE_CORPUS_ROOT: &str = "crates/franken-node/tests/fixtures/compat_corpus";
 const L1_PROOF_CARRYING_EFFECTS_PATH: &str = "proof_carrying_effects";
 /// Acceptance invariant (bd-f5b04.2.4): every canonical first-tranche
 /// operation must be BOTH parity-GREEN AND proof-carrying before L1 may
@@ -56,7 +57,7 @@ pub const MAX_CLOSE_CONDITION_SCAN_FILES: usize = 4_096;
 const CLOSE_CONDITION_RECEIPT_PREIMAGE_DOMAIN: &[u8] = b"close_condition_receipt_v1:";
 pub const DSR_RELEASE_RECEIPT_SCHEMA: &str = crate::schema_versions::DSR_RELEASE_RECEIPT_V1;
 pub const DSR_RELEASE_RECEIPT_PREIMAGE_DOMAIN: &[u8] = b"dsr_release_receipt_v1:";
-pub const ORACLE_L1_CASE_DIGEST_DOMAIN: &[u8] = b"oracle_l1_case_observations_digest_v1:";
+pub const ORACLE_L1_CASE_DIGEST_DOMAIN: &[u8] = b"oracle_l1_case_observations_digest_v2:";
 pub const ORACLE_L2_CASE_DIGEST_DOMAIN: &[u8] = b"oracle_l2_case_observations_digest_v1:";
 pub const DSR_RELEASE_LINKAGE_SOURCE: &str = "dsr_authenticated_release_receipt";
 pub const HISTORICAL_GH_ACTIONS_SOURCE: &str = "historical_github_actions_nonqualifying";
@@ -905,7 +906,7 @@ pub fn evaluate_close_condition_core_with_options(
         bail!("max_age_hours must be a finite number greater than zero");
     }
 
-    let mut l1_product_oracle = evaluate_l1_product_oracle(root);
+    let mut l1_product_oracle = evaluate_l1_product_oracle(root, options.release_mode);
     if options.release_mode && l1_product_oracle.total_test_cases < RELEASE_MIN_L1_CASES {
         l1_product_oracle.blocking_findings.push(format!(
             "release-mode requires at least {RELEASE_MIN_L1_CASES} L1 corpus cases, got {}",
@@ -1227,7 +1228,7 @@ fn generated_at_utc() -> String {
     std::env::var(CLOSE_CONDITION_TIMESTAMP_ENV).unwrap_or_else(|_| chrono::Utc::now().to_rfc3339())
 }
 
-fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
+fn evaluate_l1_product_oracle(root: &Path, release_mode: bool) -> L1ProductOracle {
     let source_path = COMPATIBILITY_CORPUS_RESULTS_PATH.to_string();
     let mut blocking_findings = Vec::new();
     let path = root.join(COMPATIBILITY_CORPUS_RESULTS_PATH);
@@ -1295,7 +1296,11 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
             "compatibility corpus has {errored_test_cases} errored test cases"
         ));
     }
-    let sub_floor_findings = if thresholds_valid {
+    let sub_floor_findings = if release_mode && thresholds_valid {
+        validate_release_corpus(root, &data, &thresholds)
+            .err()
+            .map_or_else(Vec::new, |error| vec![format!("{error:#}")])
+    } else if thresholds_valid {
         validate_l1_corpus_declared_sub_floors(&data, &thresholds)
     } else {
         Vec::new()
@@ -1359,6 +1364,96 @@ fn evaluate_l1_product_oracle(root: &Path) -> L1ProductOracle {
     }
 }
 
+/// A producer cannot select its own fixture root, omit difficult cases or
+/// switch off release floors by leaving thresholds out of the signed report.
+fn validate_release_corpus(
+    root: &Path,
+    data: &Value,
+    thresholds: &super::compat_corpus_run::CorpusThresholds,
+) -> Result<()> {
+    use super::compat_corpus_run::{
+        capture_corpus, content_addressed_corpus_version, unrounded_pass_rate_pct,
+    };
+
+    if get_str(data, &["corpus", "provenance"]) != Some(COMPATIBILITY_CORPUS_ONLINE_PROVENANCE)
+        || get_str(data, &["corpus", "lockstep_topology"]) != Some("triad")
+        || get_str(data, &["corpus", "product_runtime", "runtime_id"])
+            != Some("franken-engine-native")
+        || get_bool(data, &["corpus", "product_runtime", "is_reference"]) != Some(false)
+        || get_str(data, &["corpus", "product_runtime", "version"])
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        bail!("release corpus requires a measured Node, Bun and franken-engine-native triad");
+    }
+    if !matches!(
+        get_str(data, &["corpus", "policy_mode"]),
+        Some("balanced" | "strict")
+    ) {
+        bail!("release corpus requires balanced or strict policy");
+    }
+    let references = get_value(data, &["corpus", "reference_runtimes"])
+        .and_then(Value::as_array)
+        .context("missing release reference runtimes")?;
+    if references.len() != 2
+        || !["node", "bun"].iter().all(|&id| {
+            references.iter().any(|runtime| {
+                get_str(runtime, &["runtime_id"]) == Some(id)
+                    && get_str(runtime, &["runtime_name"]) == Some(id)
+                    && get_bool(runtime, &["is_reference"]) == Some(true)
+                    && get_str(runtime, &["version"]).is_some_and(|s| !s.trim().is_empty())
+            })
+        })
+    {
+        bail!("release corpus requires pinned Node and Bun references");
+    }
+    let snapshot = capture_corpus(&root.join(RELEASE_CORPUS_ROOT))?;
+    let version = content_addressed_corpus_version(&snapshot)?;
+    if get_str(data, &["corpus", "corpus_version"]) != Some(version.as_str()) {
+        bail!("release corpus_version does not match checkout inputs {version}");
+    }
+    let mut expected: BTreeMap<_, _> = snapshot
+        .resolved_cases()
+        .map(|case| (case.test_id.as_str(), case))
+        .collect();
+    let rows = data
+        .get("per_test_results")
+        .and_then(Value::as_array)
+        .context("release corpus requires an array of measured cases")?;
+    let mut passed = 0_u64;
+    for row in rows {
+        let id = get_str(row, &["test_id"]).context("missing release case ID")?;
+        let case = expected
+            .remove(id)
+            .with_context(|| format!("unknown or duplicate release case {id}"))?;
+        if get_str(row, &["api_family"]) != Some(case.api_family.as_str())
+            || get_str(row, &["band"]) != Some(case.band.as_str())
+            || get_str(row, &["risk_band"]) != Some(case.risk_band.as_str())
+        {
+            bail!("mislabeled release case {id}");
+        }
+        match get_str(row, &["status"]) {
+            Some("pass") => passed = passed.saturating_add(1),
+            Some("fail") => {}
+            _ => bail!("release case {id} requires a measured pass or fail"),
+        }
+    }
+    if let Some(first) = expected.keys().next() {
+        bail!(
+            "release corpus missing {} cases including {first}",
+            expected.len()
+        );
+    }
+    let total = u64::try_from(rows.len())?;
+    if unrounded_pass_rate_pct(passed, total) < thresholds.overall_pass_rate_min_pct {
+        bail!("release corpus below overall floor ({passed}/{total} passed)");
+    }
+    let findings = validate_l1_corpus_sub_floors(data, thresholds, true, true);
+    if !findings.is_empty() {
+        bail!("{}", findings.join(", "));
+    }
+    Ok(())
+}
+
 /// Re-derive per-family and per-band pass rates from `per_test_results`
 /// whenever the corpus artifact declares `per_family_pass_rate_min_pct` or
 /// `band_pass_rate_min_pct` under `thresholds`. This prevents a corpus that
@@ -1371,6 +1466,15 @@ fn validate_l1_corpus_declared_sub_floors(
 ) -> Vec<String> {
     let check_families = get_value(data, &["thresholds", "per_family_pass_rate_min_pct"]).is_some();
     let check_bands = get_value(data, &["thresholds", "band_pass_rate_min_pct"]).is_some();
+    validate_l1_corpus_sub_floors(data, thresholds, check_families, check_bands)
+}
+
+fn validate_l1_corpus_sub_floors(
+    data: &Value,
+    thresholds: &super::compat_corpus_run::CorpusThresholds,
+    check_families: bool,
+    check_bands: bool,
+) -> Vec<String> {
     if !check_families && !check_bands {
         return Vec::new();
     }
@@ -2507,6 +2611,14 @@ pub fn compute_l1_oracle_input_digest(
     corpus_path: &Path,
     l1_verdict_path: &Path,
 ) -> Result<RecomputedOracleDigest> {
+    read_l1_oracle_input(corpus_path, l1_verdict_path, None)
+}
+
+fn read_l1_oracle_input(
+    corpus_path: &Path,
+    l1_verdict_path: &Path,
+    release: Option<(&Path, &CloseConditionEvalOptions<'_>)>,
+) -> Result<RecomputedOracleDigest> {
     let corpus_doc = read_json_value(corpus_path)
         .map_err(|detail| anyhow::anyhow!("L1 corpus results unreadable: {detail}"))?;
     let verdict_doc = read_json_value(l1_verdict_path)
@@ -2536,6 +2648,30 @@ pub fn compute_l1_oracle_input_digest(
     let verdict = parse_oracle_color_str(verdict_str)?;
 
     let total_cases = u64::try_from(per_tests.len()).unwrap_or(u64::MAX);
+    if let Some((root, options)) = release {
+        if total_cases < RELEASE_MIN_L1_CASES {
+            bail!(
+                "/dsr receipt L1 case_count {total_cases} is below release minimum {RELEASE_MIN_L1_CASES}"
+            );
+        }
+        let thresholds =
+            super::compat_corpus_run::CorpusThresholds::from_report(Some(&corpus_doc))?;
+        validate_release_corpus(root, &corpus_doc, &thresholds)?;
+        let generated = chrono::DateTime::parse_from_rfc3339(
+            get_str(&corpus_doc, &["corpus", "generated_at_utc"])
+                .context("missing release corpus generated_at_utc")?,
+        )?
+        .with_timezone(&chrono::Utc);
+        let age = options.now_utc.unwrap_or_else(chrono::Utc::now) - generated;
+        if age < -chrono::Duration::minutes(5) {
+            bail!("release corpus generated_at_utc is more than five minutes in the future");
+        }
+        if let Some(hours) = options.max_age_hours
+            && age.to_std().is_ok_and(|d| d.as_secs_f64() > hours * 3600.0)
+        {
+            bail!("release corpus generated_at_utc is stale");
+        }
+    }
     let mut passed_cases = 0_u64;
     let mut failed_cases = 0_u64;
     for row in per_tests {
@@ -2548,6 +2684,12 @@ pub fn compute_l1_oracle_input_digest(
 
     let mut hasher = Sha256::new();
     hasher.update(ORACLE_L1_CASE_DIGEST_DOMAIN);
+    for key in ["corpus_version", "policy_mode", "generated_at_utc"] {
+        let value = get_str(&corpus_doc, &["corpus", key])
+            .filter(|s| !s.trim().is_empty())
+            .with_context(|| format!("L1 corpus results missing corpus.{key}"))?;
+        hash_len_prefixed_str(&mut hasher, value);
+    }
     hash_len_prefixed_str(&mut hasher, &recomputed_result_digest);
     hash_len_prefixed_str(&mut hasher, &runtime_obs_digest);
     hash_len_prefixed_str(&mut hasher, oracle_color_as_str(&verdict));
@@ -3282,7 +3424,10 @@ fn verify_dsr_release_receipt_against_workspace(
 
     let l1_corpus_path = root.join(COMPATIBILITY_CORPUS_RESULTS_PATH);
     let l1_verdict_path = root.join(L1_PRODUCT_VERDICT_PATH);
-    let recomputed_l1 = match compute_l1_oracle_input_digest(&l1_corpus_path, &l1_verdict_path) {
+    // Supplying a receipt directly also exposes qualifies_for_release.
+    // Neither caller can opt a GREEN receipt out of checkout verification.
+    let release = (core.verdict == OracleColor::Green).then_some((root, options));
+    let recomputed_l1 = match read_l1_oracle_input(&l1_corpus_path, &l1_verdict_path, release) {
         Ok(digest) => {
             if !crate::security::constant_time::ct_eq(
                 &core.oracles.l1_product.recomputed_digest,
@@ -4817,14 +4962,14 @@ mod tests {
         // lockstep verdict, bound together) => GREEN.
         let temp = TempDir::new().unwrap();
         write_bound_l1_fixtures(temp.path(), &corpus_with_valid_proof(100, 0, 100.0));
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Green, "{oracle:?}");
         assert!(oracle.blocking_findings.is_empty(), "{oracle:?}");
 
         // Parity GREEN but unproven => FAIL-CLOSED.
         let temp = TempDir::new().unwrap();
         write_bound_l1_fixtures(temp.path(), &corpus_totals_json(100, 0, 100.0));
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         assert!(
             oracle
@@ -4837,7 +4982,7 @@ mod tests {
         // Proven but parity RED => FAIL-CLOSED.
         let temp = TempDir::new().unwrap();
         write_bound_l1_fixtures(temp.path(), &corpus_with_valid_proof(90, 10, 90.0));
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         assert!(
             oracle
@@ -4857,7 +5002,7 @@ mod tests {
         // Both legs missing => FAIL-CLOSED with findings from both legs.
         let temp = TempDir::new().unwrap();
         write_bound_l1_fixtures(temp.path(), &corpus_totals_json(0, 0, 0.0));
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         assert!(
             oracle
@@ -4883,7 +5028,7 @@ mod tests {
     fn l1_fails_closed_without_verdict_artifact() {
         let temp = TempDir::new().unwrap();
         write_corpus_fixture(temp.path(), &corpus_with_valid_proof(100, 0, 100.0));
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         assert!(
             oracle
@@ -4906,7 +5051,7 @@ mod tests {
         artifact["verdict"] = serde_json::json!("GREEN");
         std::fs::write(&path, serde_json::to_string_pretty(&artifact).unwrap()).unwrap();
 
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         assert!(
             oracle
@@ -4932,7 +5077,7 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_string_pretty(&pending).unwrap()).unwrap();
 
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         assert!(
             oracle
@@ -4965,7 +5110,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, serde_json::to_string_pretty(&artifact).unwrap()).unwrap();
 
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         assert!(
             oracle
@@ -4986,7 +5131,7 @@ mod tests {
         write_corpus_fixture(temp.path(), &corpus);
         write_l1_verdict_fixture(temp.path(), &corpus, diverged_lockstep_verdict_json());
 
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         for needle in ["diverged across runtimes", "divergence(s)", "not pass"] {
             assert!(
@@ -5010,7 +5155,7 @@ mod tests {
         lockstep["oracle_verdict"] = serde_json::json!("block_release");
         write_l1_verdict_fixture(temp.path(), &corpus, lockstep);
 
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         assert!(
             oracle
@@ -5039,7 +5184,7 @@ mod tests {
         write_corpus_fixture(temp.path(), &corpus);
         write_l1_verdict_fixture(temp.path(), &corpus, lockstep);
 
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         assert!(
             oracle
@@ -5061,7 +5206,7 @@ mod tests {
         drifted["proof_carrying_effects"]["produced_at"] = serde_json::json!("2020-01-01");
         write_l1_verdict_fixture(temp.path(), &drifted, valid_lockstep_verdict_json());
 
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         assert!(
             oracle
@@ -5082,7 +5227,7 @@ mod tests {
         lockstep["schema_version"] = serde_json::json!("franken-node/l1-lockstep-verdict/v0");
         write_l1_verdict_fixture(temp.path(), &corpus, lockstep);
 
-        let oracle = evaluate_l1_product_oracle(temp.path());
+        let oracle = evaluate_l1_product_oracle(temp.path(), false);
         assert_eq!(oracle.verdict, OracleColor::Red, "{oracle:?}");
         assert!(
             oracle
@@ -5955,6 +6100,112 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
         }
     }
 
+    // Real manifest capture, synthetic runtime observations. These are signed
+    // reader controls only and must never be published as runtime evidence.
+    fn dsr_test_corpus(root: &Path, count: u64) -> Value {
+        use crate::ops::compat_corpus_run::{
+            CORPUS_FIXTURE_SCHEMA_VERSION, capture_corpus, content_addressed_corpus_version,
+        };
+        let mut corpus = corpus_totals_json(count, 0, 100.0);
+        let corpus_root = root.join(RELEASE_CORPUS_ROOT);
+        let family = corpus_root.join("fs");
+        fs::create_dir_all(&family).expect("fixture family");
+        let mut cases = Vec::new();
+        let rows = corpus["per_test_results"].as_array_mut().expect("rows");
+        for (index, row) in rows.iter_mut().enumerate() {
+            let file = format!("case-{index}.js");
+            fs::write(family.join(&file), format!("console.log({index})")).expect("case file");
+            row["band"] = Value::from(["core", "high-value", "edge"][index % 3]);
+            row["runtime_observations"]["node"] = row["runtime_observations"]["bun"].clone();
+            cases.push(serde_json::json!({
+                "id": row["test_id"], "file": file,
+                "band": row["band"], "risk_band": row["risk_band"],
+            }));
+        }
+        let manifest = serde_json::json!({
+            "schema_version": CORPUS_FIXTURE_SCHEMA_VERSION, "api_family": "fs", "cases": cases,
+        });
+        fs::write(family.join("manifest.json"), manifest.to_string()).expect("manifest");
+        let digest = compute_compatibility_corpus_result_digest(rows);
+        let observations = compute_compatibility_corpus_runtime_observations_digest(
+            rows,
+            COMPATIBILITY_RUNTIME_OBSERVATIONS_SCHEMA_VERSION,
+            &digest,
+            "triad",
+            &triad_runtime_versions(),
+        )
+        .expect("triad digest");
+        let metadata = &mut corpus["corpus"];
+        metadata["policy_mode"] = Value::from("balanced");
+        metadata["generated_at_utc"] = Value::from("2026-12-13T15:08:00+00:00");
+        metadata["lockstep_topology"] = Value::from("triad");
+        metadata["reference_runtimes"]
+            .as_array_mut()
+            .expect("references")
+            .push(serde_json::json!({
+                "runtime_id": "node", "runtime_name": "node",
+                "version": "v22.14.0-test", "is_reference": true,
+            }));
+        metadata["result_digest"] = Value::from(digest);
+        metadata["runtime_observations_digest"] = Value::from(observations);
+        if cfg!(unix) {
+            let snapshot = capture_corpus(&corpus_root).expect("test corpus");
+            metadata["corpus_version"] =
+                Value::from(content_addressed_corpus_version(&snapshot).expect("version"));
+        }
+        corpus
+    }
+
+    #[test]
+    fn l1_v2_input_digest_matches_python_vector() {
+        let temp = TempDir::new().expect("temp dir");
+        let mut corpus = dsr_test_corpus(temp.path(), 2);
+        // Fix the version string for the encoding vector independently of
+        // manifest serialization order. This exercises the digest only.
+        corpus["corpus"]["corpus_version"] = Value::from("compat-corpus-test");
+        let path = temp.path().join("corpus.json");
+        let verdict = temp.path().join("verdict.json");
+        fs::write(&path, corpus.to_string()).unwrap();
+        fs::write(&verdict, r#"{"verdict":"GREEN"}"#).unwrap();
+        let result = compute_l1_oracle_input_digest(&path, &verdict).expect("v2 digest");
+        assert_eq!(
+            result.digest,
+            "sha256:750ff935ea8610c0addc95e83d644588843806caf45b037ff90ea25976d904d2"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_inventory_refuses_substitution_and_missing_implicit_floors() {
+        let temp = TempDir::new().expect("temp dir");
+        let mut corpus = dsr_test_corpus(temp.path(), 60);
+        let floors = crate::ops::compat_corpus_run::CorpusThresholds::default();
+        let check = |doc: &Value| validate_release_corpus(temp.path(), doc, &floors);
+        check(&corpus).expect("full inventory");
+        let mut permissive = corpus.clone();
+        permissive["corpus"]["policy_mode"] = Value::from("legacy-risky");
+        assert!(check(&permissive).is_err());
+        for (field, invalid) in [
+            ("test_id", "tc-pass-1"),
+            ("test_id", "fictional"),
+            ("api_family", "url"),
+            ("band", "edge"),
+            ("risk_band", "high"),
+            ("status", "skip"),
+        ] {
+            let mut changed = corpus.clone();
+            changed["per_test_results"][0][field] = Value::from(invalid);
+            assert!(check(&changed).is_err(), "accepted invalid {field}");
+        }
+        let mut subset = corpus.clone();
+        let rows = subset["per_test_results"].as_array_mut().unwrap();
+        assert!(rows.pop().is_some());
+        assert!(check(&subset).unwrap_err().to_string().contains("missing"));
+        // 59/60 exceeds the overall minimum, but 19/20 misses the core floor.
+        corpus["per_test_results"][0]["status"] = Value::from("fail");
+        assert!(check(&corpus).unwrap_err().to_string().contains("core"));
+    }
+
     fn write_dsr_test_workspace(
         root: &Path,
         l1_cases: u64,
@@ -5985,7 +6236,7 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
         )
         .expect("write siblings tsv");
 
-        let corpus = corpus_totals_json(l1_cases, 0, 100.0);
+        let corpus = dsr_test_corpus(root, l1_cases);
         fs::write(
             l1_dir.join("compatibility_corpus_results.json"),
             serde_json::to_string(&corpus).expect("serialize corpus"),
@@ -6212,12 +6463,21 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
         // 1. Positive signed /dsr release linkage (L1 >= 1000 GREEN + L2 GREEN).
         let ok = evaluate_release_policy_linkage_with_options(tmp.path(), &base_opts)
             .expect("positive /dsr linkage");
-        assert_eq!(ok.verdict, OracleColor::Green, "{:?}", ok.blocking_findings);
+        if cfg!(unix) {
+            assert_eq!(ok.verdict, OracleColor::Green, "{:?}", ok.blocking_findings);
+        } else {
+            assert_eq!(ok.verdict, OracleColor::Red);
+            assert!(
+                ok.blocking_findings
+                    .iter()
+                    .any(|s| s.contains("corpus capture is unavailable"))
+            );
+        }
         assert_eq!(ok.source, DSR_RELEASE_LINKAGE_SOURCE);
-        assert!(ok.ci_outputs_accessible);
         let dsr_meta = ok.dsr_linkage.as_ref().expect("dsr linkage metadata");
-        assert!(dsr_meta.consumption_authenticated);
-        assert!(dsr_meta.qualifies_for_release);
+        assert_eq!(ok.ci_outputs_accessible, cfg!(unix));
+        assert_eq!(dsr_meta.consumption_authenticated, cfg!(unix));
+        assert_eq!(dsr_meta.qualifies_for_release, cfg!(unix));
         assert_eq!(dsr_meta.run_id, "dsr-20261213-r62");
         assert_eq!(dsr_meta.attempt, 1);
 
@@ -6320,6 +6580,31 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
             .expect("unconsumed");
         assert_eq!(res.verdict, OracleColor::Red);
         assert!(!res.dsr_linkage.unwrap().consumption_authenticated);
+
+        // A signed receipt cannot cover changed source bytes, even if the
+        // inventory and all declared digests are unchanged.
+        fs::write(
+            tmp.path().join(RELEASE_CORPUS_ROOT).join("fs/case-0.js"),
+            "throw 1",
+        )
+        .unwrap();
+        let stale = evaluate_release_policy_linkage_with_options(tmp.path(), &base_opts)
+            .expect("stale signed measurements");
+        assert_eq!(stale.verdict, OracleColor::Red);
+        assert!(!stale.dsr_linkage.unwrap().qualifies_for_release);
+        let mut direct = base_opts.clone();
+        direct.release_mode = false;
+        let direct = evaluate_release_policy_linkage_with_options(tmp.path(), &direct)
+            .expect("direct receipt linkage");
+        assert!(!direct.dsr_linkage.unwrap().qualifies_for_release);
+        if cfg!(unix) {
+            assert!(
+                stale
+                    .blocking_findings
+                    .iter()
+                    .any(|s| s.contains("corpus_version"))
+            );
+        }
 
         // 8. Authenticated consumption on a measured RED L2 oracle:
         //    consumption_authenticated=true, qualifies_for_release=false, verdict=RED.
