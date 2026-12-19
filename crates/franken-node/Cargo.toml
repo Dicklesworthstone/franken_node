@@ -124,6 +124,7 @@ external-commands = ["dep:which", "dep:ctrlc"]
 compression = ["dep:flate2"]
 cbor-serialization = ["dep:ciborium"]
 engine = ["dep:frankenengine-engine", "dep:frankenengine-extension-host"]
+host-allocator = ["dep:mimalloc"]
 blake3 = ["dep:blake3"]
 # bd-98xo5.12.1: opt-in profiling feature pulling in the hdrhistogram
 # dependency for per-hot-path latency histograms. Production builds
@@ -136,9 +137,9 @@ profiling = ["dep:hdrhistogram"]
 # HTTP substrate (fastapi_rust on the asupersync runtime) serving the durable
 # fleet store; clients reach it through the `http-client` transport.
 fleet-control-plane-server = ["http-client", "dep:fastapi_rust", "dep:asupersync"]
-# Default stays limited to features needed for a usable node binary.
+# Preserve the host CLI allocator by default. A minimal build uses Rust's default.
 # Heavy product surfaces and optional export formats require explicit opt-in.
-default = ["engine", "http-client", "external-commands", "fleet-control-plane-server", "asupersync-transport"]
+default = ["engine", "http-client", "external-commands", "fleet-control-plane-server", "asupersync-transport", "host-allocator"]
 
 [dependencies]
 anyhow.workspace = true
@@ -203,10 +204,9 @@ tree-sitter-typescript = "=0.23.2"
 blake3 = { version = "1.5", optional = true }
 lazy_static = "1.5.0"
 loom = { version = "0.7", optional = true }
-# Already resolved in Cargo.lock via frankenengine-engine; match frankenctl's
-# global allocator to reduce glibc ptmalloc2 allocation/free overhead across
-# JS object, parser, and fsqlite hot paths.
-mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
+# The pinned engine also depends on mimalloc. Only the CLI's direct dependency
+# and choice of global allocator are controlled here.
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"], optional = true }
 # bd-reality-20260820-w0fc6.3: promoted from [dev-dependencies] to the live
 # persistence path — the durable fleet transport opens this crate directly.
 #
@@ -469,6 +469,10 @@ path = "tests/remote_cap_revocation_durability.rs"
 [[test]]
 name = "trust_zone_cross_zone_isolation"
 path = "tests/trust_zone_cross_zone_isolation.rs"
+
+[[test]]
+name = "strict_plus_isolation"
+path = "../../tests/integration/strict_plus_isolation.rs"
 
 # bd-kpjrz: this harness carries 9 `#[test]` fns over the public
 # `control_plane::control_epoch` surface — including MAC verification of a

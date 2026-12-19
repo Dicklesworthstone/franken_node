@@ -80,6 +80,7 @@ def test_opt_in_feature_gated():
     assert g.opt_in_feature_gated(['cfg(feature = "engine")']) is False
     assert g.opt_in_feature_gated(['cfg(feature = "fleet-control-plane-server")']) is False
     assert g.opt_in_feature_gated(['cfg(feature = "asupersync-transport")']) is False
+    assert g.opt_in_feature_gated(['cfg(feature = "host-allocator")']) is False
     assert g.opt_in_feature_gated(['cfg(not(test))']) is False
     assert g.opt_in_feature_gated(['derive(Debug)']) is False
     assert g.opt_in_feature_gated([]) is False

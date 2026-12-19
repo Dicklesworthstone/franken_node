@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(any(not(test), franken_node_inline_tests))]
 
+#[cfg(feature = "host-allocator")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

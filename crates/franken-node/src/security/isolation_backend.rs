@@ -10,11 +10,14 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
+#[cfg(all(unix, feature = "external-commands"))]
 use std::process::Stdio;
+#[cfg(all(unix, feature = "external-commands"))]
 use std::time::{Duration, Instant};
+#[cfg(all(unix, feature = "external-commands"))]
 use std::{process::Command, thread};
 
-#[cfg(feature = "external-commands")]
+#[cfg(all(unix, feature = "external-commands"))]
 use which::which;
 
 use super::sandbox_policy_compiler::{
@@ -275,11 +278,13 @@ fn validate_process_spawn_bubblewrap(path: &Path) -> Result<String, ProcessSpawn
     validate_process_spawn_bubblewrap_with_expected_owner(path, 0)
 }
 
-#[cfg(all(target_os = "linux", feature = "external-commands"))]
-fn validate_process_spawn_bubblewrap_with_expected_owner(
+/// Host isolation commands must be executable through a canonical path whose
+/// entire directory chain is controlled by the expected system account.
+#[cfg(all(unix, feature = "external-commands"))]
+fn validate_isolation_executable(
     path: &Path,
     expected_owner_uid: u32,
-) -> Result<String, ProcessSpawnContainmentError> {
+) -> Result<(), ProcessSpawnContainmentError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     if !path.is_absolute() {
@@ -340,7 +345,7 @@ fn validate_process_spawn_bubblewrap_with_expected_owner(
     if mode & 0o6000 != 0 {
         return Err(ProcessSpawnContainmentError::InsecureBinary {
             path: path.to_path_buf(),
-            reason: "setuid/setgid Bubblewrap binaries are not accepted".to_string(),
+            reason: "setuid/setgid isolation binaries are not accepted".to_string(),
         });
     }
     for ancestor in path.ancestors().skip(1) {
@@ -365,6 +370,15 @@ fn validate_process_spawn_bubblewrap_with_expected_owner(
         }
     }
 
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "external-commands"))]
+fn validate_process_spawn_bubblewrap_with_expected_owner(
+    path: &Path,
+    expected_owner_uid: u32,
+) -> Result<String, ProcessSpawnContainmentError> {
+    validate_isolation_executable(path, expected_owner_uid)?;
     let mut binary = std::fs::File::open(path).map_err(|error| {
         ProcessSpawnContainmentError::InsecureBinary {
             path: path.to_path_buf(),
@@ -389,12 +403,27 @@ fn validate_process_spawn_bubblewrap_with_expected_owner(
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Check the host executable at command construction, even when an earlier
+/// readiness check has already hashed it. Probes must not inherit project
+/// settings or resolve helper programs in the caller's working directory.
+#[cfg(all(unix, feature = "external-commands"))]
+fn isolation_probe_command(executable: &Path) -> Result<Command, ProcessSpawnContainmentError> {
+    validate_isolation_executable(executable, 0)?;
+    let mut command = Command::new(executable);
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir("/")
+        .stdin(Stdio::null());
+    Ok(command)
+}
+
 #[cfg(all(target_os = "linux", feature = "external-commands"))]
 fn run_process_spawn_bubblewrap_probe(path: &Path) -> Result<(), ProcessSpawnContainmentError> {
     let sentinel = format!(
         "test \"$$\" -le 4 && test \"$(readlink /proc/self/ns/pid)\" = \"$(readlink /proc/1/ns/pid)\" && printf %s '{PROCESS_SPAWN_BWRAP_PROBE_MARKER}'"
     );
-    let mut child = Command::new(path)
+    let mut child = isolation_probe_command(path)?
         .args([
             "--die-with-parent",
             "--unshare-user",
@@ -419,7 +448,6 @@ fn run_process_spawn_bubblewrap_probe(path: &Path) -> Result<(), ProcessSpawnCon
             "-c",
             &sentinel,
         ])
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -670,26 +698,21 @@ pub struct PlatformCapabilities {
 
 /// Probe for OCI-compliant container runtimes (docker, podman, or nerdctl).
 ///
-/// Checks common OCI runtime executables via PATH lookup. Returns `false`
-/// (fail-closed) if no runtime is found or if all probes fail.
+/// PATH supplies candidates only. Refuse any candidate outside a trusted
+/// directory chain before asking the runtime for its version.
+#[cfg(all(unix, feature = "external-commands"))]
 fn probe_oci_runtime() -> bool {
     const OCI_RUNTIME_PROBE_TIMEOUT: Duration = crate::config::timeouts::OCI_RUNTIME_PROBE_TIMEOUT;
 
     fn probe_runtime(runtime: &str, timeout: Duration) -> bool {
-        // SECURITY: Use absolute path to prevent PATH injection attacks (bd-2kura)
-        // Validate runtime binary exists and get its absolute path before execution
-        #[cfg(feature = "external-commands")]
-        let runtime_path = match which(runtime) {
-            Ok(path) => path,
-            Err(_) => return false, // Fail-closed if runtime not found or not in secure PATH
+        let Ok(runtime_path) = which(runtime) else {
+            return false;
         };
-
-        #[cfg(not(feature = "external-commands"))]
-        let runtime_path = runtime; // Fallback to original behavior when feature disabled
-
-        let mut child = match Command::new(runtime_path)
+        let Ok(mut command) = isolation_probe_command(&runtime_path) else {
+            return false;
+        };
+        let mut child = match command
             .arg("--version")
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -728,7 +751,9 @@ fn probe_oci_runtime() -> bool {
 }
 
 impl PlatformCapabilities {
-    /// Probe the current platform for isolation capabilities.
+    /// Probe the current platform for isolation capabilities. Automatic OCI
+    /// discovery requires Unix ownership checks and the external-commands
+    /// feature. Other hosts can supply capabilities directly to `select_backend`.
     pub fn probe() -> Self {
         Self {
             os: std::env::consts::OS.to_string(),
@@ -738,7 +763,10 @@ impl PlatformCapabilities {
             has_namespaces: cfg!(target_os = "linux"),
             has_cgroups: cfg!(target_os = "linux"),
             has_macos_sandbox: cfg!(target_os = "macos"),
+            #[cfg(all(unix, feature = "external-commands"))]
             has_oci_runtime: probe_oci_runtime(),
+            #[cfg(not(all(unix, feature = "external-commands")))]
+            has_oci_runtime: false,
         }
     }
 
@@ -991,6 +1019,38 @@ mod tests {
     use super::*;
     use crate::security::sandbox_policy_compiler::CapabilityGrant;
     use std::cell::Cell;
+
+    #[cfg(all(target_os = "linux", feature = "external-commands"))]
+    #[test]
+    fn host_probe_commands_require_system_paths_and_a_fixed_environment() {
+        use std::ffi::OsStr;
+
+        assert!(matches!(
+            isolation_probe_command(Path::new("docker")),
+            Err(ProcessSpawnContainmentError::InsecureBinary { .. })
+        ));
+        let command = isolation_probe_command(Path::new("/usr/bin/true")).unwrap();
+        assert_eq!(command.get_current_dir(), Some(Path::new("/")));
+        assert_eq!(
+            command.get_envs().collect::<Vec<_>>(),
+            vec![(OsStr::new("PATH"), Some(OsStr::new("/usr/bin:/bin")))]
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "external-commands")))]
+    #[test]
+    fn disabled_commands_refuse_even_explicit_containment_paths() {
+        let configured = Some(Path::new("/usr/bin/bwrap"));
+        for result in [
+            probe_process_spawn_containment(configured),
+            verify_active_process_spawn_containment(configured),
+        ] {
+            assert_eq!(
+                result,
+                Err(ProcessSpawnContainmentError::ExternalCommandsDisabled)
+            );
+        }
+    }
 
     fn linux_kvm_caps() -> PlatformCapabilities {
         PlatformCapabilities::from_values("linux", "x86_64", true, true, true, true, false, true)

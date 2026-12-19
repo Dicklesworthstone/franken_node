@@ -57,7 +57,7 @@ SCHEMA = "franken-node/reachability-census/v1"
 
 # The features enabled in the default build (crates/franken-node/Cargo.toml
 # `default = ["engine", "http-client", "external-commands",
-#             "fleet-control-plane-server", "asupersync-transport"]`).
+#             "fleet-control-plane-server", "asupersync-transport", "host-allocator"]`).
 # A module gated by ANY other feature is opt-in -> exempt (deliberately not in
 # the default binary).
 DEFAULT_FEATURES = {
@@ -66,6 +66,7 @@ DEFAULT_FEATURES = {
     "external-commands",
     "fleet-control-plane-server",
     "asupersync-transport",
+    "host-allocator",
 }
 
 # External module declarations only: `(pub) mod name;` (with optional visibility).

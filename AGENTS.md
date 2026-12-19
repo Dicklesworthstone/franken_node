@@ -163,6 +163,7 @@ Current crate features:
 | Feature | Default | Purpose |
 |---------|---------|---------|
 | `engine` | default: enabled | Links the sibling `frankenengine-engine` and `frankenengine-extension-host` crates. |
+| `host-allocator` | default: enabled | Selects `mimalloc` with `no_thp` as the CLI global allocator. The pinned engine also depends on `mimalloc` independently. |
 | `http-client` | default: enabled | Enables outbound HTTP client support via `ureq` and `url`. |
 | `external-commands` | default: enabled | Enables external command/process helpers via `which` and `ctrlc`. |
 | `fleet-control-plane-server` | default: enabled | `franken-node fleet serve`: the live HTTP fleet coordinator (fastapi_rust on the asupersync runtime) over the durable fleet store; implies `http-client`. |
@@ -350,7 +351,7 @@ CLI / config / profiles
 
 ### Feature Flags and Packaging Reality
 
-- `default` enables only `engine`, `http-client`, `external-commands`, `fleet-control-plane-server`, and `asupersync-transport`.
+- `default` enables only `engine`, `http-client`, `external-commands`, `fleet-control-plane-server`, `asupersync-transport`, and `host-allocator`.
 - `extended-surfaces` is a legacy umbrella over the current granular product features: `control-plane`, `policy-engine`, `remote-ops`, `admin-tools`, `verifier-tools`, and `advanced-features`.
 - `test-support` enables shared testing helpers by composing `control-plane` and `admin-tools`.
 - Deployment/profile defaults live in `packaging/profiles.toml`, which currently defines `local`, `dev`, and `enterprise` packaging metadata for packaging/release flows. The live runtime `--profile <name>` / `FRANKEN_NODE_PROFILE` path still selects `strict`, `balanced`, or `legacy-risky`.

@@ -198,6 +198,7 @@ FrankenNode uses granular feature flags for compile-time optimization and option
 - **`external-commands`** - External process execution (default: enabled)
 - **`fleet-control-plane-server`** - Live HTTP fleet coordinator over durable fleet state; enables `franken-node fleet serve` (default: enabled)
 - **`asupersync-transport`** - `Cx`-checkpointed `asupersync` control-lane transport for `franken-node fleet agent` with receipted degraded fallback (default: enabled)
+- **`host-allocator`** - Selects `mimalloc` with `no_thp` as the CLI global allocator. Enabled by default. The engine has its own dependency on `mimalloc`.
 
 ### Product Surface Features
 - **`extended-surfaces`** - Legacy umbrella for `control-plane`, `policy-engine`, `remote-ops`, `admin-tools`, `verifier-tools`, and `advanced-features`
@@ -313,7 +314,7 @@ Cargo-heavy work in this repo goes through `rch exec --` (do not wrap
 `rch exec -- env ... sh -c 'cargo ...'`).
 
 ```bash
-# Standard build (default features: engine, http-client, external-commands, fleet-control-plane-server, asupersync-transport)
+# Standard build (default features: engine, http-client, external-commands, fleet-control-plane-server, asupersync-transport, host-allocator)
 rch exec -- cargo build
 
 # Full-featured build

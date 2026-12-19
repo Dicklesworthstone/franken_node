@@ -2323,6 +2323,7 @@ additional product surfaces opt in explicitly.
 | Feature | Default | Purpose |
 |---|---|---|
 | `engine` | ✅ | Links the sibling `frankenengine-engine` and `frankenengine-extension-host` crates. |
+| `host-allocator` | ✅ | Selects `mimalloc` with `no_thp` as the CLI global allocator. |
 | `http-client` | ✅ | Outbound HTTP client support (`ureq`, `url`). |
 | `external-commands` | ✅ | External command/process helpers (`which`, `ctrlc`). |
 | `fleet-control-plane-server` | ✅ | Live `fleet serve` HTTP coordinator on fastapi_rust/asupersync over the durable fleet store; implies `http-client`. |
@@ -2345,9 +2346,22 @@ additional product surfaces opt in explicitly.
 # Enable everything except packaging extras
 cargo build --release -p frankenengine-node --features extended-surfaces
 
-# Build a minimal node binary with no product surfaces
+# Build the engine-enabled CLI with Rust's default allocator
 cargo build --release -p frankenengine-node --no-default-features --features engine
 ```
+
+With `--no-default-features` alone, the CLI drops its direct allocator
+dependency and omits the engine. Adding `engine` still brings in
+`mimalloc` through the pinned sibling. Add `host-allocator` to select
+it as the CLI's global allocator. Neither switch removes the JavaScript
+and TypeScript parsers or isolates host services.
+
+Automatic OCI runtime discovery in `PlatformCapabilities::probe` requires
+Unix and `external-commands`. The probe checks the executable and its
+parent directories for root ownership and safe permissions. It skips
+symlinks and runs `--version` with a clean environment. A host without
+automatic discovery can pass explicit capabilities to `select_backend`.
+Selection returns `IsolationError::BackendUnavailable` if none qualify.
 
 ---
 
