@@ -476,6 +476,118 @@ pub(crate) fn handle_runtime_command(command: RuntimeCommand) -> Result<()> {
     Ok(())
 }
 
+/// Both views use the same authenticated session. Never replay a fixture or
+/// accept a caller's JSON report as local evidence when a session is selected.
+#[cfg(feature = "engine")]
+fn observed_worker_report(session: &str) -> Result<serde_json::Value> {
+    use frankenengine_node::ops::native_session_inventory::export_local_native_session_forensics;
+
+    let export = export_local_native_session_forensics(session)?;
+    let verified = export.verification;
+    anyhow::ensure!(
+        frankenengine_node::security::constant_time::ct_eq(&verified.session_nonce, session),
+        "authenticated session differs from the requested worker"
+    );
+    let gaps = verified.worker_audit_gaps();
+    let worker = verified.worker_lifecycle;
+    let drain_ms = worker.and_then(|worker| {
+        let sent = worker.cancel_sent_ms?;
+        let reaped = worker.reaped_ms?;
+        (reaped != u32::MAX).then(|| reaped.saturating_sub(sent))
+    });
+    Ok(serde_json::json!({
+        "schema_version": "franken-node/runtime-worker-audit-cli/v1",
+        "source": "authenticated_native_session",
+        "input_source": "authenticated_native_session",
+        "evidence_class": "retained_supervisor_observations",
+        "live_state_backed": true,
+        "scope": "direct_native_worker_and_local_provider_calls",
+        "ok": gaps.is_empty(),
+        "incomplete_reasons": gaps,
+        "session_nonce": verified.session_nonce,
+        "admission_sha256": verified.admission_sha256,
+        "product_root_key_id": verified.product_root_key_id,
+        "inventory_projection": export.inventory_projection,
+        "admitted_at": verified.admitted_at,
+        "observed_at": verified.observed_at,
+        "outcome_kind": verified.outcome_kind,
+        "process_observation": verified.process_observation,
+        "worker_lifecycle": worker,
+        "cancel_to_reap_ms": drain_ms,
+        "containment_empty_observed": verified.containment_empty_observed,
+        "process_spawn_authority_granted": verified.process_spawn_authority_granted,
+        "effect_observation": verified.effect_observation,
+        "failed_effect_count": verified.failed_effect_count,
+        "provider_journal": verified.durable_journal,
+        "external_outcomes": "not_established",
+        "restart_window": null,
+        "restart_policy_verified": false,
+        "historical_completeness": verified.historical_completeness,
+        "quiescence_certified": verified.quiescence_certified,
+    }))
+}
+
+#[cfg(not(feature = "engine"))]
+fn observed_worker_report(_session: &str) -> Result<serde_json::Value> {
+    anyhow::bail!("retained native worker observations require the engine feature")
+}
+
+fn audit_observed_worker(
+    command: &str,
+    session: &str,
+    trace_id: &str,
+    evidence: &crate::cli::AuditEvidenceArgs,
+    json: bool,
+) -> Result<()> {
+    let mut report = match observed_worker_report(session) {
+        Ok(report) => report,
+        Err(error) => {
+            crate::emit_audit_diagnostic(
+                evidence,
+                &serde_json::json!({
+                    "command": command,
+                    "ok": false,
+                    "source": "none",
+                    "input_source": "native_session",
+                    "evidence_class": "refusal",
+                    "live_state_backed": false,
+                }),
+            )?;
+            return Err(error.context("cannot authenticate the requested native session"));
+        }
+    };
+    report["command"] = command.into();
+    report["trace_id"] = trace_id.into();
+    crate::emit_audit_diagnostic(evidence, &report)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "{command} session={session} direct worker only, ok={} outcome={} pid={} reap_ms={} cancel_to_reap_ms={}",
+            report["ok"],
+            report["outcome_kind"].as_str().unwrap_or("unknown"),
+            report["worker_lifecycle"]["worker_pid"],
+            report["worker_lifecycle"]["reaped_ms"],
+            report["cancel_to_reap_ms"],
+        );
+        println!(
+            "Provider calls admitted={} returned={} unresolved={} gaps={}",
+            report["provider_journal"]["admitted_provider_calls"],
+            report["provider_journal"]["returned_provider_calls"],
+            report["provider_journal"]["indeterminate_provider_calls"],
+            report["incomplete_reasons"],
+        );
+        println!("External outcomes, restart policy and whole-tree quiescence remain unverified.");
+    }
+    if report["ok"] != true {
+        if json {
+            fail_closed_after_json();
+        }
+        anyhow::bail!("native worker observation is incomplete");
+    }
+    Ok(())
+}
+
 pub(crate) fn handle_runtime_supervision_audit(args: &RuntimeSupervisionAuditArgs) -> Result<()> {
     use connector::capability_guard::{
         CapabilityGuard, CapabilityProfile, RiskLevel as CapRiskLevel,
@@ -492,6 +604,15 @@ pub(crate) fn handle_runtime_supervision_audit(args: &RuntimeSupervisionAuditArg
     };
     use runtime::obligation_channel::{ObligationChannel, ObligationLedger, ObligationStatus};
 
+    if let Some(session) = &args.session {
+        return audit_observed_worker(
+            "runtime.supervision-audit",
+            session,
+            &args.trace_id,
+            &args.evidence,
+            args.json,
+        );
+    }
     let source = crate::audit_input_source(&args.evidence, "runtime.supervision-audit", None)?;
     let strategy = match args.strategy.trim() {
         "one-for-one" | "one_for_one" => SupervisionStrategy::OneForOne,
@@ -926,6 +1047,15 @@ pub(crate) fn handle_runtime_region_quiescence_audit(
     };
     use runtime::region_tree::{RegionId, RegionState, RegionTree, TaskId};
 
+    if let Some(session) = &args.session {
+        return audit_observed_worker(
+            "runtime.region-quiescence-audit",
+            session,
+            &args.trace_id,
+            &args.evidence,
+            args.json,
+        );
+    }
     let source =
         crate::audit_input_source(&args.evidence, "runtime.region-quiescence-audit", None)?;
     anyhow::ensure!(args.drain_budget_ms > 0, "--drain-budget-ms must be > 0");

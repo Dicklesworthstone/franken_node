@@ -704,13 +704,21 @@ impl NativeSessionOutcomeReceipt {
     ) -> Result<()> {
         let admission = encoded.admission;
         let expected_schema = if let Some(worker) = self.worker_lifecycle {
+            let terminal_matches = match &self.outcome.effects {
+                NativeSessionEffectObservation::Interrupted { evidence } => {
+                    worker.matches_interruption(&evidence.terminal_state)
+                }
+                _ if self.outcome.kind == NativeSessionOutcomeKind::SupervisionIncomplete => true,
+                _ => worker.matches_final_response(
+                    self.outcome.kind == NativeSessionOutcomeKind::ControlStopped,
+                ),
+            };
             if !worker.is_consistent()
+                || !terminal_matches
                 || self.outcome.process == NativeSessionProcessObservation::NotSpawned
                 || worker.reaped_ms.is_some()
                     != (self.outcome.process == NativeSessionProcessObservation::WorkerReaped)
                 || worker.containment_empty_ms.is_some() != self.outcome.containment_empty_observed
-                || (self.outcome.kind == NativeSessionOutcomeKind::ControlStopped
-                    && worker.control_observed_ms.is_none())
             {
                 bail!("native-session worker lifecycle contradicts its outcome");
             }
@@ -4543,6 +4551,7 @@ impl NativeSessionInventoryGuard {
                 supervisor_pid: std::process::id(),
                 worker_pid,
                 control_observed_ms: None,
+                reaped_before_control: false,
                 deadline_observed_ms: None,
                 cancel_sent_ms: None,
                 forced_cleanup_requested_ms: None,
@@ -4561,8 +4570,14 @@ impl NativeSessionInventoryGuard {
         }
     }
 
-    pub(crate) fn observe_control(&mut self) {
-        self.observe_worker(|worker, ms| worker.control_observed_ms = Some(ms));
+    pub(crate) fn observe_control(&mut self, already_reaped: bool) {
+        self.observe_worker(|worker, ms| {
+            worker.control_observed_ms = Some(ms);
+            worker.reaped_before_control = already_reaped;
+            if already_reaped {
+                worker.reaped_ms = Some(ms);
+            }
+        });
     }
 
     pub(crate) fn observe_deadline(&mut self) {
@@ -4583,7 +4598,9 @@ impl NativeSessionInventoryGuard {
 
     pub(crate) fn worker_reaped(&mut self) {
         self.process = NativeSessionProcessObservation::WorkerReaped;
-        self.observe_worker(|worker, ms| worker.reaped_ms = Some(ms));
+        self.observe_worker(|worker, ms| {
+            worker.reaped_ms.get_or_insert(ms);
+        });
     }
 
     pub(crate) fn containment_empty(&mut self) {
@@ -15242,8 +15259,9 @@ mod tests {
             hex::encode(Sha256::digest(message.as_bytes()))
         );
         let mut guard = NativeSessionInventoryGuard::admit(&root, admission.clone(), 0).unwrap();
-        guard.worker_started();
+        guard.observe_spawn(u32::MAX);
         guard.worker_reaped();
+        guard.observe_reconciled_provider_calls(wal.len());
         guard
             .finish_panicked(NativeSessionEffectObservation::Unknown, evidence)
             .unwrap();
@@ -15253,6 +15271,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(bounded_json(&receipt, MAX_OUTCOME_RECEIPT_BYTES).is_ok());
+        assert_eq!(receipt.schema_version, WORKER_OUTCOME_RECEIPT_SCHEMA);
+        assert_eq!(
+            receipt.worker_lifecycle.unwrap().reconciled_provider_calls,
+            Some(wal.len())
+        );
         assert_eq!(receipt.outcome.panic_evidence.unwrap().host_effect_wal, wal);
     }
 

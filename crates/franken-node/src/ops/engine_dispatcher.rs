@@ -15415,7 +15415,7 @@ impl EngineDispatcher {
                     // bounded cooperative drain; a hard deadline never waits.
                     let mut observed_control_exit = None;
                     if control_trigger.is_some() {
-                        session_inventory.observe_control();
+                        session_inventory.observe_control(worker_already_exited);
                         if worker_already_exited {
                             // Child caches a reaped status; this never signals a
                             // numeric PID that could now identify another task.

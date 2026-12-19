@@ -318,6 +318,193 @@ fn frozen_source_retention_refuses_tamper_and_pin_drift_before_guest_entry() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn runtime_audits_share_one_signed_worker_and_reject_a_torn_provider_tail() {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Write as _;
+
+    let state_home = tempfile::tempdir().unwrap();
+    let (project, run) = run_app_with_policy_and_env(
+        "require('fs').writeFileSync('worker.marker', 'completed');\n",
+        "legacy-risky",
+        &["--frozen-modules", "--json"],
+        &[("XDG_STATE_HOME", state_home.path().to_str().unwrap())],
+    );
+    assert_eq!(run.exit_code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        std::fs::read(project.path().join("worker.marker")).unwrap(),
+        b"completed"
+    );
+    let run: Value = serde_json::from_str(&run.stdout).unwrap();
+    let dispatch = &run["dispatch"];
+    let nonce = dispatch["runtime_evidence_identity_capture"]["session_nonce"]
+        .as_str()
+        .unwrap();
+    let audit = |name: &str, extra: &[&str]| {
+        Command::new(franken_node_bin())
+            .args(["runtime", name, "--session", nonce])
+            .args(extra)
+            .env("XDG_STATE_HOME", state_home.path())
+            .current_dir(project.path())
+            .output()
+            .expect("audit the retained worker in a fresh process")
+    };
+    let views = ["supervision-audit", "region-quiescence-audit"];
+    let mut lifecycle = None;
+    for view in views {
+        let output = audit(view, &["--json", "--structured-logs-jsonl"]);
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let log: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(report["command"], format!("runtime.{view}"));
+        assert_eq!(report["source"], "authenticated_native_session");
+        assert_eq!(report["session_nonce"], nonce);
+        assert_eq!(log["session_nonce"], nonce);
+        assert_eq!(log["evidence_class"], "retained_supervisor_observations");
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["outcome_kind"], "completed");
+        assert_eq!(report["external_outcomes"], "not_established");
+        assert_eq!(report["restart_policy_verified"], false);
+        assert_eq!(report["quiescence_certified"], false);
+        assert_eq!(report["historical_completeness"], false);
+        let worker = &report["worker_lifecycle"];
+        assert!(worker["worker_pid"].as_u64().unwrap() > 0);
+        assert!(
+            worker["reaped_ms"].as_u64().unwrap()
+                <= worker["outcome_observed_ms"].as_u64().unwrap()
+        );
+        assert!(worker["cancel_sent_ms"].is_null());
+        assert!(worker["reconciled_provider_calls"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            worker["reconciled_provider_calls"],
+            report["provider_journal"]["returned_provider_calls"]
+        );
+        if let Some(first) = lifecycle.replace(worker.clone()) {
+            assert_eq!(first, *worker);
+        }
+        let human = audit(view, &[]);
+        assert!(human.status.success());
+        let text = String::from_utf8(human.stdout).unwrap();
+        assert!(text.contains(nonce) && text.contains("direct worker only"));
+    }
+
+    let root = std::path::Path::new(
+        dispatch["runtime_evidence_identity_capture_path"]
+            .as_str()
+            .unwrap(),
+    )
+    .parent()
+    .unwrap()
+    .parent()
+    .unwrap();
+    assert!(root.starts_with(state_home.path()));
+    let journal = root.join("session-effect-journals").join(format!(
+        "{}.jsonl",
+        hex::encode(Sha256::digest(nonce.as_bytes()))
+    ));
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(journal)
+        .unwrap()
+        .write_all(b"{")
+        .unwrap();
+    for view in views {
+        let output = audit(view, &["--json", "--structured-logs-jsonl"]);
+        assert!(!output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let log: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(
+            report["incomplete_reasons"],
+            serde_json::json!(["partial_provider_record"])
+        );
+        assert_eq!(log["incomplete_reasons"], report["incomplete_reasons"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_audits_refuse_another_signed_outcome_and_a_synthetic_success() {
+    use sha2::{Digest as _, Sha256};
+
+    let state = tempfile::tempdir().unwrap();
+    let run = || {
+        let (project, output) = run_app_with_policy_and_env(
+            "require('fs').writeFileSync('worker.marker', 'completed');\n",
+            "legacy-risky",
+            &["--json"],
+            &[("XDG_STATE_HOME", state.path().to_str().unwrap())],
+        );
+        assert_eq!(output.exit_code, Some(0), "{}", output.stderr);
+        let report: Value = serde_json::from_str(&output.stdout).unwrap();
+        let dispatch = &report["dispatch"];
+        let nonce = dispatch["runtime_evidence_identity_capture"]["session_nonce"]
+            .as_str()
+            .unwrap();
+        let path = std::path::Path::new(
+            dispatch["runtime_evidence_identity_capture_path"]
+                .as_str()
+                .unwrap(),
+        )
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("session-outcomes")
+        .join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(nonce.as_bytes()))
+        ));
+        assert!(path.starts_with(state.path()) && path.is_file());
+        (project, nonce.to_owned(), path)
+    };
+    let (project, nonce, receipt) = run();
+    let (_other_project, other_nonce, other_receipt) = run();
+    assert_ne!(nonce, other_nonce);
+    assert_eq!(receipt.parent(), other_receipt.parent());
+    let views = ["supervision-audit", "region-quiescence-audit"];
+    let audit = |view: &str, args: &[&str]| {
+        Command::new(franken_node_bin())
+            .args(["runtime", view, "--json"])
+            .args(args)
+            .env("XDG_STATE_HOME", state.path())
+            .current_dir(project.path())
+            .output()
+            .unwrap()
+    };
+    for session in [&nonce, &other_nonce] {
+        let output = audit(views[0], &["--session", session]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    std::fs::rename(&receipt, receipt.with_extension("original")).unwrap();
+    std::fs::copy(other_receipt, &receipt).unwrap();
+    for view in views {
+        let different = audit(view, &["--session", &nonce]);
+        assert!(!different.status.success());
+        let refusal: Value = serde_json::from_slice(&different.stdout).unwrap();
+        assert_eq!(refusal["ok"], false);
+        assert!(refusal["error"].as_str().unwrap().contains("not bound"));
+    }
+    for view in views {
+        let fixture = audit(view, &["--self-test-fixture"]);
+        assert!(fixture.status.success(), "{fixture:?}");
+        let report: Value = serde_json::from_slice(&fixture.stdout).unwrap();
+        assert_eq!(report["source"], "synthetic_self_test_fixture");
+        std::fs::write(&receipt, fixture.stdout).unwrap();
+        let synthetic = audit(view, &["--session", &nonce]);
+        assert!(!synthetic.status.success());
+        let refusal: Value = serde_json::from_slice(&synthetic.stdout).unwrap();
+        assert_eq!(refusal["ok"], false);
+        assert!(
+            refusal["error"]
+                .as_str()
+                .unwrap()
+                .contains("decode retained")
+        );
+    }
+}
+
 /// Recover a real signed native run after losing its mutable projection. The
 /// offline verifier keeps the root captured before the fault; recovery must
 /// preserve every original evidence byte and must not repair local state.
@@ -1591,6 +1778,31 @@ fn assert_native_interruption_retains_admitted_http_io(fault: NativeInterruption
             "franken-node/native-session-forensics/v3"
         );
         assert_eq!(report["verification"]["outcome_kind"], "pending");
+        for view in ["supervision-audit", "region-quiescence-audit"] {
+            let (output, audit) = run_workspace_json(
+                export_directory.path(),
+                &[
+                    "runtime",
+                    view,
+                    "--session",
+                    &admission.session_nonce,
+                    "--json",
+                ],
+            );
+            assert_ne!(output.exit_code, Some(0));
+            assert_eq!(audit["outcome_kind"], "pending");
+            assert_eq!(audit["ok"], false);
+            assert_eq!(audit["external_outcomes"], "not_established");
+            assert_eq!(audit["provider_journal"]["indeterminate_provider_calls"], 1);
+            let gaps = audit["incomplete_reasons"].as_array().unwrap();
+            for gap in [
+                "missing_signed_outcome",
+                "worker_reap_unproven",
+                "outstanding_provider_calls",
+            ] {
+                assert!(gaps.iter().any(|reason| reason == gap), "{audit}");
+            }
+        }
         let exported_path = export_directory.path().join("parent-loss.fnforensics.json");
         let bytes = std::fs::read(&exported_path).expect("read parent-loss forensic artifact");
         let verified = frankenengine_verifier_sdk::native_session::verify_native_session_forensics(
@@ -2894,6 +3106,49 @@ mod live_native_containment {
                 .expect("the stopped attempt remains in the durable population");
             assert_eq!(retained["outcome"]["process"], "worker_reaped");
             assert_eq!(retained["outcome"]["containment_empty_observed"], false);
+            for view in ["supervision-audit", "region-quiescence-audit"] {
+                let output = command(project.path(), state_home)
+                    .args([
+                        "runtime",
+                        view,
+                        "--session",
+                        evidence["session_nonce"].as_str().unwrap(),
+                        "--json",
+                    ])
+                    .output()
+                    .expect("audit the stopped native invocation");
+                assert!(
+                    !output.status.success(),
+                    "{view} certified an unresolved call"
+                );
+                let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["ok"], false);
+                assert_eq!(report["outcome_kind"], retained["outcome"]["kind"]);
+                assert_eq!(report["external_outcomes"], "not_established");
+                assert_eq!(report["quiescence_certified"], false);
+                let worker = &report["worker_lifecycle"];
+                assert_eq!(worker["supervisor_pid"], child.0.id());
+                assert_eq!(worker["worker_pid"], worker_pid);
+                let control = worker["control_observed_ms"].as_u64().unwrap();
+                let reaped = worker["reaped_ms"].as_u64().unwrap();
+                assert!(
+                    control <= reaped && reaped <= worker["outcome_observed_ms"].as_u64().unwrap()
+                );
+                if hard_stop {
+                    let force = worker["forced_cleanup_requested_ms"].as_u64().unwrap();
+                    assert!(control <= force && force <= reaped);
+                    assert_eq!(
+                        report["provider_journal"]["indeterminate_provider_calls"],
+                        1
+                    );
+                } else {
+                    let sent = worker["cancel_sent_ms"].as_u64().unwrap();
+                    assert!(control <= sent && sent <= reaped);
+                    assert_eq!(report["cancel_to_reap_ms"], reaped - sent);
+                    assert!(worker["forced_cleanup_requested_ms"].is_null());
+                    assert!(report["failed_effect_count"].as_u64().unwrap() >= 1);
+                }
+            }
             if hard_stop {
                 assert_eq!(retained["outcome"]["kind"], "interrupted");
                 assert_eq!(retained["outcome"]["effects"]["kind"], "interrupted");

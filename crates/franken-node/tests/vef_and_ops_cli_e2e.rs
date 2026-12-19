@@ -907,6 +907,51 @@ fn charter_substrates_sqlmodel_doctor_and_asupersync_fleet_agent_e2e() {
 }
 
 #[test]
+fn runtime_session_audits_refuse_fixtures_and_simulation_overrides() {
+    let dir = TempDir::new().unwrap();
+    for (view, knob) in [
+        ("supervision-audit", "--failures"),
+        ("region-quiescence-audit", "--elapsed-drain-ms"),
+    ] {
+        let out = cli(
+            dir.path(),
+            &[
+                "runtime",
+                view,
+                "--session",
+                "synthetic_self_test_fixture",
+                "--json",
+                "--structured-logs-jsonl",
+            ],
+        );
+        assert!(!out.status.success());
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let log: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(report["command"], format!("runtime.{view}"));
+        assert_eq!(report["ok"], false);
+        assert_eq!(log["evidence_class"], "refusal");
+        assert_eq!(log["live_state_backed"], false);
+        for extra in [&["--self-test-fixture"][..], &[knob, "1"][..]] {
+            let mut args = vec![
+                "runtime",
+                view,
+                "--session",
+                "019a7f53-c180-7001-8001-000000000002",
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            let out = cli(dir.path(), &args);
+            assert!(!out.status.success());
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                error.contains("--session") && error.contains(extra[0]),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn audit_commands_refuse_implicit_fixtures_and_report_the_missing_input() {
     let dir = TempDir::new().expect("tempdir");
     for (group, audit) in [

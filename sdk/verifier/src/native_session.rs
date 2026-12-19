@@ -198,6 +198,8 @@ pub struct NativeWorkerLifecycle {
     pub worker_pid: u32,
     #[serde(deserialize_with = "required_option")]
     pub control_observed_ms: Option<u32>,
+    /// The poll that detected a control change had already reaped the worker.
+    pub reaped_before_control: bool,
     #[serde(deserialize_with = "required_option")]
     pub deadline_observed_ms: Option<u32>,
     #[serde(deserialize_with = "required_option")]
@@ -225,6 +227,11 @@ impl NativeWorkerLifecycle {
             && self.supervisor_pid != 0
             && self.supervisor_pid != self.worker_pid
             && !(self.control_observed_ms.is_some() && self.deadline_observed_ms.is_some())
+            && (!self.reaped_before_control
+                || (self.control_observed_ms.is_some()
+                    && self.reaped_ms == self.control_observed_ms
+                    && self.cancel_sent_ms.is_none()
+                    && force.is_none()))
             && self.cancel_sent_ms.is_none_or(|sent| {
                 self.control_observed_ms.is_some_and(|start| start <= sent)
             })
@@ -243,6 +250,23 @@ impl NativeWorkerLifecycle {
                 .into_iter()
                 .flatten()
                 .all(|time| force.or(self.cancel_sent_ms).or(stop).is_none_or(|s| s <= time))
+    }
+
+    /// A final worker response can win a race with control, but it cannot
+    /// establish normal completion after a deadline or forced cleanup.
+    #[must_use]
+    pub fn matches_final_response(&self, control_stopped: bool) -> bool {
+        self.control_observed_ms.is_some() == control_stopped
+            && self.deadline_observed_ms.is_none()
+            && self.forced_cleanup_requested_ms.is_none()
+    }
+
+    /// Cross-check the separate interruption evidence against the poll result.
+    #[must_use]
+    pub fn matches_interruption(&self, terminal_state: &str) -> bool {
+        self.control_observed_ms.is_some() == terminal_state.starts_with("control_")
+            && self.deadline_observed_ms.is_some() == terminal_state.starts_with("timeout_")
+            && self.reconciled_provider_calls.is_none()
     }
 }
 
@@ -1276,6 +1300,28 @@ fn validate_outcome(
     Ok(())
 }
 
+fn validate_worker_observation(
+    worker: &NativeWorkerLifecycle,
+    outcome: &Outcome,
+) -> Result<(), NativeSessionForensicError> {
+    let terminal_matches = match &outcome.effects {
+        EffectObservation::Interrupted { evidence } => {
+            worker.matches_interruption(&evidence.terminal_state)
+        }
+        _ if outcome.kind == OutcomeKind::SupervisionIncomplete => true,
+        _ => worker.matches_final_response(outcome.kind == OutcomeKind::ControlStopped),
+    };
+    if !worker.is_consistent()
+        || !terminal_matches
+        || outcome.process == ProcessObservation::NotSpawned
+        || worker.reaped_ms.is_some() != (outcome.process == ProcessObservation::WorkerReaped)
+        || worker.containment_empty_ms.is_some() != outcome.containment_empty_observed
+    {
+        return Err(NativeSessionForensicError::ObservationInvalid);
+    }
+    Ok(())
+}
+
 fn validate_journal_outcome(
     journal: &[WalEntry],
     outcome: &Outcome,
@@ -1513,17 +1559,7 @@ pub fn inspect_native_session_forensics(
             .map_err(|_| NativeSessionForensicError::OutcomeSignatureInvalid)?;
         validate_outcome(&admission, &payload.outcome)?;
         if let Some(worker) = payload.worker_lifecycle {
-            if !worker.is_consistent()
-                || payload.outcome.process == ProcessObservation::NotSpawned
-                || worker.reaped_ms.is_some()
-                    != (payload.outcome.process == ProcessObservation::WorkerReaped)
-                || worker.containment_empty_ms.is_some()
-                    != payload.outcome.containment_empty_observed
-                || (payload.outcome.kind == OutcomeKind::ControlStopped
-                    && worker.control_observed_ms.is_none())
-            {
-                return Err(NativeSessionForensicError::ObservationInvalid);
-            }
+            validate_worker_observation(&worker, &payload.outcome)?;
             verified.worker_lifecycle = Some(worker);
         }
         if let Some(prefix) = &durable_journal {
@@ -2986,6 +3022,160 @@ mod tests {
         bundle.schema_version = NATIVE_SESSION_FORENSICS_V2_SCHEMA.into();
         bundle.journal_jsonl = Some(journal);
         (key, bundle)
+    }
+
+    #[test]
+    fn signed_worker_history_requires_ordered_events_and_the_full_provider_tail() {
+        let (key, mut bundle) = timeline_fixture(1);
+        let pending = verify_bundle(&bundle, &key).unwrap();
+        assert!(
+            pending
+                .worker_audit_gaps()
+                .contains(&"missing_signed_outcome")
+        );
+        let tail = bundle.journal_jsonl.clone().unwrap();
+        let binding = bundle.admission_receipt.admission_sha256.clone();
+        append_journal_event(
+            bundle.journal_jsonl.as_mut().unwrap(),
+            &key,
+            &binding,
+            json!({"kind":"provider_returned", "sequence":0}),
+        );
+        issue_outcome(
+            &mut bundle,
+            &key,
+            json!({
+                "observed_at":"2026-11-14T12:00:01Z", "kind":"control_stopped",
+                "process":"worker_reaped", "containment_empty_observed":false,
+                "effects":{"kind":"final_ledger_observed","effect_count":1,"allowed_count":1,
+                    "denied_count":0,"failed_count":0,"chain_head_hash":format!("sha256:{}", "b".repeat(64)),
+                    "ledger_sha256":"c".repeat(64)}
+            }),
+        );
+        let historical = verify_bundle(&bundle, &key).unwrap();
+        assert!(
+            historical
+                .worker_audit_gaps()
+                .contains(&"missing_worker_history")
+        );
+        let mut payload: Value =
+            serde_json::from_str(&bundle.outcome.as_ref().unwrap().payload_json).unwrap();
+        payload["schema_version"] = json!(WORKER_OUTCOME_RECEIPT_SCHEMA);
+        payload["worker_lifecycle"] = json!({
+            "supervisor_pid":31, "worker_pid":42, "control_observed_ms":10,
+            "reaped_before_control":false, "deadline_observed_ms":null, "cancel_sent_ms":12,
+            "forced_cleanup_requested_ms":null, "reaped_ms":17,
+            "containment_empty_ms":null, "outcome_observed_ms":20,
+            "reconciled_provider_calls":1
+        });
+        let signed = |value: &Value| {
+            let payload_json = value.to_string();
+            NativeSessionForensicOutcome {
+                signature_hex: sign(&key, OUTCOME_SIGNATURE_DOMAIN, &payload_json),
+                payload_json,
+            }
+        };
+        bundle.outcome = Some(signed(&payload));
+        let complete = verify_bundle(&bundle, &key).unwrap();
+        assert_eq!(complete.worker_lifecycle.unwrap().reaped_ms, Some(17));
+        assert!(complete.worker_audit_gaps().is_empty());
+        assert!(!complete.historical_completeness && !complete.quiescence_certified);
+
+        let mut race = payload.clone();
+        race["worker_lifecycle"]["reaped_before_control"] = json!(true);
+        race["worker_lifecycle"]["reaped_ms"] = json!(10);
+        race["worker_lifecycle"]["cancel_sent_ms"] = Value::Null;
+        let mut raced = bundle.clone();
+        raced.outcome = Some(signed(&race));
+        let observed = verify_bundle(&raced, &key).unwrap();
+        assert!(observed.worker_lifecycle.unwrap().reaped_before_control);
+        assert!(observed.worker_audit_gaps().is_empty());
+
+        let mut saturated = payload.clone();
+        saturated["worker_lifecycle"]["outcome_observed_ms"] = json!(u32::MAX);
+        let mut late = bundle.clone();
+        late.outcome = Some(signed(&saturated));
+        assert_eq!(
+            verify_bundle(&late, &key).unwrap().worker_audit_gaps(),
+            ["worker_clock_saturated"]
+        );
+        let mut missing = payload.clone();
+        missing["worker_lifecycle"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reaped_ms");
+        let mut incomplete = bundle.clone();
+        incomplete.outcome = Some(signed(&missing));
+        assert_eq!(
+            verify_bundle(&incomplete, &key).unwrap_err(),
+            NativeSessionForensicError::JsonInvalid
+        );
+
+        for (field, invalid) in [
+            ("supervisor_pid", json!(42)),
+            ("worker_pid", json!(0)),
+            ("reaped_before_control", json!(true)),
+            ("cancel_sent_ms", json!(8)),
+            ("deadline_observed_ms", json!(11)),
+            ("reaped_ms", Value::Null),
+            ("reaped_ms", json!(11)),
+            ("forced_cleanup_requested_ms", json!(18)),
+            ("forced_cleanup_requested_ms", json!(15)),
+            ("containment_empty_ms", json!(19)),
+            ("outcome_observed_ms", json!(16)),
+            ("reconciled_provider_calls", json!(1025)),
+        ] {
+            let mut changed = payload.clone();
+            changed["worker_lifecycle"][field] = invalid;
+            let mut bad = bundle.clone();
+            bad.outcome = Some(signed(&changed));
+            assert_eq!(
+                verify_bundle(&bad, &key).unwrap_err(),
+                NativeSessionForensicError::ObservationInvalid,
+                "{field}"
+            );
+        }
+        let mut bad = bundle.clone();
+        let mut contradiction = payload.clone();
+        contradiction["outcome"]["kind"] = json!("completed");
+        bad.outcome = Some(signed(&contradiction));
+        assert_eq!(
+            verify_bundle(&bad, &key).unwrap_err(),
+            NativeSessionForensicError::ObservationInvalid
+        );
+        let mut other = payload.clone();
+        other["session_nonce"] = json!("019a7f53-c180-7001-8001-000000000002");
+        bad.outcome = Some(signed(&other));
+        assert_eq!(
+            verify_bundle(&bad, &key).unwrap_err(),
+            NativeSessionForensicError::IdentityInvalid
+        );
+        let mut bad = bundle.clone();
+        let mut changed = payload.clone();
+        changed["worker_lifecycle"]["worker_pid"] = json!(43);
+        bad.outcome.as_mut().unwrap().payload_json = changed.to_string();
+        assert_eq!(
+            verify_bundle(&bad, &key).unwrap_err(),
+            NativeSessionForensicError::OutcomeSignatureInvalid
+        );
+
+        // Even a valid, newline-aligned prefix cannot satisfy the signed count.
+        for (journal, gap) in [
+            (tail, "outstanding_provider_calls"),
+            (
+                journal_header(&key, &binding),
+                "provider_history_length_mismatch",
+            ),
+            (
+                format!("{}{{", bundle.journal_jsonl.as_ref().unwrap()),
+                "partial_provider_record",
+            ),
+        ] {
+            let mut partial = bundle.clone();
+            partial.journal_jsonl = Some(journal);
+            let verified = verify_bundle(&partial, &key).unwrap();
+            assert!(verified.worker_audit_gaps().contains(&gap), "{gap}");
+        }
     }
 
     #[test]

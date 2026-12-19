@@ -1806,8 +1806,8 @@ revocation information.
 | `franken-node runtime lane status` | Emit the *local default* lane policy and an empty telemetry snapshot (not a running node). Flags: `--json` (failures `franken-node/runtime-error-cli/v1`). |
 | `franken-node runtime lane assign <task_class>` | Assign one task class through a fresh default lane scheduler; the assignment is not persisted to a live node. Flags: `--json` (failures `franken-node/runtime-error-cli/v1`). |
 | `franken-node runtime epoch` | Read the local coordinator's authenticated durable epoch using its configured operator token file, then optionally compare `--peer-epoch`. Requires a previously committed fleet epoch; an unsigned `seqlock.page` cannot establish authority. Supplying `--local-epoch` instead selects caller-integer simulation and makes no live-control claim. Flags: `--peer-epoch`, `--json` (failures `franken-node/runtime-error-cli/v1`). |
-| `franken-node runtime region-quiescence-audit` | Audit hierarchical execution-region quiescence, all-point cancellation injection, saga compensation, VOI diagnostic scheduling, admission budgets, perf budget guards, and durability violation halt bundles. Flags: `--drain-budget-ms`, `--elapsed-drain-ms`, `--voi-budget-units`, `--inject-durability-violation`, `--trace-id`, `--json`. |
-| `franken-node runtime supervision-audit` | Exercise and audit supervision restart budgets, three-phase task cancellation, two-phase obligation channels, VEF policy constraints, policy checkpoints, and subsystem capability narrowing. Flags: `--strategy`, `--max-restarts`, `--window-ms`, `--failures`, `--drain-timeout-ms`, `--subsystem`, `--policy-id`, `--trace-id`, `--json`. |
+| `franken-node runtime region-quiescence-audit` | Inspect direct worker cleanup with `--session <uuid>`. Exercise region closure with `--self-test-fixture` and optional `--drain-budget-ms`, `--elapsed-drain-ms`, `--voi-budget-units` or `--inject-durability-violation`. Both modes support `--trace-id`, `--structured-logs-jsonl` and `--json`. |
+| `franken-node runtime supervision-audit` | Inspect a direct worker with `--session <uuid>`. Exercise restart and cancellation policies with `--self-test-fixture` and optional `--strategy`, `--max-restarts`, `--window-ms`, `--failures`, `--drain-timeout-ms`, `--subsystem` or `--policy-id`. Both modes support `--trace-id`, `--structured-logs-jsonl` and `--json`. |
 | `franken-node safe-mode enter` | Enter safe mode and block new runs within this directory and its descendants using persisted unsigned JSON operator state (not Ed25519-signed). `--reason`, `--operator-id`, and `--trust-state-hash` are handler-required so `--json` failures emit `franken-node/safe-mode-cli/v1` instead of a human clap error. Reasons: `explicit-flag`, `environment-variable`, `config-field`, `trust-corruption`, `crash-loop`, `epoch-mismatch`. Flags: `--json`. |
 | `franken-node safe-mode status` | Inspect persisted unsigned JSON safe-mode state. Flags: `--json` (`franken-node/safe-mode-cli/v1`). |
 | `franken-node safe-mode exit` | Exit safe mode after explicit operator confirmation. `--operator-id` is handler-required so `--json` failures emit `franken-node/safe-mode-cli/v1` instead of a human clap error. Required: `--confirm`. `--trust-state-consistent`, `--no-unresolved-incidents`, and `--evidence-ledger-intact` are **operator attestations**, not independently verified checks. Flags: `--json`. |
@@ -2076,6 +2076,30 @@ precedence and failed reads stop the command. A project scan reports the
 archetype template separately from observed capabilities. Only the explicit
 kit self-test runs the sample activation, cohort, device registration and
 reference signature checks. A successful scan can still find migration blockers.
+
+For a native run, copy `dispatch.runtime_evidence_identity_capture.session_nonce`
+from the JSON report into `SESSION`. Both commands read the same retained
+admission, signed outcome and provider journal under the local product root.
+
+```bash
+franken-node runtime supervision-audit --session "$SESSION" --json
+franken-node runtime region-quiescence-audit --session "$SESSION" --json
+```
+
+In the `franken-node/runtime-worker-audit-cli/v1` report, `ok` covers the direct
+worker and its local provider calls only. Check `outcome_kind` separately for
+guest success. PIDs label the original supervisor and its direct child. Times
+are monotonic milliseconds since spawn. A sent cancellation does not prove
+acknowledgment, and a forced cleanup request does not prove termination.
+`reaped_before_control` identifies a control change observed after the child
+had already exited. External outcomes, sibling restart windows and whole-tree
+quiescence remain unverified even when local accounting succeeds.
+
+The commands exit nonzero for missing or inconsistent evidence, including a
+torn journal or a prefix shorter than the signed provider count. Use a verifier
+that understands v2 native outcome receipts. Older v1 receipts remain readable
+but lack worker history. Session mode never fills gaps with self-test events
+and rejects simulation flags. It requires the original retained evidence.
 
 `ops dgis-fixture-suite` reports separate sources for the fragility fixtures,
 the graph seed and the proof receipts. All results are offline. A file containing

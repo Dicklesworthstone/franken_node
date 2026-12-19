@@ -588,11 +588,11 @@ pub enum RuntimeCommand {
     /// Inspect the operator-authenticated durable epoch, or compare explicit epoch integers.
     Epoch(RuntimeEpochArgs),
 
-    /// Exercise and audit supervision restart budgets, three-phase task cancellation, two-phase obligation channels, VEF policy constraints, policy checkpoints, and subsystem capability narrowing.
+    /// Inspect one retained native worker or exercise restart and cancellation policies in a self-test.
     #[command(name = "supervision-audit")]
     SupervisionAudit(RuntimeSupervisionAuditArgs),
 
-    /// Audit hierarchical execution-region quiescence, all-point cancellation injection, saga compensation, VOI diagnostic scheduling, admission budgets, perf budget guards, and durability violation halt bundles.
+    /// Inspect one native worker's cleanup or exercise hierarchical region quiescence in a self-test.
     #[command(name = "region-quiescence-audit")]
     RegionQuiescenceAudit(RuntimeRegionQuiescenceAuditArgs),
 }
@@ -709,7 +709,7 @@ pub struct RuntimeSupervisionAuditArgs {
     #[arg(long, default_value = "trace-runtime-supervision-audit")]
     pub trace_id: String,
 
-    /// Emit `franken-node/runtime-supervision-audit-cli/v1` JSON.
+    /// Emit `franken-node/runtime-supervision-audit-cli/v1` for fixtures or `franken-node/runtime-worker-audit-cli/v1` for sessions.
     #[arg(long)]
     pub json: bool,
 }
@@ -746,7 +746,7 @@ pub struct RuntimeRegionQuiescenceAuditArgs {
     #[arg(long, default_value = "trace-region-quiescence-audit")]
     pub trace_id: String,
 
-    /// Emit `franken-node/runtime-region-quiescence-audit-cli/v1` JSON.
+    /// Emit `franken-node/runtime-region-quiescence-audit-cli/v1` for fixtures or `franken-node/runtime-worker-audit-cli/v1` for sessions.
     #[arg(long)]
     pub json: bool,
 }
