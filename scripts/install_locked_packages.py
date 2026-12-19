@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""Materialize a supported npm v3 lock offline for migration on a POSIX host.
+
+The lock is supplied by the operator. SRI verifies compressed bytes against
+that lock. No package manager, registry, build tool or guest script is invoked.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+from contextlib import contextmanager
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import sys
+import tarfile
+import tempfile
+import time
+import zlib
+
+if __package__:
+    from . import dependency_inventory as inventory
+else:
+    import dependency_inventory as inventory
+
+
+MAX_ARCHIVE = 16 << 20
+MAX_EXPANDED = 64 << 20
+MAX_INPUT = 128 << 20
+MAX_TREE = 256 << 20
+MAX_PATH_BYTES = 8 << 20
+MAX_FILES = 50_000
+MAX_PACKAGES = 2_000
+MAX_DEPTH = 64
+LOCK_NAMES = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml",
+              "yarn.lock", "bun.lock", "bun.lockb")
+LIFECYCLE = frozenset(("preinstall", "install", "postinstall", "prepublish", "preprepare",
+                       "prepare", "postprepare", "predependencies", "dependencies", "postdependencies"))
+POLICY = {"network": "denied", "lifecycle_scripts": "denied", "native_addons": "denied"}
+SCHEMA = "franken-node/install-locked-packages/v1"
+VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+
+
+class Refusal(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def require(condition, code, message):
+    if not condition:
+        raise Refusal(code, message)
+
+
+def read_file(path, limit, *, dir_fd=None):
+    before = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    require(stat.S_ISREG(before.st_mode) and before.st_size <= limit,
+            "invalid_file", f"{path.name} must be a bounded regular file")
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags, dir_fd=dir_fd), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        raw = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+
+    def identity(s):
+        return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+    current = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    require(len(raw) == before.st_size and identity(before) == identity(opened)
+            == identity(after) == identity(current), "input_changed", f"{path.name} changed")
+    return raw
+
+
+def package_name(name):
+    inventory._name(name)
+    require(len(name) <= 214 and re.fullmatch(r"(?:@[a-z0-9~-][a-z0-9._~-]*/)?[a-z0-9~-][a-z0-9._~-]*", name)
+            and name.split("/")[-1] != "node_modules", "unsupported_name", f"unsupported name {name!r}")
+    return name
+
+
+def placement(location):
+    parts = inventory._path(location).split("/")
+    require(len(parts) <= MAX_DEPTH and len(location) <= 2048,
+            "limit", "installation path exceeds depth or length limit")
+    i = 0
+    while i < len(parts):
+        require(parts[i] == "node_modules" and i + 1 < len(parts),
+                "invalid_layout", f"invalid installation path {location}")
+        parent = "/".join(parts[:i])
+        end = i + (3 if parts[i + 1].startswith("@") else 2)
+        name = package_name("/".join(parts[i + 1:end]))
+        i = end
+    return parent, name
+
+
+def numeric(value):
+    match = isinstance(value, str) and VERSION.fullmatch(value)
+    require(match, "unsupported_version", f"expected a stable numeric version, got {value!r}")
+    return tuple(map(int, match.groups()))
+
+
+def accepts(spec, version):
+    if spec == "*":
+        return True
+    operator = spec[:1] if spec.startswith(("~", "^")) else ""
+    low = numeric(spec[len(operator):])
+    if not operator:
+        return version == low
+    # A caret locks the leftmost nonzero component. Tilde locks major and minor.
+    prefix = 2 if operator == "~" else next((i + 1 for i, n in enumerate(low) if n), 3)
+    return version >= low and version[:prefix] == low[:prefix]
+
+
+def check_policy(doc, where):
+    scripts = doc.get("scripts", {})
+    require(isinstance(scripts, dict), "invalid_metadata", f"{where} has invalid scripts")
+    hooks = sorted(LIFECYCLE.intersection(scripts))
+    require(not hooks and not doc.get("hasInstallScript"), "lifecycle_denied",
+            f"{where} declares lifecycle work {hooks}")
+    require(not doc.get("gypfile") and not doc.get("binary"), "native_denied",
+            f"{where} declares native build inputs")
+    for key in ("link", "inBundle", "bundledDependencies", "bundleDependencies", "workspaces",
+                "overrides", "os", "cpu", "libc", "hasShrinkwrap"):
+        require(not doc.get(key), "unsupported_metadata", f"{where} uses {key}")
+    if where != "root":
+        require(not doc.get("bin"), "unsupported_metadata", f"{where} requires bin links")
+
+
+def declarations(doc, where):
+    check_policy(doc, where)
+    sections = ["dependencies", "optionalDependencies", "peerDependencies"]
+    if where == "root":
+        sections.append("devDependencies")
+    result = {}
+    for section in sections:
+        values = doc.get(section, {})
+        require(isinstance(values, dict), "invalid_metadata", f"invalid {where} {section}")
+        for name, request in values.items():
+            package_name(name)
+            inventory._string(request, "dependency request")
+        result[section] = values
+    meta = doc.get("peerDependenciesMeta", {})
+    require(isinstance(meta, dict), "invalid_metadata", f"invalid peer metadata in {where}")
+    for name, flags in meta.items():
+        require(name in result["peerDependencies"] and isinstance(flags, dict)
+                and set(flags) <= {"optional"} and type(flags.get("optional", False)) is bool,
+                "invalid_metadata", f"invalid peer metadata in {where}")
+    result["peerDependenciesMeta"] = meta
+    return result
+
+
+def integrity(value, where):
+    require(isinstance(value, str) and value.startswith("sha512-"),
+            "unsupported_integrity", f"{where} requires one SHA-512 SRI value")
+    try:
+        digest = base64.b64decode(value[7:], validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise Refusal("unsupported_integrity", f"malformed SRI for {where}") from exc
+    require(len(digest) == 64 and base64.b64encode(digest).decode() == value[7:],
+            "unsupported_integrity", f"noncanonical SRI for {where}")
+    return digest.hex()
+
+
+def capture(project):
+    require(not os.path.lexists(project / "binding.gyp"), "native_denied", "root contains binding.gyp")
+    names = [name for name in LOCK_NAMES if os.path.lexists(project / name)]
+    require(len(names) == 1 and names[0] in LOCK_NAMES[:2], "unsupported_lock",
+            "expected one package-lock.json or npm-shrinkwrap.json and no competing lock")
+    return (names[0], read_file(project / "package.json", inventory.MAX_MANIFEST_BYTES),
+            read_file(project / names[0], inventory.MAX_LOCK_BYTES))
+
+
+def plan(inputs, checkpoint):
+    filename, manifest_raw, lock_raw = inputs
+    manifest = inventory.parse_metadata_object(manifest_raw, "package.json")
+    lock = inventory.parse_metadata_object(lock_raw, filename)
+    manager = manifest.get("packageManager", "npm")
+    require(isinstance(manager, str) and manager.split("@", 1)[0] == "npm",
+            "unsupported_lock", "application declares a different package manager")
+    packages = lock.get("packages")
+    require(type(lock.get("lockfileVersion")) is int and lock["lockfileVersion"] == 3
+            and isinstance(packages, dict) and isinstance(packages.get(""), dict),
+            "unsupported_lock", "expected npm lockfileVersion 3 with a root package")
+    require(len(packages) <= MAX_PACKAGES + 1, "limit", "package budget exceeded")
+    root = packages[""]
+    require(all(record.get(key, manifest.get(key)) == manifest.get(key)
+                for record in (lock, root) for key in ("name", "version"))
+            and declarations(manifest, "root") == declarations(root, "root"),
+            "manifest_drift", "application identity or dependency requests differ from lock")
+    locations = {}
+    for path, record in sorted(packages.items()):
+        checkpoint()
+        if not path:
+            continue
+        parent, name = placement(path)
+        require(parent in packages and isinstance(record, dict), "invalid_layout", path)
+        actual = package_name(record.get("name", name))
+        numeric(record.get("version"))
+        declarations(record, path)
+        locations[path] = {
+            "path": path, "name": actual, "version": record["version"],
+            "sha512": integrity(record.get("integrity"), path),
+        }
+
+    # Follow the same nearest placement search used by the migration scanner.
+    # Peers must come from the parent environment, never a private shadow.
+    pending = [""]
+    reached = {""}
+    routes = []
+    while pending:
+        checkpoint()
+        path = pending.pop()
+        spec = declarations(packages[path], path or "root")
+        for section in inventory.SECTIONS:
+            for name, request in sorted(spec.get(section, {}).items()):
+                if section == "dependencies" and name in spec["optionalDependencies"]:
+                    continue
+                require(len(routes) < inventory.MAX_DEPENDENCY_EDGES, "limit", "edge budget exceeded")
+                peer = section == "peerDependencies"
+                optional = section == "optionalDependencies" or (
+                    peer and spec["peerDependenciesMeta"].get(name, {}).get("optional", False))
+                target = inventory._locked_from_workspace(path, name, locations)
+                actual, constraint = inventory._alias(name, request)
+                package_name(actual)
+                matches = accepts(constraint, numeric(target["version"]) if target else (0, 0, 0))
+                if target is None:
+                    require(optional, "missing_dependency", f"{path or 'root'} requires {name}")
+                else:
+                    dest = target["path"]
+                    require(not (peer and path and (dest == path or dest.startswith(path + "/"))),
+                            "peer_conflict", f"{path} has a private copy of peer {name}")
+                    require(target["name"] == actual and matches, "version_conflict",
+                            f"{path or 'root'} requests {name}@{request}, found {dest}@{target['version']}")
+                    if dest not in reached:
+                        reached.add(dest)
+                        pending.append(dest)
+                routes.append({"from": path, "section": section, "name": name,
+                               "to": target["path"] if target else None})
+    extra = sorted(locations.keys() - reached)
+    require(not extra, "unreachable_package", f"unreachable lock entries {extra[:3]}")
+    return locations, packages, routes
+
+
+def archive_files(raw, label, checkpoint):
+    """Decode one bounded gzip stream. Only read ordinary tar headers and file bytes."""
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        contents = decoder.decompress(raw, MAX_EXPANDED + 1)
+    except zlib.error as exc:
+        raise Refusal("invalid_archive", f"{label} is not valid gzip") from exc
+    require(len(contents) <= MAX_EXPANDED and decoder.eof and not decoder.unused_data
+            and len(contents) % 512 == 0, "invalid_archive",
+            f"{label} exceeds limits or contains trailing or incomplete data")
+    offset = 0
+    paths = set()
+    files = {}
+    while offset + 512 <= len(contents):
+        checkpoint()
+        block = contents[offset:offset + 512]
+        if not any(block):
+            require(len(contents) - offset >= 1024 and not any(memoryview(contents)[offset:]),
+                    "invalid_archive", f"{label} has an invalid tar terminator")
+            return files, len(contents)
+        try:
+            member = tarfile.TarInfo.frombuf(block, "utf-8", "strict")
+        except (tarfile.TarError, UnicodeError, ValueError) as exc:
+            raise Refusal("invalid_archive", f"{label} has an invalid tar header") from exc
+        offset += 512
+        require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
+                and 0 <= member.size <= len(contents) - offset
+                and not (member.isdir() and member.size),
+                "unsupported_member", f"{label} requires ordinary files and directories")
+        parts = inventory._path(member.name).split("/")
+        require(parts[0] == "package" and (len(parts) > 1 or member.isdir())
+                and len(parts) <= MAX_DEPTH and all(len(p.encode()) <= 255 for p in parts)
+                and not {"node_modules", ".git", ".beads", ".franken-node"}.intersection(
+                    p.casefold() for p in parts), "invalid_layout", f"unsupported path in {label}")
+        require(member.name not in paths and len(paths) < MAX_FILES,
+                "invalid_layout", f"duplicate or excessive members in {label}")
+        paths.add(member.name)
+        if not member.isdir():
+            path = "/".join(parts[1:])
+            require(not path.lower().endswith(".node") and parts[-1].lower() != "binding.gyp",
+                    "native_denied", f"native addon input in {label}")
+            require(path != "npm-shrinkwrap.json", "unsupported_lock", f"nested lock in {label}")
+            files[path] = contents[offset:offset + member.size]
+        offset += ((member.size + 511) // 512) * 512
+    raise Refusal("invalid_archive", f"{label} has no tar terminator")
+
+
+def assemble(locations, packages, cache, archives, checkpoint):
+    expected = {value["sha512"] for value in locations.values()}
+    supplied = {}
+    remaining = MAX_INPUT
+    require(len(archives) <= len(expected), "unexpected_archive", "too many supplied archives")
+    for path in archives:
+        checkpoint()
+        raw = read_file(path, min(MAX_ARCHIVE, remaining))
+        digest = hashlib.sha512(raw).hexdigest()
+        require(digest in expected and digest not in supplied, "integrity_mismatch",
+                f"{path.name} is duplicated or does not match any locked SHA-512")
+        supplied[digest] = raw
+        remaining -= len(raw)
+
+    tree = {}
+    decoded = {}
+    seen = set()
+    expanded = installed = MAX_TREE
+    path_budget = MAX_PATH_BYTES
+    for path, target in locations.items():
+        checkpoint()
+        digest = target["sha512"]
+        if digest not in decoded:
+            raw = supplied.get(digest)
+            if raw is None:
+                cached = cache / f"{digest}.tgz"
+                require(os.path.lexists(cached), "cache_miss", f"missing {digest}.tgz for {path}")
+                raw = read_file(cached, min(MAX_ARCHIVE, remaining))
+                remaining -= len(raw)
+                require(hashlib.sha512(raw).hexdigest() == digest, "integrity_mismatch",
+                        f"cached archive for {path} does not match lock")
+            files, size = archive_files(raw, path, checkpoint)
+            expanded -= size
+            require(expanded >= 0, "limit", "aggregate decompression budget exceeded")
+            decoded[digest] = files
+        files = decoded[digest]
+        metadata = files.get("package.json")
+        require(metadata is not None and len(metadata) <= inventory.MAX_MANIFEST_BYTES,
+                "invalid_archive", f"{path} lacks bounded package.json")
+        manifest = inventory.parse_metadata_object(metadata, path)
+        require(manifest.get("name") == target["name"] and manifest.get("version") == target["version"]
+                and declarations(manifest, path) == declarations(packages[path], path),
+                "archive_drift", f"identity or dependency declarations differ from lock at {path}")
+        for name, data in files.items():
+            full = path.removeprefix("node_modules/") + "/" + name
+            installed -= len(data)
+            path_budget -= len(full.encode())
+            require(installed >= 0 and path_budget >= 0 and len(tree) < MAX_FILES and full.count("/") < MAX_DEPTH
+                    and len(full.encode()) <= 3072, "limit", "expanded tree budget exceeded")
+            require(full.casefold() not in seen, "invalid_layout", f"duplicate path {full}")
+            seen.add(full.casefold())
+            tree[full] = data
+    directories = set()
+    for path in tree:
+        for parent in Path(path).parents:
+            if parent == Path(".") or str(parent) in directories:
+                break
+            folded = str(parent).casefold()
+            require(folded not in seen, "invalid_layout", f"file and directory collision at {parent}")
+            path_budget -= len(str(parent).encode())
+            require(len(directories) < MAX_FILES and path_budget >= 0, "limit", "directory budget exceeded")
+            seen.add(folded)
+            directories.add(str(parent))
+    return tree, directories, supplied
+
+
+def tree_digest(tree):
+    digest = hashlib.sha256(b"franken-node/npm-install-tree/v1\0")
+    for path, data in sorted(tree.items()):
+        raw = path.encode()
+        digest.update(len(raw).to_bytes(4, "big"))
+        digest.update(raw)
+        digest.update(hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
+def verify_tree(root, tree, directories, checkpoint):
+    """Require the exact tree on repeat, including absence of extra files and links."""
+    remaining = set(tree) | directories
+
+    def visit(path, parent_fd, prefix):
+        info = os.stat(path, dir_fd=parent_fd, follow_symlinks=False)
+        require(stat.S_ISDIR(info.st_mode), "tree_conflict", f"{path.name} must be a real directory")
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    checkpoint()
+                    name = prefix + entry.name
+                    require(name in remaining, "tree_conflict", f"unexpected installed path {name}")
+                    remaining.remove(name)
+                    if name in directories:
+                        visit(Path(entry.name), fd, name + "/")
+                    else:
+                        item = entry.stat(follow_symlinks=False)
+                        require(stat.S_ISREG(item.st_mode) and item.st_nlink == 1
+                                and item.st_size == len(tree[name])
+                                and read_file(Path(entry.name), item.st_size, dir_fd=fd) == tree[name],
+                                "tree_conflict", f"installed file differs at {name}")
+            after = os.stat(path, dir_fd=parent_fd, follow_symlinks=False)
+            require(os.path.samestat(info, os.fstat(fd)) and os.path.samestat(info, after)
+                    and info.st_ctime_ns == after.st_ctime_ns,
+                    "input_changed", f"directory changed under {prefix}")
+        finally:
+            os.close(fd)
+
+    visit(root, None, "")
+    if remaining:
+        raise Refusal("tree_conflict", f"missing installed files {sorted(remaining)[:3]}")
+
+
+@contextmanager
+def locked_directory(path):
+    import fcntl
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Refusal("busy", f"another installation owns {path.name}") from exc
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def store_archives(cache, supplied, checkpoint):
+    imported = 0
+    for digest, raw in supplied.items():
+        checkpoint()
+        final = cache / f"{digest}.tgz"
+        if os.path.lexists(final):
+            require(read_file(final, MAX_ARCHIVE) == raw, "integrity_mismatch",
+                    f"existing cache entry differs at {final.name}")
+            continue
+        fd, temp = tempfile.mkstemp(dir=cache, prefix=".incoming-")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.rename(temp, final)
+        imported += 1
+    return imported
+
+
+def install(project, cache, archives, checkpoint, *, verify_only=False):
+    require(os.name == "posix" and hasattr(os, "O_NOFOLLOW"), "unsupported_host",
+            "requires a POSIX host with no-follow file opens")
+    require(not project.is_symlink() and not cache.is_symlink(), "invalid_layout",
+            "project and cache roots cannot be symlinks")
+    project = project.resolve(strict=True)
+    cache = cache.resolve()
+    require(not cache.is_relative_to(project) and not project.is_relative_to(cache),
+            "invalid_layout", "choose a cache outside the project")
+    checkpoint()
+    require(not (verify_only and archives), "invalid_option", "--verify-only only reads the cache")
+    with locked_directory(project):
+        inputs = capture(project)
+        locations, packages, routes = plan(inputs, checkpoint)
+        if archives:
+            cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        require(cache.is_dir(), "cache_miss", "offline cache directory missing")
+        with locked_directory(cache):
+            tree, directories, supplied = assemble(locations, packages, cache, archives, checkpoint)
+            destination = project / "node_modules"
+            present = os.path.lexists(destination)
+            require(present or not verify_only, "missing_tree", "node_modules is absent")
+            if present:
+                verify_tree(destination, tree, directories, checkpoint)
+            imported = store_archives(cache, supplied, checkpoint)
+            report = {
+                "lock": inputs[0], "manifest_sha256": hashlib.sha256(inputs[1]).hexdigest(),
+                "lock_sha256": hashlib.sha256(inputs[2]).hexdigest(), "tree_sha256": tree_digest(tree),
+                "packages": list(locations.values()), "routes": routes,
+                "file_count": len(tree), "cache_imports": imported,
+                "outcome": "verified_existing" if present else "installed",
+            }
+            if not present:
+                checkpoint()
+                stage_parent = cache if cache.stat().st_dev == project.stat().st_dev else project
+                stage = Path(tempfile.mkdtemp(prefix=".franken-install-", dir=stage_parent))
+                for directory in sorted(directories):
+                    checkpoint()
+                    (stage / directory).mkdir(mode=0o700)
+                for name, data in sorted(tree.items()):
+                    checkpoint()
+                    with (stage / name).open("xb") as stream:
+                        stream.write(data)
+                verify_tree(stage, tree, directories, checkpoint)
+            require(capture(project) == inputs, "input_changed", "project changed before publication")
+            checkpoint()
+            if not present:
+                require(not os.path.lexists(destination), "tree_conflict", "node_modules appeared")
+                os.rename(stage, destination)
+            return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("project", type=Path)
+    parser.add_argument("--cache", required=True, type=Path, help="external offline SHA-512 archive cache")
+    parser.add_argument("--archive", type=Path, action="append", default=[],
+                        help="local .tgz matching one lock integrity value, repeatable")
+    parser.add_argument("--timeout", type=float, default=120, help="time budget in seconds")
+    parser.add_argument("--verify-only", action="store_true", help="require an exact existing tree and cache")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    stopped = False
+
+    def cancel(*_):
+        nonlocal stopped
+        stopped = True
+
+    def checkpoint():
+        require(not stopped, "cancelled", "installation cancelled before publication")
+        require(time.monotonic() < deadline, "deadline", "installation deadline exceeded")
+
+    signal.signal(signal.SIGINT, cancel)
+    signal.signal(signal.SIGTERM, cancel)
+    deadline = time.monotonic() + args.timeout
+    report = {"schema_version": SCHEMA, "policy": POLICY, "ok": False}
+    try:
+        require(math.isfinite(args.timeout) and args.timeout >= 0, "invalid_deadline",
+                "timeout must be finite and nonnegative")
+        report.update(install(args.project, args.cache, args.archive, checkpoint,
+                              verify_only=args.verify_only))
+        report["ok"] = True
+    except Refusal as exc:
+        report.update(code=exc.code, error=str(exc))
+    except (ValueError, RecursionError, OverflowError) as exc:
+        report.update(code="invalid_metadata", error=str(exc))
+    except OSError as exc:
+        report.update(code="io_error", error=str(exc))
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    elif report["ok"]:
+        print(f"{report['outcome']} {len(report['packages'])} packages, "
+              f"{report['file_count']} files, tree SHA-256 {report['tree_sha256']}")
+    else:
+        print(f"{report['code']} — {report['error']}", file=sys.stderr)
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
