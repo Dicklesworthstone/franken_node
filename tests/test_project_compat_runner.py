@@ -915,6 +915,22 @@ console.log(42);
     def test_verified_empty_installation_is_replayed_without_claiming_another_cache_check(self):
         project = self.root / "application"
         runner.stage(case(), project)
+        # Node looks here even with NODE_PATH unset. A missing optional
+        # dependency must stay missing on both capture and replay.
+        home = self.root / "home"
+        (home / ".node_modules").mkdir(parents=True)
+        (home / ".node_modules/ambient-optional.js").write_text("module.exports = 0;")
+        (project / "main.js").write_text("""
+try {
+    console.log(require('ambient-optional'));
+} catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    console.log(require('./answer.js'));
+}
+""")
+        environment = patch.dict(os.environ, {"HOME": str(home)})
+        environment.start()
+        self.addCleanup(environment.stop)
         (project / "package.json").write_text("{}")
         (project / "npm-shrinkwrap.json").write_text('{"lockfileVersion":3,"packages":{"":{}}}')
         (project / "node_modules").mkdir()
@@ -961,7 +977,9 @@ import sys
 if sys.argv[1] == "--version":
     print("test adapter")
 elif sys.argv[1] == "init":
-    Path("node_modules/extra.js").write_text("module.exports = 42;")
+    target = Path("node_modules") if Path.cwd().parents[2].name == "inside" else Path("../node_modules")
+    target.mkdir(exist_ok=True)
+    (target / "extra.js").write_text("module.exports = 42;")
 else:
     Path("entered").touch()
 """)
@@ -972,14 +990,16 @@ else:
         (project / "node_modules").mkdir()
         request = contract(self.root / "capture.json", ["main.js", "answer.js"])
         captured = runner.capture_project(project, request, include_installed=True)
-        artifacts = self.root / "result"
-        report = runner.run_corpus(captured, self.native, self.node, artifacts,
-                                   installed_project=(project, self.root / "absent-cache"))
-        row = report["results"][0]
-        self.assertEqual(row["verdict"], "ERROR")
-        self.assertIn("changed installed dependencies", row["detail"])
-        self.assertNotIn("candidate", row)
-        self.assertFalse((artifacts / "answer/candidate/project/entered").exists())
+        for location in ("inside", "ancestor"):
+            with self.subTest(location=location):
+                artifacts = self.root / location
+                report = runner.run_corpus(captured, self.native, self.node, artifacts,
+                                           installed_project=(project, self.root / "absent-cache"))
+                row = report["results"][0]
+                self.assertEqual(row["verdict"], "ERROR")
+                self.assertIn("changed installed dependencies", row["detail"])
+                self.assertNotIn("candidate", row)
+                self.assertFalse((artifacts / "answer/candidate/project/entered").exists())
 
     def test_project_capture_executes_installed_package_and_replays_without_source(self):
         package = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("npm-packages.corpus.json"))["cases"][0]

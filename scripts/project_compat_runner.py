@@ -223,6 +223,16 @@ def check_application_search_paths(directory: Path, files: dict) -> None:
             raise ValueError(f"unverified dependency tree under {parent}")
 
 
+def check_staging_ancestors(directory: Path) -> None:
+    """Missing optional dependencies must stay missing in the staged project."""
+    for parent in directory.parents:
+        try:
+            (parent / "node_modules").lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError(f"choose --artifacts-dir outside ancestor node_modules search paths: {parent}")
+
+
 def validate_corpus(corpus: Any) -> dict[str, Any]:
     _keys(corpus, {"schema_version", "cases"}, {"description"}, "corpus")
     if corpus["schema_version"] != SCHEMA:
@@ -593,6 +603,7 @@ def probe_source_revision(binary: Path, directory: Path, expected: dict[str, str
 def stage(case: dict[str, Any], workspace: Path, output_dirs: Sequence[str] = ()) -> None:
     workspace.mkdir(parents=True, exist_ok=False)
     if "node_modules_sha256" in case:
+        check_staging_ancestors(workspace)
         (workspace / "node_modules").mkdir()
     for name, content in sorted(case["files"].items()):
         target = workspace / name
@@ -1064,6 +1075,7 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                 raise ValueError("cancelled during installed dependency check")
 
         try:
+            check_staging_ancestors(workspace)
             check_application_search_paths(workspace, case["files"])
             locked.verify_tree(workspace / "node_modules", tree, directories, checkpoint)
         except (locked.Refusal, OSError, ValueError) as error:
@@ -1119,12 +1131,17 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
 
 def reference_command(executable: Path, case: dict[str, Any], *, bun: bool = False) -> list[str]:
     entry = "." if case["entry"] == "." else "./" + case["entry"]
+    # Unset NODE_PATH alone still allows ~/.node_modules. Bun can fetch
+    # missing packages when configured for fallback installation.
+    flags = []
+    if "node_modules_sha256" in case:
+        flags.append("--no-install" if bun else "--no-global-search-paths")
     conditions = [f"--conditions={name}" for name in case.get("conditions", [])]
     args = case.get("args", [])
     # Bun consumes one separator immediately after the entry. Preserve a
     # literal leading "--" just as the migration validation suite does.
     separator = ["--"] if bun and args[:1] == ["--"] else []
-    return [str(executable), *conditions, entry, *separator, *args]
+    return [str(executable), *flags, *conditions, entry, *separator, *args]
 
 
 def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
@@ -1430,10 +1447,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     identities = runtime_identities(binary, references)
     artifacts = artifacts.resolve()
     if any("node_modules_sha256" in case for case in cases):
-        # A missing optional dependency must not resolve via the operator's
-        # application or a different checkout containing the artifact directory.
-        if any(os.path.lexists(parent / "node_modules") for parent in artifacts.parents):
-            raise ValueError("choose --artifacts-dir outside ancestor node_modules search paths")
+        check_staging_ancestors(artifacts)
         if installed_project and any(artifacts.is_relative_to(path.resolve()) for path in installed_project):
             raise ValueError("choose --artifacts-dir outside the project and offline cache")
     artifacts.mkdir(parents=True, exist_ok=False)

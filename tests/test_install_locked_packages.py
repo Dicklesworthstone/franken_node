@@ -142,6 +142,32 @@ def test_frozen_installation_replays_both_conditions_without_project_or_cache(tm
     assert result.stderr == b""
 
 
+@pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for native npm execution")
+@pytest.mark.parametrize("entry", ["main.js", "main.mjs"])
+def test_native_installed_package_matches_node_across_policies(tmp_path, entry):
+    project, cache, archives = fixture(tmp_path)
+    installed = invoke(project, cache, archives)
+    request = project_request(tmp_path, entry)
+    captured = runner.capture_project(project, request, include_installed=True)
+    report = runner.run_corpus(
+        captured, runner.executable(os.environ["FRANKEN_NODE_BIN"]), runner.executable("node"),
+        tmp_path / "comparison", installed_project=(project, cache), policy="all",
+    )
+    assert report["installed_dependencies"]["tree_sha256"] == installed["tree_sha256"]
+    assert len(report["results"]) == 1, report["provenance_errors"]
+    result = report["results"][0]
+    assert set(result["profiles"]) == {"strict", "balanced", "legacy-risky"}
+    expected = runner.read_manifest(request)["expected"]["stdout"].encode()
+    for role in ["reference", *(f"{name}/candidate" for name in result["profiles"])]:
+        execution = tmp_path / "comparison" / "installed-project" / role / "execution"
+        assert execution.is_dir(), result
+        stderr = (execution / "stderr.log").read_bytes()
+        assert runner.read_manifest(execution / "watchdog.json")["runtime_exit_code"] == 0, (role, stderr)
+        assert stderr == b"", role
+        assert (execution / "stdout.log").read_bytes() == expected, role
+    assert report["verdict"] == "PASS", report["results"]
+
+
 @pytest.mark.parametrize("change", ["package.json", "package-lock.json", "node_modules/peer/index.js"])
 def test_frozen_installation_refuses_valid_but_different_current_bytes(tmp_path, change):
     project, cache, archives = fixture(tmp_path)

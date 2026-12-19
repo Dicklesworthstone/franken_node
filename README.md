@@ -4891,6 +4891,9 @@ package selection, a second `node_modules` under a selected application source
 directory, links or inputs beyond the capture limits stop the comparison.
 Choose a new artifact directory outside the project and cache, with no
 ancestor containing `node_modules` that could supply a missing package.
+For these captures and replays the runner disables Node's global module search
+paths and Bun's automatic package installation. The app can still run arbitrary
+code and access the network.
 
 `report.json` and `observations.jsonl` record the fresh check under
 `installed_dependencies`. Check the runtime verdict separately. For a replay
@@ -4898,6 +4901,14 @@ use `--corpus` and `--expect-corpus-sha256` without `--verify-installed-cache`.
 The retained corpus preserves the package tree digest, including an empty
 installation. Replays check those frozen inputs without claiming a fresh
 observation of the original project or cache.
+
+To test the installer and both conditional exports against a native build
+under all three policies, run the following from the repository root.
+
+```bash
+FRANKEN_NODE_BIN=./target/release/franken-node python3 -m pytest -q \
+  tests/test_install_locked_packages.py -k test_native_installed_package
+```
 
 #### Capture binary data and linked packages
 
