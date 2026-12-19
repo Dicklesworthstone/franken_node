@@ -1332,6 +1332,44 @@ def summarize(report: dict, cancellation: Cancellation, profile: str | None = No
             "inconclusive_cases": inconclusive, "categories": categories}
 
 
+def runtime_identities(binary: Path, references: dict[str, Path]) -> dict[str, dict[str, str]]:
+    """Reject duplicate runtime bytes even when executables have different names."""
+    identities = {role: fingerprint(path) for role, path in references.items()}
+    identities["candidate"] = fingerprint(binary)
+    labels = {"reference": "Node", "node_current": "Node Current", "bun": "Bun", "candidate": "candidate"}
+    seen = {}
+    for role, identity in identities.items():
+        previous = seen.get(identity["sha256"])
+        if previous is not None:
+            pair = (f"candidate and {labels[previous]} reference" if role == "candidate" else
+                    f"{labels[previous]} and {labels[role]} references")
+            raise ValueError(f"{pair} must be different runtime binaries")
+        seen[identity["sha256"]] = role
+    return identities
+
+
+def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Path],
+                       artifacts: Path, report: dict, limits: dict) -> None:
+    """Persist each attempt under the same policy and grants as the published report."""
+    for case in cases:
+        if limits["cancellation"].signum is not None or report["provenance_errors"]:
+            break
+        case_id = case["id"]
+        try:
+            result = run_case(
+                case, binary, references, artifacts / case_id, report["policy"], limits,
+                report["frozen_module_symlinks_requested"], "filesystem_comparison" in report,
+                output_files=report.get("output_grants", {}).get(case_id, ()),
+                output_dirs=report.get("staged_output_dirs", {}).get(case_id, ()),
+                output_roots=report.get("output_roots", {}).get(case_id, ()),
+            )
+        except (OSError, ValueError) as error:
+            result = {"id": case_id, "category": case["category"],
+                      "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
+        report["results"].append(result)
+        publish_report(artifacts / "report.json", report)
+
+
 def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path, *,
                bun: Path | None = None, node_current: Path | None = None,
                policy: str = "balanced", selected: Sequence[str] = (),
@@ -1389,17 +1427,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         references["node_current"] = node_current
     if bun is not None:
         references["bun"] = bun
-    identities = {role: fingerprint(path) for role, path in references.items()}
-    identities["candidate"] = fingerprint(binary)
-    labels = {"reference": "Node", "node_current": "Node Current", "bun": "Bun", "candidate": "candidate"}
-    seen = {}
-    for role, identity in identities.items():
-        previous = seen.get(identity["sha256"])
-        if previous is not None:
-            pair = (f"candidate and {labels[previous]} reference" if role == "candidate" else
-                    f"{labels[previous]} and {labels[role]} references")
-            raise ValueError(f"{pair} must be different runtime binaries")
-        seen[identity["sha256"]] = role
+    identities = runtime_identities(binary, references)
     artifacts = artifacts.resolve()
     if any("node_modules_sha256" in case for case in cases):
         # A missing optional dependency must not resolve via the operator's
@@ -1466,21 +1494,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     publish_report(report_path, report)
     probe_runtimes(report, report_path, identities, limits, revision, baseline, reference_change)
     publish_report(report_path, report)
-    for current_case in cases:
-        if cancellation.signum is not None or report["provenance_errors"]:
-            break
-        try:
-            case_id = current_case["id"]
-            result = run_case(current_case, binary, references, artifacts / case_id, policy, limits,
-                              frozen_module_symlinks, compare_filesystem,
-                              output_files=scope.get("output_grants", {}).get(case_id, ()),
-                              output_dirs=scope.get("staged_output_dirs", {}).get(case_id, ()),
-                              output_roots=scope.get("output_roots", {}).get(case_id, ()))
-        except (OSError, ValueError) as error:
-            result = {"id": current_case["id"], "category": current_case["category"],
-                      "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
-        report["results"].append(result)
-        publish_report(report_path, report)
+    run_selected_cases(cases, binary, references, artifacts, report, limits)
     for role, identity in identities.items():
         try:
             if fingerprint(Path(identity["path"])) != identity:
