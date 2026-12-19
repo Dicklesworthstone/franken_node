@@ -267,6 +267,15 @@ def test_rehashed_red_measurement_cannot_claim_green(tmp_path):
     assert not result["qualified"] and "GREEN" in result["errors"][0]
 
 
+def test_green_binding_rejects_stale_version_even_with_matching_counts():
+    import check_compat_dashboard as cd
+
+    dash, _ = cd.build_dashboard_and_scoreboard()
+    dash["corpus_version"] = "stale"
+    with pytest.raises(ValueError, match="checkout corpus_version"):
+        cd._validate_green_bindings(dash)
+
+
 def test_green_policy_checks_integer_floors_even_if_the_summary_claims_success():
     import check_compat_dashboard as cd
 

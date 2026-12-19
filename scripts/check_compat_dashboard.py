@@ -37,7 +37,9 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts.lib.test_logger import configure_test_logging  # noqa: E402
-from scripts.check_compat_registry import Fixture, read_fixture_index, read_json_object  # noqa: E402
+from scripts.check_compat_registry import (  # noqa: E402
+    Fixture, read_fixture_index, read_json_object, release_corpus_snapshot,
+)
 
 SPEC_PATH = ROOT / "docs" / "COMPAT_DASHBOARD_SPEC.md"
 SCHEMA_PATH = ROOT / "schemas" / "compat_dashboard.schema.json"
@@ -755,6 +757,10 @@ def build_dashboard_and_scoreboard(
                 f"core_100_contract_failed:{pol}:core_losses={pv['dashboard_core_100']['core_losses']}"
             )
 
+    if not release_blockers:
+        version, captured = release_corpus_snapshot(corpus_dir)
+        if corpus_ver != version or captured != fixtures:
+            release_blockers.append("stale_corpus_version")
     release_pass = len(release_blockers) == 0
     decision_split = {
         "old_structural_pass": True,
@@ -895,7 +901,9 @@ def _validate_green_policy(policy: str, view: dict, dash: dict) -> None:
 
 def _validate_green_bindings(dash: dict) -> None:
     # An unkeyed digest cannot attest to the registry or to a signature check.
-    fixtures = read_fixture_index(CORPUS_DIR)
+    version, fixtures = release_corpus_snapshot(CORPUS_DIR)
+    if dash["corpus_version"] != version:
+        raise ValueError("GREEN disagrees with checkout corpus_version")
     if not hmac.compare_digest(canonical_digest(dash["live_corpus_1046_contract"]), canonical_digest(_inventory(fixtures))):
         raise ValueError("GREEN disagrees with the live corpus")
     registry, ledger, blockers = _bindings(REGISTRY_PATH, LEDGER_PATH, fixtures)
