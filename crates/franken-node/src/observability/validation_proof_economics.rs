@@ -6,7 +6,7 @@
 //! artifacts to report economics and SLO compliance.
 
 use crate::ops::validation_broker::{
-    ProofEvidenceSource, ProofStatusKind, ValidationErrorClass, ValidationExitKind,
+    ProofEvidenceSource, ProofStatusKind, TimeoutClass, ValidationErrorClass, ValidationExitKind,
     ValidationProofStatus, ValidationReceipt,
 };
 use crate::ops::validation_proof_debt_ledger::{
@@ -274,17 +274,27 @@ impl ValidationProofEconomicsGenerator {
                 ValidationExitKind::Success => {
                     exit.code == Some(0)
                         && exit.signal.is_none()
+                        && exit.timeout_class == TimeoutClass::None
                         && exit.error_class == ValidationErrorClass::None
                         && !exit.retryable
                 }
                 ValidationExitKind::Failed => {
-                    exit.code.is_some_and(|code| code != 0)
-                        || exit.signal.is_some_and(|signal| signal > 0)
+                    matches!((exit.code, exit.signal), (Some(code), None) if code != 0)
+                        || matches!((exit.code, exit.signal), (None, Some(signal)) if signal > 0)
                 }
-                ValidationExitKind::Timeout => exit.code != Some(0),
+                ValidationExitKind::Timeout => {
+                    exit.code != Some(0)
+                        && exit
+                            .signal
+                            .is_none_or(|signal| signal > 0 && exit.code.is_none())
+                }
                 ValidationExitKind::SourceOnly | ValidationExitKind::Cancelled => false,
             };
-            if !terminal || receipt.classifications.source_only_fallback {
+            if !terminal
+                || receipt.classifications.source_only_fallback
+                || receipt.classifications.source_only_reason.is_some()
+                || exit.error_class == ValidationErrorClass::SourceOnly
+            {
                 return Err(format!(
                     "receipt {index}: expected a completed execution outcome"
                 ));
@@ -664,7 +674,7 @@ impl Default for ValidationProofEconomicsGenerator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::validation_broker::{DigestRef, QueueState, TimeoutClass, ValidationExit};
+    use crate::ops::validation_broker::{DigestRef, QueueState, ValidationExit};
     use crate::ops::validation_proof_debt_ledger::{
         ValidationProofDebtLedgerEntry, ValidationProofDebtLedgerSummary,
     };
@@ -801,6 +811,13 @@ mod tests {
         let mut other = row.clone();
         other.receipt_id.push('2');
         assert!(evaluate(&[row.clone(), other]).is_err());
+        let mut contradictory = row.clone();
+        contradictory.exit.timeout_class = TimeoutClass::ProcessWall;
+        assert!(evaluate(&[contradictory]).is_err());
+        let mut contradictory = row.clone();
+        contradictory.exit.kind = ValidationExitKind::Failed;
+        contradictory.exit.signal = Some(9);
+        assert!(evaluate(&[contradictory]).is_err());
         row.exit.code = Some(1);
         assert!(evaluate(std::slice::from_ref(&row)).is_err());
         row.exit.kind = ValidationExitKind::Failed;
