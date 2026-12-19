@@ -247,21 +247,26 @@ def bind_runtime_observations(document, *, topology="triad"):
     return document
 
 
-def release_corpus(proof, generated_at, *, case_count=1000, topology="triad"):
+def release_corpus(proof, generated_at, *, case_count=None, topology="triad"):
+    from scripts.check_compat_registry import release_corpus_snapshot
     from scripts.check_compatibility_corpus_pass_gate import compute_result_digest
 
+    # Synthetic observations over the actual checkout inventory. Never release evidence.
+    version, cases = release_corpus_snapshot()
     rows = [
         {
-            "test_id": f"release-pass-{index:04d}",
-            "api_family": "fs",
-            "band": "core",
-            "risk_band": "low",
+            "test_id": tid,
+            "api_family": fixture.family,
+            "band": fixture.band,
+            "risk_band": fixture.risk_band,
             "status": "pass",
         }
-        for index in range(case_count)
+        for tid, fixture in sorted(cases.items())[:case_count]
     ]
+    case_count = len(rows)
     document = {
         "corpus": {
+            "corpus_version": version,
             "provenance": "lockstep-oracle-run",
             "generated_at_utc": generated_at,
             "result_digest": compute_result_digest(rows),
@@ -525,7 +530,7 @@ def write_release_fixture(
     tmp_path,
     generated_at,
     *,
-    case_count=1000,
+    case_count=None,
     topology="triad",
     l2_green=True,
     dsr_kwargs=None,
@@ -1645,9 +1650,9 @@ class TestReleaseEvidenceBinding:
             _RELEASE_TEST_KEY_ID,
         )
 
-    def test_release_mode_accepts_signed_dsr_receipt_and_1000_case_triad(self, tmp_path):
+    def test_release_mode_accepts_signed_dsr_receipt_and_full_triad(self, tmp_path):
         generated_at = datetime.now(timezone.utc).isoformat()
-        fixture = write_release_fixture(tmp_path, generated_at, case_count=1000, l2_green=True)
+        fixture = write_release_fixture(tmp_path, generated_at, l2_green=True)
         jsonl_path = tmp_path / "release_audit.jsonl"
         proc = subprocess.run(
             self._cli_release_args(fixture, jsonl_out=jsonl_path),
@@ -1688,7 +1693,7 @@ class TestReleaseEvidenceBinding:
         self, tmp_path
     ):
         generated_at = datetime.now(timezone.utc).isoformat()
-        fixture = write_release_fixture(tmp_path, generated_at, case_count=1000, l2_green=False)
+        fixture = write_release_fixture(tmp_path, generated_at, l2_green=False)
         jsonl_path = tmp_path / "red_audit.jsonl"
         proc = subprocess.run(
             self._cli_release_args(fixture, jsonl_out=jsonl_path),
@@ -1716,7 +1721,7 @@ class TestReleaseEvidenceBinding:
         self, tmp_path
     ):
         generated_at = datetime.now(timezone.utc).isoformat()
-        fixture = write_release_fixture(tmp_path, generated_at, case_count=1000, l2_green=True)
+        fixture = write_release_fixture(tmp_path, generated_at, l2_green=True)
 
         # 1. Passing --expected-release-run-url in --release-mode must fail at CLI parse (exit 2).
         proc = subprocess.run(
@@ -1787,7 +1792,7 @@ class TestReleaseEvidenceBinding:
     ):
         generated_at = datetime.now(timezone.utc).isoformat()
         fixture = write_release_fixture(
-            tmp_path, generated_at, case_count=1000, topology="dyad", l2_green=True
+            tmp_path, generated_at, topology="dyad", l2_green=True
         )
         proc = subprocess.run(
             self._cli_release_args(fixture),
@@ -1803,6 +1808,49 @@ class TestReleaseEvidenceBinding:
         assert "lockstep_topology must be 'triad'" in report["dimensions"][
             "l1_product"
         ]["error"]
+
+    def test_release_case_identity_and_missing_floor_declarations(self):
+        doc = release_corpus({}, datetime.now(timezone.utc).isoformat())
+        rows = doc["per_test_results"]
+        rows.reverse()
+        assert not mod._release_corpus_findings(doc)
+        for field, value in (
+            ("test_id", "invented"), ("test_id", rows[1]["test_id"]),
+            ("api_family", "unrelated"), ("band", "other"), ("risk_band", "unknown"),
+            ("status", "skip"),
+        ):
+            changed = dict(doc, per_test_results=[{**rows[0], field: value}, *rows[1:]])
+            assert mod._release_corpus_findings(changed), field
+        stale = dict(doc, corpus={**doc["corpus"], "corpus_version": "previous"})
+        assert "corpus_version" in str(mod._release_corpus_findings(stale))
+
+        # Isolate each floor. All of these reports clear the overall floor.
+        for matches, allowed, scope in (
+            (lambda row: row["band"] == "core", 5, "bands=['core']"),
+            (lambda row: row["api_family"] == "cluster" and row["band"] == "high-value",
+             6, "families=['cluster']"),
+        ):
+            candidates = [row for row in copy.deepcopy(rows) if matches(row)]
+            by_id = {row["test_id"]: row for row in candidates}
+            report = dict(doc, per_test_results=[by_id.get(row["test_id"], row) for row in rows])
+            for row in candidates[:allowed]:
+                row["status"] = "fail"
+            assert not mod._release_corpus_findings(report)
+            candidates[allowed]["status"] = "fail"
+            assert scope in str(mod._release_corpus_findings(report))
+
+    def test_release_mode_rejects_signed_1000_case_subset(self, tmp_path):
+        fixture = write_release_fixture(
+            tmp_path, datetime.now(timezone.utc).isoformat(), case_count=1000, l2_green=True
+        )
+        proc = subprocess.run(
+            self._cli_release_args(fixture), cwd=ROOT, capture_output=True, text=True, timeout=30
+        )
+        assert proc.returncode == 1
+        report = json.loads(proc.stdout)
+        assert report["qualifies_for_release"] is False
+        for dimension in (report["dimensions"]["l1_product"], report["dsr_verification"]):
+            assert "inventory mismatch" in dimension["error"]
 
     def test_release_mode_rejects_under_1000_l1_cases_even_when_signed(self, tmp_path):
         generated_at = datetime.now(timezone.utc).isoformat()
@@ -1825,7 +1873,7 @@ class TestReleaseEvidenceBinding:
     def test_dsr_negative_controls_fail_closed(self, tmp_path):
         now = datetime(2026, 12, 13, 15, 30, 0, tzinfo=timezone.utc)
         fresh = (now - timedelta(minutes=20)).isoformat()
-        fixture = write_release_fixture(tmp_path, fresh, case_count=1000, l2_green=True)
+        fixture = write_release_fixture(tmp_path, fresh, l2_green=True)
         trusted_key = mod.load_trusted_ed25519_public_key(fixture["trusted_pub_path"])
         untrusted_key = mod.load_trusted_ed25519_public_key(fixture["untrusted_pub_path"])
 
@@ -1957,7 +2005,6 @@ class TestReleaseEvidenceBinding:
         red_fixture = write_release_fixture(
             red_dir,
             fresh,
-            case_count=1000,
             l2_green=False,
             dsr_kwargs={"verdict_override": "GREEN"},
         )
@@ -1983,7 +2030,7 @@ class TestReleaseEvidenceBinding:
         self, tmp_path
     ):
         generated_at = datetime.now(timezone.utc).isoformat()
-        fixture = write_release_fixture(tmp_path, generated_at, case_count=1000, l2_green=True)
+        fixture = write_release_fixture(tmp_path, generated_at, l2_green=True)
         trusted_key = mod.load_trusted_ed25519_public_key(fixture["trusted_pub_path"])
         untrusted_key = mod.load_trusted_ed25519_public_key(fixture["untrusted_pub_path"])
         dsr_ver = mod.verify_dsr_release_receipt(
@@ -2122,7 +2169,7 @@ class TestReleaseEvidenceBinding:
         # R62-NEW-01 (new_only -> PASS under new gate)
         d_new = tmp_path / "R62-NEW-01"
         d_new.mkdir()
-        fx_new = write_release_fixture(d_new, generated_at, case_count=1000, l2_green=True)
+        fx_new = write_release_fixture(d_new, generated_at, l2_green=True)
         p_new = subprocess.run(
             self._cli_release_args(fx_new),
             cwd=ROOT,
@@ -2240,7 +2287,7 @@ class TestReleaseEvidenceBinding:
         # R62-NEITHER-01 (dyad corpus -> REJECTED)
         d_n1 = tmp_path / "R62-NEITHER-01"
         d_n1.mkdir()
-        fx_n1 = write_release_fixture(d_n1, generated_at, case_count=1000, topology="dyad", l2_green=True)
+        fx_n1 = write_release_fixture(d_n1, generated_at, topology="dyad", l2_green=True)
         p_n1 = subprocess.run(self._cli_release_args(fx_n1), cwd=ROOT, check=False, capture_output=True, text=True, timeout=30)
         results["R62-NEITHER-01"] = ("neither", p_n1.returncode == 0)
 
@@ -2248,14 +2295,14 @@ class TestReleaseEvidenceBinding:
         d_n2 = tmp_path / "R62-NEITHER-02"
         d_n2.mkdir()
         stale_ts = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
-        fx_n2 = write_release_fixture(d_n2, stale_ts, case_count=1000, l2_green=True)
+        fx_n2 = write_release_fixture(d_n2, stale_ts, l2_green=True)
         p_n2 = subprocess.run(self._cli_release_args(fx_n2), cwd=ROOT, check=False, capture_output=True, text=True, timeout=30)
         results["R62-NEITHER-02"] = ("neither", p_n2.returncode == 0)
 
         # R62-NEITHER-03 (forged signature -> REJECTED)
         d_n3 = tmp_path / "R62-NEITHER-03"
         d_n3.mkdir()
-        fx_n3 = write_release_fixture(d_n3, generated_at, case_count=1000, l2_green=True)
+        fx_n3 = write_release_fixture(d_n3, generated_at, l2_green=True)
         forged_dsr = json.loads(fx_n3["dsr_receipt_path"].read_text())
         forged_dsr["tamper_evidence"]["signature"]["signature_hex"] = "0" * 128
         fx_n3["dsr_receipt_path"].write_text(json.dumps(forged_dsr))
@@ -2276,7 +2323,7 @@ class TestReleaseEvidenceBinding:
         # R62-NEITHER-05 (authenticated consumption of RED L2 oracle -> stays FAIL)
         d_n5 = tmp_path / "R62-NEITHER-05"
         d_n5.mkdir()
-        fx_n5 = write_release_fixture(d_n5, generated_at, case_count=1000, l2_green=False)
+        fx_n5 = write_release_fixture(d_n5, generated_at, l2_green=False)
         p_n5 = subprocess.run(self._cli_release_args(fx_n5), cwd=ROOT, check=False, capture_output=True, text=True, timeout=30)
         results["R62-NEITHER-05"] = ("neither", p_n5.returncode == 0)
 
@@ -2284,7 +2331,7 @@ class TestReleaseEvidenceBinding:
         d_n6 = tmp_path / "R62-NEITHER-06"
         d_n6.mkdir()
         fx_n6 = write_release_fixture(
-            d_n6, generated_at, case_count=1000, l2_green=False, dsr_kwargs={"verdict_override": "GREEN"}
+            d_n6, generated_at, l2_green=False, dsr_kwargs={"verdict_override": "GREEN"}
         )
         p_n6 = subprocess.run(self._cli_release_args(fx_n6), cwd=ROOT, check=False, capture_output=True, text=True, timeout=30)
         results["R62-NEITHER-06"] = ("neither", p_n6.returncode == 0)

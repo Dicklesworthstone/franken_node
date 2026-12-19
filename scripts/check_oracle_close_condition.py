@@ -638,13 +638,11 @@ def validate_l1_corpus_binding(
     close-condition gate could report GREEN over a corpus the Rust gate
     refused, which is exactly the two-gates-drift bd-ry7d1 exists to prevent.
     """
+    from scripts.check_compat_registry import read_json_object
     try:
-        with open(corpus_results_path) as corpus_file:
-            corpus = json.load(corpus_file)
-    except (OSError, json.JSONDecodeError) as err:
+        corpus = read_json_object(corpus_results_path)
+    except (OSError, ValueError, RecursionError) as err:
         return [f"L1 corpus-results binding input unreadable: {err}"]
-    if not isinstance(corpus, dict):
-        return ["L1 corpus-results binding input must be a JSON object"]
     errors = []
     corpus_proof = corpus.get("proof_carrying_effects")
     evidence = data.get("evidence")
@@ -665,9 +663,57 @@ def validate_l1_corpus_binding(
             "copy (the two gate inputs have drifted; regenerate both via `franken-node ops "
             "proof-carrying-evidence --merge-corpus --merge-l1-verdict`)"
         ]
-    errors.extend(_validate_l1_corpus_pass_rate(corpus))
+    try:
+        errors.extend(_validate_l1_corpus_pass_rate(corpus))
+    except (TypeError, ValueError, AttributeError, OverflowError) as error:
+        errors.append(f"invalid L1 observations or totals: {error}")
     if require_runtime_triad:
-        errors.extend(_validate_release_runtime_triad(corpus))
+        errors.extend(_release_corpus_findings(corpus))
+    return errors
+
+
+def _release_corpus_findings(corpus: dict) -> list[str]:
+    """Require the actual checkout inventory, even when the report omits its floors."""
+    from scripts.check_compat_registry import release_corpus_snapshot
+    from scripts.check_compatibility_corpus_pass_gate import ONLINE_PROVENANCE, evaluate_gate
+
+    errors = _validate_release_runtime_triad(corpus)
+    metadata = corpus.get("corpus")
+    if not isinstance(metadata, dict) or metadata.get("provenance") != ONLINE_PROVENANCE:
+        errors.append("release corpus requires lockstep-oracle-run provenance")
+    rows = corpus.get("per_test_results")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return [*errors, "release corpus requires an array of measured cases"]
+    if any(row.get("status") not in ("pass", "fail") for row in rows):
+        errors.append("release corpus requires a measured pass or fail for every case")
+    try:
+        version, fixtures = release_corpus_snapshot()
+        if not isinstance(metadata, dict) or metadata.get("corpus_version") != version:
+            errors.append(f"release corpus_version does not match checkout inputs {version}")
+        seen = set()
+        mismatches = []
+        for row in rows:
+            tid = row.get("test_id")
+            expected = fixtures.get(tid)
+            if (tid in seen or expected is None
+                    or expected[:3] != (row.get("api_family"), row.get("band"), row.get("risk_band"))):
+                mismatches.append(tid)
+            seen.add(tid)
+        missing = sorted(fixtures.keys() - seen)
+        if mismatches or missing:
+            errors.append(
+                f"release corpus inventory mismatch: {len(missing)} missing {missing[:3]}, "
+                f"{len(mismatches)} unknown, duplicate or mislabeled {mismatches[:3]}"
+            )
+        gate = evaluate_gate(corpus)
+        if not gate["threshold_met"]:
+            errors.append(
+                f"release corpus below charter floors: overall={gate['overall_met']} "
+                f"families={gate['low_families']} bands={gate['low_bands']} "
+                f"undeclared={gate['undeclared_bands']} errors={gate['errored_count']}"
+            )
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
+        errors.append(f"invalid release corpus inputs: {error}")
     return errors
 
 
@@ -1060,11 +1106,10 @@ def validate_release_corpus_binding(
     now: datetime | None = None,
 ) -> list[str]:
     try:
-        corpus = json.loads(corpus_results_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as err:
+        from scripts.check_compat_registry import read_json_object
+        corpus = read_json_object(corpus_results_path)
+    except (OSError, ValueError, RecursionError) as err:
         return [f"release corpus evidence is unreadable: {err}"]
-    if not isinstance(corpus, dict):
-        return ["release corpus evidence must be a JSON object"]
     corpus_meta = corpus.get("corpus")
     if not isinstance(corpus_meta, dict):
         return ["release corpus evidence corpus object is missing"]
@@ -1204,12 +1249,16 @@ def compute_l1_oracle_input_digest(corpus_path: Path, l1_verdict_path: Path) -> 
 
     Mirrors `ops/close_condition.rs::compute_l1_oracle_input_digest` byte-for-byte.
     """
+    from scripts.check_compat_registry import read_json_object
+    return _l1_digest_from_document(read_json_object(corpus_path), l1_verdict_path)
+
+
+def _l1_digest_from_document(corpus_doc: dict, l1_verdict_path: Path) -> dict:
     from scripts.check_compatibility_corpus_pass_gate import (
         compute_result_digest,
         compute_runtime_observations_digest,
     )
 
-    corpus_doc = json.loads(corpus_path.read_text(encoding="utf-8"))
     verdict_doc = json.loads(l1_verdict_path.read_text(encoding="utf-8"))
     if not isinstance(corpus_doc, dict) or not isinstance(verdict_doc, dict):
         raise ValueError("L1 corpus results and verdict artifact must be JSON objects")
@@ -1789,7 +1838,11 @@ def verify_dsr_release_receipt(
 
         recomputed_l1_count: int | None = None
         try:
-            recomputed_l1 = compute_l1_oracle_input_digest(corpus_results_path, l1_verdict_path)
+            from scripts.check_compat_registry import read_json_object
+            corpus_doc = read_json_object(corpus_results_path)
+            recomputed_l1 = _l1_digest_from_document(corpus_doc, l1_verdict_path)
+            if core.get("verdict") == "GREEN":
+                errors.extend(_release_corpus_findings(corpus_doc))
             result["l1_recomputed_digest"] = recomputed_l1["digest"]
             recomputed_l1_count = recomputed_l1["case_count"]
             if not hmac.compare_digest(
