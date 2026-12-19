@@ -5,13 +5,17 @@
 //! status, proof coalescer decisions, debt ledger entries, and flight recorder
 //! artifacts to report economics and SLO compliance.
 
-use crate::ops::validation_broker::{ProofEvidenceSource, ValidationProofStatus};
+use crate::ops::validation_broker::{
+    ProofEvidenceSource, ProofStatusKind, ValidationErrorClass, ValidationExitKind,
+    ValidationProofStatus, ValidationReceipt,
+};
 use crate::ops::validation_proof_debt_ledger::{
     ValidationProofDebtClass, ValidationProofDebtLedger, ValidationProofDebtState,
+    build_validation_proof_debt_ledger,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const VALIDATION_PROOF_ECONOMICS_SCHEMA_VERSION: &str =
     "franken-node/validation-proof-economics/v1";
@@ -229,6 +233,77 @@ impl ValidationProofEconomicsGenerator {
         Self { slo_targets }
     }
 
+    /// Validate one supplied window before using any of its observations.
+    /// This checks the broker contract, not the authenticity of the producer.
+    pub fn generate_from_receipts_at(
+        &self,
+        receipts: &[ValidationReceipt],
+        now: DateTime<Utc>,
+    ) -> Result<Option<ValidationProofEconomicsReport>, String> {
+        let Some(first) = receipts.first() else {
+            return Ok(None);
+        };
+        let mut receipt_ids = BTreeSet::new();
+        let mut requests = BTreeSet::new();
+        let mut start_time = first.timing.started_at;
+        let mut end_time = first.timing.finished_at;
+        let mut statuses = Vec::with_capacity(receipts.len());
+        for (index, receipt) in receipts.iter().enumerate() {
+            let status = ValidationProofStatus::from_receipt(receipt, now)
+                .map_err(|error| format!("receipt {index}: {error}"))?;
+            if receipt.receipt_id.trim().is_empty()
+                || receipt.request_id.trim().is_empty()
+                || !receipt_ids.insert(&receipt.receipt_id)
+                || !requests.insert(&receipt.request_id)
+                || receipt.trust.git_commit.trim().is_empty()
+                || receipt.trust.git_commit != first.trust.git_commit
+            {
+                return Err(format!(
+                    "receipt {index}: missing, duplicate or mixed identity"
+                ));
+            }
+            let timing = &receipt.timing;
+            if timing.finished_at > now
+                || u64::try_from((timing.finished_at - timing.started_at).num_milliseconds())
+                    != Ok(timing.duration_ms)
+            {
+                return Err(format!("receipt {index}: inconsistent timing"));
+            }
+            let exit = &receipt.exit;
+            let terminal = match exit.kind {
+                ValidationExitKind::Success => {
+                    exit.code == Some(0)
+                        && exit.signal.is_none()
+                        && exit.error_class == ValidationErrorClass::None
+                        && !exit.retryable
+                }
+                ValidationExitKind::Failed => {
+                    exit.code.is_some_and(|code| code != 0)
+                        || exit.signal.is_some_and(|signal| signal > 0)
+                }
+                ValidationExitKind::Timeout => exit.code != Some(0),
+                ValidationExitKind::SourceOnly | ValidationExitKind::Cancelled => false,
+            };
+            if !terminal || receipt.classifications.source_only_fallback {
+                return Err(format!(
+                    "receipt {index}: expected a completed execution outcome"
+                ));
+            }
+            start_time = start_time.min(timing.started_at);
+            end_time = end_time.max(timing.finished_at);
+            statuses.push(status);
+        }
+        let ledger = build_validation_proof_debt_ledger(&statuses, now, std::iter::empty::<&str>());
+        let period = EconomicsReportingPeriod {
+            start_time,
+            end_time,
+            duration_seconds: (end_time - start_time).num_seconds().unsigned_abs(),
+        };
+        Ok(Some(
+            self.generate_report_at(&statuses, &ledger, period, now),
+        ))
+    }
+
     /// Generate economics report from validation proof status entries.
     pub fn generate_report(
         &self,
@@ -236,13 +311,25 @@ impl ValidationProofEconomicsGenerator {
         debt_ledger: &ValidationProofDebtLedger,
         reporting_period: EconomicsReportingPeriod,
     ) -> ValidationProofEconomicsReport {
-        let generated_at = Utc::now();
+        self.generate_report_at(proof_statuses, debt_ledger, reporting_period, Utc::now())
+    }
 
-        // Calculate summary metrics
-        let summary = self.calculate_summary(proof_statuses, debt_ledger, generated_at);
+    fn generate_report_at(
+        &self,
+        proof_statuses: &[ValidationProofStatus],
+        debt_ledger: &ValidationProofDebtLedger,
+        reporting_period: EconomicsReportingPeriod,
+        generated_at: DateTime<Utc>,
+    ) -> ValidationProofEconomicsReport {
+        let mut summary = self.calculate_summary(proof_statuses, debt_ledger, generated_at);
 
         // Check SLO compliance
         let slo_compliance = self.calculate_slo_compliance(&summary, proof_statuses);
+        summary.slo_breach_count = slo_compliance
+            .slo_metrics
+            .iter()
+            .filter(|metric| metric.status == SloStatus::Breach)
+            .count();
 
         // Generate economics breakdown
         let economics_breakdown =
@@ -286,6 +373,16 @@ impl ValidationProofEconomicsGenerator {
 
             // Count failures by type
             match status.proof_source {
+                ProofEvidenceSource::FreshExecution if status.status == ProofStatusKind::Failed => {
+                    if status.exit.as_ref().is_some_and(|exit| {
+                        exit.retryable || exit.kind == ValidationExitKind::Timeout
+                    }) {
+                        retryable_worker_infra_failure_count =
+                            retryable_worker_infra_failure_count.saturating_add(1);
+                    } else {
+                        product_failure_count = product_failure_count.saturating_add(1);
+                    }
+                }
                 ProofEvidenceSource::CoalescerRejected => {
                     product_failure_count = product_failure_count.saturating_add(1);
                 }
@@ -315,13 +412,6 @@ impl ValidationProofEconomicsGenerator {
             }
         }
 
-        // Calculate SLO breaches (simplified for now)
-        let slo_breach_count = if queue_debt_count > self.slo_targets.max_queue_depth {
-            1
-        } else {
-            0
-        };
-
         EconomicsSummary {
             duplicate_proofs_avoided,
             worker_time_saved_seconds,
@@ -331,7 +421,7 @@ impl ValidationProofEconomicsGenerator {
             product_failure_count,
             retryable_worker_infra_failure_count,
             starvation_risk_count,
-            slo_breach_count,
+            slo_breach_count: 0,
         }
     }
 
@@ -340,6 +430,12 @@ impl ValidationProofEconomicsGenerator {
         summary: &EconomicsSummary,
         proof_statuses: &[ValidationProofStatus],
     ) -> SloComplianceStatus {
+        if proof_statuses.is_empty() && summary.queue_debt_count == 0 {
+            return SloComplianceStatus {
+                overall_status: SloStatus::Unknown,
+                slo_metrics: Vec::new(),
+            };
+        }
         let mut slo_metrics = Vec::new();
 
         // Queue depth SLO
@@ -362,12 +458,19 @@ impl ValidationProofEconomicsGenerator {
 
         // Failure rate SLO
         let total_proofs = proof_statuses.len();
-        let failure_rate = if total_proofs > 0 {
-            (summary.product_failure_count + summary.retryable_worker_infra_failure_count) as f64
-                / total_proofs as f64
-        } else {
-            0.0
-        };
+        if total_proofs == 0 {
+            return SloComplianceStatus {
+                overall_status: if queue_depth_status == SloStatus::Breach {
+                    SloStatus::Breach
+                } else {
+                    SloStatus::Unknown
+                },
+                slo_metrics,
+            };
+        }
+        let failure_rate = (summary.product_failure_count
+            + summary.retryable_worker_infra_failure_count) as f64
+            / total_proofs as f64;
 
         let failure_rate_status = if failure_rate > self.slo_targets.max_failure_rate {
             SloStatus::Breach
@@ -526,11 +629,13 @@ impl ValidationProofEconomicsGenerator {
                 group.time_saved_seconds = group.time_saved_seconds.saturating_add(60);
             }
 
-            match status.proof_source {
-                ProofEvidenceSource::CoalescerRejected | ProofEvidenceSource::Unknown => {
-                    group.failure_count = group.failure_count.saturating_add(1);
-                }
-                _ => {}
+            if matches!(
+                status.proof_source,
+                ProofEvidenceSource::CoalescerRejected | ProofEvidenceSource::Unknown
+            ) || (status.proof_source == ProofEvidenceSource::FreshExecution
+                && status.status == ProofStatusKind::Failed)
+            {
+                group.failure_count = group.failure_count.saturating_add(1);
             }
         }
 
@@ -559,10 +664,7 @@ impl Default for ValidationProofEconomicsGenerator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::validation_broker::{
-        DigestRef, ProofStatusKind, QueueState, TimeoutClass, ValidationErrorClass, ValidationExit,
-        ValidationExitKind,
-    };
+    use crate::ops::validation_broker::{DigestRef, QueueState, TimeoutClass, ValidationExit};
     use crate::ops::validation_proof_debt_ledger::{
         ValidationProofDebtLedgerEntry, ValidationProofDebtLedgerSummary,
     };
@@ -678,6 +780,38 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn receipt_window_rejects_repeated_stale_and_contradictory_evidence() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../artifacts/validation_broker/validation_broker_fixtures.v1.json"
+        ))
+        .unwrap();
+        let now = serde_json::from_value(fixture["validation_time"].clone()).unwrap();
+        let mut row: ValidationReceipt =
+            serde_json::from_value(fixture["valid_receipts"][0].clone()).unwrap();
+        let generator = ValidationProofEconomicsGenerator::new();
+        let evaluate = |rows: &[ValidationReceipt]| generator.generate_from_receipts_at(rows, now);
+        assert!(evaluate(&[]).unwrap().is_none());
+        let single = evaluate(std::slice::from_ref(&row)).unwrap().unwrap();
+        assert_eq!(single.reporting_period.duration_seconds, 1320);
+        assert_eq!(single.slo_compliance.overall_status, SloStatus::Compliant);
+        assert!(evaluate(&[row.clone(), row.clone()]).is_err());
+        let mut other = row.clone();
+        other.receipt_id.push('2');
+        assert!(evaluate(&[row.clone(), other]).is_err());
+        row.exit.code = Some(1);
+        assert!(evaluate(std::slice::from_ref(&row)).is_err());
+        row.exit.kind = ValidationExitKind::Failed;
+        row.exit.error_class = ValidationErrorClass::TestFailure;
+        let failed = evaluate(std::slice::from_ref(&row)).unwrap().unwrap();
+        assert_eq!(failed.slo_compliance.overall_status, SloStatus::Breach);
+        assert_eq!(failed.summary.product_failure_count, 1);
+        assert_eq!(failed.summary.slo_breach_count, 1);
+        assert_eq!(failed.groupings.by_bead_id[&row.bead_id].failure_count, 1);
+        row.timing.freshness_expires_at = now;
+        assert!(evaluate(&[row]).is_err());
     }
 
     #[test]

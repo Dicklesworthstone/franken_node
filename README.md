@@ -1855,7 +1855,7 @@ receipt signing key, and emit `franken-node/deploy-cli/v1` with `--json`
 | `franken-node ops swarm-scenario` | Execute or list deterministic swarm scenarios over file-backed fleet, replay, and timeline contracts. Flags: `--scenario`, `--spec`, `--workspace`, `--list`, `--json`. |
 | `franken-node ops fault-schedule-audit` | Run deterministic virtual transport fault campaigns and DPOR control-plane schedule exploration. Flags: `--seeds`, `--messages-per-run`, `--dpor-time-budget-secs`, `--json`. |
 | `franken-node ops storage-schema-audit` | Materialize and independently introspect the 21-domain `sqlmodel` DDL, then inventory live workspace schemas. Require explicit live evidence with `--require-live [all\|telemetry,fleet_state,trust_card_registry,native_sessions]`; an empty inventory is unqualified. Flags: `--workspace`, `--require-live`, `--bootstrap-telemetry`, `--structured-logs-jsonl`, `--json` (`franken-node/ops-storage-schema-audit-cli/v2`). |
-| `franken-node ops dgis-fixture-suite` | Evaluate DGIS maintainer/publisher fragility fixtures, deterministic npm graph seeds, and validation-proof economics SLO reports. Flags: `--fixture-file`, `--seed-file`, `--json`. |
+| `franken-node ops dgis-fixture-suite` | Check fragility fixtures and seed graph invariants. Use `--self-test-fixture`, `--fixture-file` or `--seed-file`. Optional `--graph-file` checks a saved graph and `--proof-receipts` evaluates broker outcomes. Supports `--json`. |
 | `franken-node ops operator-console` | Run the interactive `frankentui::Model` operator console over live workspace `doctor` and `fleet` stores (`--keys` event script or `--interactive-stdin` event loop). Flags: `--workspace`, `--zone`, `--keys`, `--interactive-stdin`, `--width`, `--height`, `--structured-logs-jsonl`, `--json`. |
 | `franken-node ops contract-and-transport-audit` | Audit live operator JSON output contracts alongside W3C trace correlation, anti-amplification bounds, control-frame decode guardrails, pre-staging budgets, and strict loop checkpoint guards. Flags: `--workspace`, `--trace-id`, `--json`. |
 | `franken-node doctor workspace-pressure` | Probe local disk, memory, RCH slots, and build counts; apply balanced/conservative/permissive pressure policy. Default human report is stdout. `--human-output <path>` writes that report to a file (not a boolean flag). Flags: `--json`, `--output`, `--human-output`, `--conservative`, `--permissive` (failures `franken-node/doctor-error-cli/v1`). |
@@ -2076,6 +2076,22 @@ precedence and failed reads stop the command. A project scan reports the
 archetype template separately from observed capabilities. Only the explicit
 kit self-test runs the sample activation, cohort, device registration and
 reference signature checks. A successful scan can still find migration blockers.
+
+`ops dgis-fixture-suite` reports separate sources for the fragility fixtures,
+the graph seed and the proof receipts. All results are offline. A file containing
+a copy of a built-in fixture is still fixture evidence. The graph check compares
+typed nodes, directed edges, deduplicated observations and observed time bounds
+against the seed. Pass `--graph-file graph.json` to check a saved `WindowedGraph`
+against the same expectations. A missing edge fails the command.
+
+Without receipts the fixture checks can pass while proof economics remain
+`unavailable`. To require a measurement, add `--proof-receipts receipts.json`
+with a JSON array of fresh validation-broker execution receipts for one revision.
+The CLI checks receipt and request identities, timing and execution outcomes.
+Its report identifies the input by SHA-256. Empty, stale, duplicate, incomplete
+or mixed-revision inputs and SLO breaches fail the command. The CLI and JSONL
+diagnostic retain the outcome separately from the graph result. These checks
+do not authenticate the receipt issuer or qualify a release.
 
 Add `--structured-logs-jsonl` to these commands or to `bench run` for evidence
 classification and input provenance on stderr. Use `--json` to keep human
@@ -2473,7 +2489,7 @@ feature.
 | **Zero-knowledge compliance attestations** | `security::zk_attestation` | Zero-trusted-setup Ristretto255 Pedersen commitments + Fiat–Shamir CDS94 Schnorr OR-proofs with authenticated validity windows (`zka-ristretto255-v3.0`) | Yes: `trust zk-attest` and `verify zk-attestation`; verification requires independently approved parameters through `--trusted-params-sha256` |
 | **Evidence ledger** | `observability::evidence_ledger` | Append-only Ed25519-signed decision log, hash-chain prev-entry linkage, replay-attack detection, bounded capacity with eviction, optional spill-to-disk | Yes: `run` (including preflight refusals), `trust revoke`, `trust quarantine`, `trust release` and `fleet release` append signed, hash-chained entries to `.franken-node/state/evidence-ledger.db` (fleet decisions go beside the fleet state directory); `verify transparency-log` checks it |
 | **Remote capability tokens** | `security::remote_cap`, `remote::*` | Scope-bound, single-use-optional Ed25519 tokens with endpoint binding | Yes: `remotecap`, `trust scan --deep/--audit`, `trust sync`, `init` |
-| **DGIS adversarial topology** | `security::dgis`, `dgis::*` | Dependency contagion simulator, fragility model, SPOF detection, immunization planner | Yes: `trust scan --deep` scores maintainer fragility; `ops dgis-fixture-suite` executes the 10-fixture contagion, SPOF, blast-radius, and immunization planner suite |
+| **DGIS adversarial topology** | `security::dgis`, `dgis::*` | Dependency contagion simulator, fragility model, SPOF detection, immunization planner | `trust scan --deep` scores maintainer fragility. `ops dgis-fixture-suite --self-test-fixture` evaluates ten fragility fixtures and verifies a deterministic seed graph. |
 | **BPET evolution risk scorer** | `security::bpet`, `migration::bpet_migration_gate` | Phenotype feature extraction, calibration benchmark, exchangeability transfer, topology risk delta during rollout | Yes: `trust observe` records BPET camouflage signals on trust cards and `trust calibrate-conformal --include-bpet-benchmark` emits signed `bpet.calibration_artifact.v1` + exchangeability transfer reports (`bpet_migration_gate`: `feature:admin-tools`) |
 | **ATC adversarial trajectory checker** | `security::trajectory_gaming` + `federation::atc_*` | Camouflage detection severity, ATC participation weighting, reciprocity tracking | Partly: `trust observe` authenticates collector-attributed package measurements and persists BPET camouflage findings on trust cards; federation weighting/reciprocity remains gated (`feature:advanced-features`) |
 | **VEF execution receipts** | `vef::*` | Ed25519 + binary Merkle-transparency proof service (`Ed25519MerkleTransparencyV1`), generator, scheduler, verifier, linked receipt chain, fail-closed verification | Yes: `trust vef-prove` and `verify vef-proof` run the full constraint compiler, receipt chain, scheduler, `Ed25519MerkleTransparencyV1` proof service, evidence capsule, and control-transition gate; `debug evidence` verifies `vef::evidence_capsule` |

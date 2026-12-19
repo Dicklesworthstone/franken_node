@@ -4272,6 +4272,14 @@ pub struct OpsDgisFixtureSuiteArgs {
     #[arg(long)]
     pub seed_file: Option<PathBuf>,
 
+    /// Also compare a saved WindowedGraph JSON document with the selected seed.
+    #[arg(long)]
+    pub graph_file: Option<PathBuf>,
+
+    /// Evaluate an explicit JSON array of fresh validation-broker execution receipts.
+    #[arg(long)]
+    pub proof_receipts: Option<PathBuf>,
+
     /// Emit `franken-node/ops-dgis-fixture-suite-cli/v1` JSON.
     #[arg(long)]
     pub json: bool,

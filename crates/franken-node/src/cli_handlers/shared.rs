@@ -1843,18 +1843,24 @@ pub(crate) fn emit_audit_diagnostic(
     report: &serde_json::Value,
 ) -> Result<()> {
     if flags.structured_logs_jsonl {
-        write_json_line(
-            std::io::stderr().lock(),
-            &serde_json::json!({
-                "command": report["command"],
-                "ok": report["ok"],
-                "source": report["source"],
-                "input_source": report["input_source"],
-                "evidence_class": report["evidence_class"],
-                "live_state_backed": report["live_state_backed"],
-            }),
-            false,
-        )?;
+        let mut diagnostic = serde_json::json!({
+            "command": report["command"],
+            "ok": report["ok"],
+            "source": report["source"],
+            "input_source": report["input_source"],
+            "evidence_class": report["evidence_class"],
+            "live_state_backed": report["live_state_backed"],
+        });
+        if let Some(economics) = report.get("proof_economics_slo") {
+            diagnostic["proof_economics_slo"] = serde_json::json!({
+                "source": economics["source"],
+                "receipt_count": economics["receipt_count"],
+                "overall_slo_status": economics["overall_slo_status"],
+                "input_digest": economics["input_digest"],
+            });
+            diagnostic["invariants_passed"] = report["graph_seed"]["invariants_passed"].clone();
+        }
+        write_json_line(std::io::stderr().lock(), &diagnostic, false)?;
     }
     Ok(())
 }

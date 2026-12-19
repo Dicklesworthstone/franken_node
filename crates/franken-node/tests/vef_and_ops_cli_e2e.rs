@@ -985,6 +985,153 @@ fn audit_json_ok(workspace: &Path, args: &[&str], expected_source: &str) -> Valu
 }
 
 #[test]
+fn dgis_preserves_section_origins_and_refuses_a_missing_edge() {
+    use frankenengine_node::dgis::fragility_fixtures::synthesize_single_maintainer_dominant;
+    use frankenengine_node::dgis::graph_seeds::{
+        build_windowed_graph_from_seed, realistic_npm_topology,
+    };
+
+    let dir = TempDir::new().expect("workspace");
+    let root = dir.path();
+    let fixture = synthesize_single_maintainer_dominant();
+    std::fs::write(
+        root.join("fixture.json"),
+        serde_json::to_vec(&fixture).unwrap(),
+    )
+    .unwrap();
+    let mut seed = realistic_npm_topology();
+    seed.observations.push(seed.observations[0].clone());
+    std::fs::write(root.join("seed.json"), serde_json::to_vec(&seed).unwrap()).unwrap();
+    for (custom, seeded) in [(true, false), (false, true), (true, true)] {
+        let mut args = vec!["ops", "dgis-fixture-suite", "--json"];
+        if custom {
+            args.extend(["--fixture-file", "fixture.json"]);
+        }
+        if seeded {
+            args.extend(["--seed-file", "seed.json"]);
+        }
+        let report = audit_json_ok(root, &args, "custom_fixture_or_seed_file");
+        assert_eq!(report["live_state_backed"], false);
+        assert_eq!(report["fragility_suite"]["live_state_backed"], false);
+        assert_eq!(
+            report["fragility_suite"]["total_fixtures"],
+            if custom { 11 } else { 10 }
+        );
+        let graph = &report["graph_seed"];
+        assert_eq!(
+            graph["source"],
+            if seeded {
+                "custom_seed_fixture"
+            } else {
+                "builtin_seed_fixture"
+            }
+        );
+        assert_eq!(graph["invariants_passed"], true);
+        assert_eq!(graph["live_state_backed"], false);
+        assert_eq!(
+            report["proof_economics_slo"]["overall_slo_status"],
+            "unavailable"
+        );
+        if seeded {
+            assert!(
+                graph["unique_observations"].as_u64().unwrap()
+                    < graph["observation_count"].as_u64().unwrap()
+            );
+        }
+    }
+
+    let mut graph = build_windowed_graph_from_seed(&seed).unwrap();
+    let args = [
+        "ops",
+        "dgis-fixture-suite",
+        "--seed-file",
+        "seed.json",
+        "--graph-file",
+        "graph.json",
+        "--json",
+    ];
+    std::fs::write(root.join("graph.json"), serde_json::to_vec(&graph).unwrap()).unwrap();
+    assert_eq!(
+        json_ok(root, &args)["graph_seed"]["supplied_graph_check"]["passed"],
+        true
+    );
+    graph
+        .edges
+        .pop()
+        .expect("remove one edge without changing any node");
+    std::fs::write(root.join("graph.json"), serde_json::to_vec(&graph).unwrap()).unwrap();
+    let failed = json_err(root, &args);
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["graph_seed"]["invariants_passed"], false);
+    let check = &failed["graph_seed"]["supplied_graph_check"];
+    assert_eq!(check["nodes_match"], true);
+    assert_eq!(check["edges_match"], false);
+}
+
+#[test]
+fn dgis_audit_consumer_distinguishes_unavailable_compliant_and_breached_windows() {
+    let dir = TempDir::new().expect("workspace");
+    let root = dir.path();
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../artifacts/validation_broker/validation_broker_fixtures.v1.json"
+    ))
+    .unwrap();
+    let mut receipt = fixtures["valid_receipts"][0].clone();
+    let now = chrono::Utc::now();
+    receipt["timing"] = json!({
+        "started_at": now - chrono::Duration::minutes(2),
+        "finished_at": now - chrono::Duration::minutes(1),
+        "duration_ms": 60000,
+        "freshness_expires_at": now + chrono::Duration::hours(1),
+    });
+    let mut failure = receipt.clone();
+    failure["exit"]["kind"] = json!("failed");
+    failure["exit"]["error_class"] = json!("test_failure");
+    failure["exit"]["code"] = json!(1);
+    let args = [
+        "ops",
+        "dgis-fixture-suite",
+        "--self-test-fixture",
+        "--proof-receipts",
+        "receipts.json",
+        "--structured-logs-jsonl",
+        "--json",
+    ];
+    for (rows, label, ok) in [
+        (json!([]), "unavailable", false),
+        (json!([receipt]), "compliant", true),
+        (json!([failure]), "breach", false),
+    ] {
+        std::fs::write(root.join("receipts.json"), rows.to_string()).unwrap();
+        let out = cli(root, &args);
+        let report: Value = serde_json::from_slice(&out.stdout).expect("report");
+        let log: Value = serde_json::from_slice(&out.stderr).expect("audit log");
+        assert_eq!(out.status.success(), ok, "{report}");
+        for document in [&report, &log] {
+            assert_eq!(document["ok"], ok);
+            assert_eq!(document["live_state_backed"], false);
+            let slo = &document["proof_economics_slo"];
+            assert_eq!(slo["overall_slo_status"], label);
+            assert_eq!(slo["receipt_count"], rows.as_array().unwrap().len());
+            assert_eq!(slo["source"], "supplied_broker_receipts");
+        }
+        let economics = &report["proof_economics_slo"]["report"];
+        if label == "unavailable" {
+            assert!(economics.is_null());
+        } else {
+            assert_eq!(economics["reporting_period"]["duration_seconds"], 60);
+            assert_eq!(
+                economics["summary"]["slo_breach_count"],
+                if ok { 0 } else { 1 }
+            );
+        }
+    }
+    let human = cli(root, &args[..6]);
+    assert!(!human.status.success());
+    assert!(String::from_utf8_lossy(&human.stdout).contains("proof_economics=breach"));
+}
+
+#[test]
 fn ops_dgis_fixture_suite_and_migrate_kit_plan_cli_e2e() {
     let dir = TempDir::new().expect("tempdir");
 

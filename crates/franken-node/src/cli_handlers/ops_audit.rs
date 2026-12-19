@@ -1172,13 +1172,15 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
         synthesize_multi_quorum_publishers, synthesize_org_concentrated, synthesize_orphaned_pkg,
         synthesize_single_maintainer_dominant, synthesize_well_distributed_maintainers,
     };
+    use frankenengine_node::dgis::graph_ingestion::WindowedGraph;
     use frankenengine_node::dgis::graph_seeds::{
         build_windowed_graph_from_seed, load_seed_from_json, realistic_npm_topology,
         seed_expected_invariants,
     };
     use frankenengine_node::observability::validation_proof_economics::{
-        EconomicsReportingPeriod, ValidationProofEconomicsGenerator,
+        SloStatus, VALIDATION_PROOF_ECONOMICS_SCHEMA_VERSION, ValidationProofEconomicsGenerator,
     };
+    use ops::validation_broker::{DigestRef, ValidationReceipt};
 
     let custom_inputs_provided = args.fixture_file.is_some() || args.seed_file.is_some();
     let source = crate::audit_input_source(
@@ -1199,7 +1201,7 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
         synthesize_multi_quorum_publishers(),
     ];
     if let Some(fixture_path) = &args.fixture_file {
-        let raw = std::fs::read_to_string(fixture_path)
+        let raw = bounded_read_to_string(fixture_path, MAX_EVIDENCE_INPUT_BYTES)
             .with_context(|| format!("failed reading fixture {}", fixture_path.display()))?;
         let custom = load_fixture_from_json(&raw)
             .map_err(|err| anyhow::anyhow!("invalid fragility fixture JSON: {err}"))?;
@@ -1222,7 +1224,7 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
     }
 
     let seed = if let Some(seed_path) = &args.seed_file {
-        let raw = std::fs::read_to_string(seed_path)
+        let raw = bounded_read_to_string(seed_path, MAX_EVIDENCE_INPUT_BYTES)
             .with_context(|| format!("failed reading seed {}", seed_path.display()))?;
         load_seed_from_json(&raw)
             .map_err(|err| anyhow::anyhow!("invalid graph seed JSON: {err}"))?
@@ -1234,36 +1236,44 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
     let windowed_graph = build_windowed_graph_from_seed(&seed)
         .map_err(|err| anyhow::anyhow!("failed building windowed graph from seed: {err}"))?;
     let expected_invariants = seed_expected_invariants(&seed);
-
-    let now = Utc::now();
-    let economics_gen = ValidationProofEconomicsGenerator::new();
-    let debt_ledger = ops::validation_proof_debt_ledger::ValidationProofDebtLedger {
-        schema_version: "1.0".to_string(),
-        generated_at: now,
-        summary: ops::validation_proof_debt_ledger::ValidationProofDebtLedgerSummary {
-            total_entries: 0,
-            retryable_entries: 0,
-            blocked_entries: 0,
-            stale_entries: 0,
-            product_failures: 0,
-            source_only_fallbacks: 0,
-            proof_cache_reuses: 0,
-            entries_blocking_other_beads: 0,
-            by_class: BTreeMap::new(),
-        },
-        entries: Vec::new(),
+    let built = expected_invariants.check(&windowed_graph);
+    let replay = if let Some(path) = &args.graph_file {
+        let raw = bounded_read_to_string(path, MAX_EVIDENCE_INPUT_BYTES)
+            .with_context(|| format!("failed reading graph {}", path.display()))?;
+        let graph: WindowedGraph = serde_json::from_str(&raw).context("invalid WindowedGraph")?;
+        Some(expected_invariants.check(&graph))
+    } else {
+        None
     };
-    let economics_report = economics_gen.generate_report(
-        &[],
-        &debt_ledger,
-        EconomicsReportingPeriod {
-            start_time: now,
-            end_time: now,
-            duration_seconds: 60,
-        },
-    );
+    let graph_ok = built.passed && replay.as_ref().is_none_or(|check| check.passed);
 
-    let ok = passed_fixtures == verdicts.len() && !windowed_graph.nodes.is_empty();
+    let (receipts, input_digest) = if let Some(path) = &args.proof_receipts {
+        let raw = bounded_read_to_string(path, MAX_EVIDENCE_INPUT_BYTES)
+            .with_context(|| format!("failed reading proof receipts {}", path.display()))?;
+        let rows: Vec<ValidationReceipt> =
+            serde_json::from_str(&raw).context("invalid validation receipt array")?;
+        (rows, Some(DigestRef::sha256(raw.as_bytes())))
+    } else {
+        (Vec::new(), None)
+    };
+    let economics = ValidationProofEconomicsGenerator::new()
+        .generate_from_receipts_at(&receipts, Utc::now())
+        .map_err(anyhow::Error::msg)?;
+    let slo = economics
+        .as_ref()
+        .map(|report| report.slo_compliance.overall_status);
+    let economics_ok = match slo {
+        Some(SloStatus::Breach | SloStatus::Unknown) => false,
+        Some(SloStatus::Compliant | SloStatus::Warning) => true,
+        None => args.proof_receipts.is_none(),
+    };
+    let slo_label = match slo {
+        None | Some(SloStatus::Unknown) => "unavailable",
+        Some(SloStatus::Breach) => "breach",
+        Some(SloStatus::Compliant) => "compliant",
+        Some(SloStatus::Warning) => "warning",
+    };
+    let ok = passed_fixtures == verdicts.len() && graph_ok && economics_ok;
     let payload = serde_json::json!({
         "schema_version": "franken-node/ops-dgis-fixture-suite-cli/v1",
         "command": "ops.dgis-fixture-suite",
@@ -1281,28 +1291,34 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
         "live_state_backed": false,
         "ok": ok,
         "fragility_suite": {
+            "source": if args.fixture_file.is_some() { "builtin_and_custom_fixtures" } else { "builtin_fixtures" },
+            "live_state_backed": false,
             "total_fixtures": verdicts.len(),
             "passed_fixtures": passed_fixtures,
             "verdicts": verdicts,
         },
         "graph_seed": {
+            "source": if args.seed_file.is_some() { "custom_seed_fixture" } else { "builtin_seed_fixture" },
+            "live_state_backed": false,
             "name": seed.name,
             "observation_count": seed.observations.len(),
             "node_count": windowed_graph.nodes.len(),
             "edge_count": windowed_graph.edges.len(),
-            "expected_invariants": {
-                "expected_unique_package_versions": expected_invariants.expected_unique_package_versions,
-                "expected_unique_maintainers": expected_invariants.expected_unique_maintainers,
-                "expected_unique_dependency_targets": expected_invariants.expected_unique_dependency_targets,
-                "min_total_nodes": expected_invariants.min_total_nodes,
-                "min_total_edges": expected_invariants.min_total_edges,
-                "total_observations": expected_invariants.total_observations,
-                "expected_unique_observations": expected_invariants.expected_unique_observations,
-            },
+            "unique_observations": windowed_graph.total_observations,
+            "expected_invariants": expected_invariants,
+            "constructed_graph_check": built,
+            "supplied_graph_check": replay,
+            "invariants_passed": graph_ok,
         },
         "proof_economics_slo": {
-            "schema_version": economics_report.schema_version,
-            "overall_slo_status": format!("{:?}", economics_report.slo_compliance.overall_status),
+            "schema_version": VALIDATION_PROOF_ECONOMICS_SCHEMA_VERSION,
+            "source": if args.proof_receipts.is_some() { "supplied_broker_receipts" } else { "none" },
+            "live_state_backed": false,
+            "input_digest": input_digest,
+            "git_commit": receipts.first().map(|r| &r.trust.git_commit),
+            "receipt_count": receipts.len(),
+            "overall_slo_status": slo_label,
+            "report": economics,
         },
     });
 
@@ -1311,12 +1327,13 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
-            "ops dgis-fixture-suite: source={source} ok={} passed={}/{} seed_nodes={} seed_edges={}",
+            "ops dgis-fixture-suite: source={source} ok={} passed={}/{} seed_nodes={} seed_edges={} invariants_passed={graph_ok} proof_economics={slo_label} receipts={}",
             ok,
             passed_fixtures,
             verdicts.len(),
             windowed_graph.nodes.len(),
-            windowed_graph.edges.len()
+            windowed_graph.edges.len(),
+            receipts.len()
         );
     }
     if !ok {
@@ -1324,7 +1341,7 @@ pub(crate) fn handle_ops_dgis_fixture_suite(args: &OpsDgisFixtureSuiteArgs) -> R
             fail_closed_after_json();
         }
         anyhow::bail!(
-            "dgis fixture suite failed closed ({passed_fixtures}/{} passed)",
+            "dgis fixture suite failed closed ({passed_fixtures}/{} fixtures passed, graph_ok={graph_ok}, economics={slo_label})",
             verdicts.len()
         );
     }

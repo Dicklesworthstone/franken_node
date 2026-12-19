@@ -34,13 +34,13 @@
 //!   arithmetic on every accumulator surface.
 //! * No unsafe: `#![forbid(unsafe_code)]` is inherited from `lib.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dgis::graph_ingestion::{
-    IngestError, IngestionPipeline, ManifestObservation, WindowedGraph, dependency_node_id,
-    finalize_window, ingest, maintainer_node_id, package_node_id,
+    EdgeKind, IngestError, IngestionPipeline, ManifestObservation, NodeKind, WindowedGraph,
+    dependency_node_id, finalize_window, ingest, maintainer_node_id, package_node_id,
 };
 
 /// Hard cap on observations a single seed may declare. The realistic-npm
@@ -142,7 +142,7 @@ impl GraphSeed {
 /// [`seed_expected_invariants`]. Downstream tests assert on these so a
 /// regression in the ingestion pipeline is caught immediately rather than
 /// having to diff full graph dumps.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SeedInvariants {
     /// Number of unique `(package_name, version)` tuples observed.
     pub expected_unique_package_versions: usize,
@@ -163,6 +163,60 @@ pub struct SeedInvariants {
     pub total_observations: usize,
     /// Unique observation count after canonical-hash deduplication.
     pub expected_unique_observations: usize,
+    #[serde(skip)]
+    nodes: BTreeMap<String, NodeKind>,
+    #[serde(skip)]
+    edges: BTreeSet<(String, String, EdgeKind)>,
+    #[serde(skip)]
+    window: (i64, i64),
+}
+
+/// Structural comparison with the seed, independent of the ingestion pipeline.
+#[derive(Debug, Serialize)]
+pub struct SeedGraphCheck {
+    pub nodes_match: bool,
+    pub edges_match: bool,
+    pub observation_count_matches: bool,
+    pub window_matches: bool,
+    pub passed: bool,
+}
+
+impl SeedInvariants {
+    /// Equal lengths alone would miss a substituted endpoint, kind or duplicate.
+    #[must_use]
+    pub fn check(&self, graph: &WindowedGraph) -> SeedGraphCheck {
+        let mut nodes = self.nodes.iter().collect::<BTreeMap<_, _>>();
+        let nodes_match = graph.nodes.len() == self.min_total_nodes
+            && graph
+                .nodes
+                .iter()
+                .all(|node| nodes.remove(&node.id) == Some(&node.kind))
+            && nodes.is_empty();
+        let mut edges = self
+            .edges
+            .iter()
+            .map(|(from, to, kind)| (from, to, *kind))
+            .collect::<BTreeSet<_>>();
+        let edges_match = graph.edges.len() == self.min_total_edges
+            && graph.edges.iter().all(|edge| {
+                edge.validate().is_ok() && edges.remove(&(&edge.from, &edge.to, edge.kind))
+            })
+            && edges.is_empty();
+        let observation_count_matches =
+            usize::try_from(graph.total_observations) == Ok(self.expected_unique_observations);
+        let window_matches = (graph.window_start, graph.window_end) == self.window;
+        SeedGraphCheck {
+            nodes_match,
+            edges_match,
+            observation_count_matches,
+            window_matches,
+            passed: self.total_observations != 0
+                && nodes_match
+                && edges_match
+                && observation_count_matches
+                && window_matches,
+        }
+    }
 }
 
 /// Parse a `GraphSeed` from a JSON string, enforcing every hardening
@@ -728,31 +782,30 @@ pub fn build_windowed_graph_from_seed(seed: &GraphSeed) -> Result<WindowedGraph,
 /// compare the pipeline's output against these expected counts; any drift
 /// signals an ingestion regression.
 pub fn seed_expected_invariants(seed: &GraphSeed) -> SeedInvariants {
-    use std::collections::BTreeSet;
-
     let mut unique_pkg_versions: BTreeSet<(String, String)> = BTreeSet::new();
     let mut unique_maintainers: BTreeSet<String> = BTreeSet::new();
     let mut unique_dep_targets: BTreeSet<String> = BTreeSet::new();
     let mut unique_obs_hashes: BTreeSet<[u8; 32]> = BTreeSet::new();
-    let mut unique_maintained_edges: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut unique_depends_edges: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut nodes = BTreeMap::new();
+    let mut edges = BTreeSet::new();
 
     for obs in &seed.observations {
         unique_pkg_versions.insert((obs.package_name.clone(), obs.version.clone()));
-        for m in &obs.maintainers {
-            unique_maintainers.insert(m.clone());
-        }
-        for dep_name in obs.dependencies.keys() {
-            unique_dep_targets.insert(dep_name.clone());
-        }
         unique_obs_hashes.insert(crate::dgis::graph_ingestion::observation_hash(obs));
 
         let pkg_id = package_node_id(&obs.package_name, &obs.version);
+        nodes.insert(pkg_id.clone(), NodeKind::Package);
         for m in &obs.maintainers {
-            unique_maintained_edges.insert((pkg_id.clone(), maintainer_node_id(m)));
+            unique_maintainers.insert(m.clone());
+            let id = maintainer_node_id(m);
+            nodes.insert(id.clone(), NodeKind::Maintainer);
+            edges.insert((pkg_id.clone(), id, EdgeKind::MaintainedBy));
         }
         for dep_name in obs.dependencies.keys() {
-            unique_depends_edges.insert((pkg_id.clone(), dependency_node_id(dep_name)));
+            unique_dep_targets.insert(dep_name.clone());
+            let id = dependency_node_id(dep_name);
+            nodes.insert(id.clone(), NodeKind::Package);
+            edges.insert((pkg_id.clone(), id, EdgeKind::Depends));
         }
     }
 
@@ -766,18 +819,28 @@ pub fn seed_expected_invariants(seed: &GraphSeed) -> SeedInvariants {
         .len()
         .saturating_add(unique_maintainers.len())
         .saturating_add(unique_dep_targets.len());
-    let total_edges = unique_maintained_edges
-        .len()
-        .saturating_add(unique_depends_edges.len());
-
     SeedInvariants {
         expected_unique_package_versions: unique_pkg_versions.len(),
         expected_unique_maintainers: unique_maintainers.len(),
         expected_unique_dependency_targets: unique_dep_targets.len(),
         min_total_nodes: total_nodes,
-        min_total_edges: total_edges,
+        min_total_edges: edges.len(),
         total_observations: seed.observations.len(),
         expected_unique_observations: unique_obs_hashes.len(),
+        nodes,
+        edges,
+        window: (
+            seed.observations
+                .iter()
+                .map(|obs| obs.ts)
+                .min()
+                .unwrap_or(0),
+            seed.observations
+                .iter()
+                .map(|obs| obs.ts)
+                .max()
+                .unwrap_or(0),
+        ),
     }
 }
 
@@ -786,9 +849,32 @@ pub fn seed_expected_invariants(seed: &GraphSeed) -> SeedInvariants {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dgis::graph_ingestion::{EdgeKind, NodeKind};
 
     type TestResult = Result<(), String>;
+
+    #[test]
+    fn seed_check_requires_the_actual_topology_and_deduplicated_window() {
+        let mut seed = realistic_npm_topology();
+        seed.observations.push(seed.observations[0].clone());
+        let expected = seed_expected_invariants(&seed);
+        let mut graph = build_windowed_graph_from_seed(&seed).expect("repeated observation");
+        assert!(expected.check(&graph).passed);
+        assert!(expected.total_observations > expected.expected_unique_observations);
+        let removed = graph.edges.pop().expect("edge");
+        assert!(!expected.check(&graph).edges_match);
+        graph.edges.push(graph.edges[0].clone());
+        assert!(!expected.check(&graph).passed);
+        *graph.edges.last_mut().expect("substitute") = removed;
+        graph.nodes[0].kind = NodeKind::Namespace;
+        assert!(!expected.check(&graph).nodes_match);
+        graph.window_end += 1;
+        graph.total_observations += 1;
+        let check = expected.check(&graph);
+        assert!(!check.window_matches && !check.observation_count_matches);
+        seed.observations.clear();
+        let empty = build_windowed_graph_from_seed(&seed).expect("empty");
+        assert!(!seed_expected_invariants(&seed).check(&empty).passed);
+    }
 
     /// Sanity: the in-code synthesised seed satisfies every hardening
     /// invariant. This is the canonical guard that the hand-written
