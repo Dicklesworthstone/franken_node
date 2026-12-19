@@ -14396,6 +14396,7 @@ impl EngineDispatcher {
             containment: &NativeSessionContainment,
             inventory: &mut NativeSessionInventoryGuard,
         ) -> io::Result<()> {
+            inventory.observe_forced_cleanup_request();
             #[cfg(target_os = "linux")]
             if let NativeSessionContainment::Bubblewrap(unit) = containment {
                 use rustix::process::{Signal, pidfd_send_signal};
@@ -15096,7 +15097,7 @@ impl EngineDispatcher {
             }
             .to_actionable()
         })?;
-        session_inventory.worker_started();
+        session_inventory.observe_spawn(child.id());
         // Pin the un-reaped worker PID to a level-triggered `pidfd` on Linux
         // so the supervisor wakes immediately when the worker becomes reapable
         // instead of polling `wait4(WNOHANG)` on a 2ms timer.
@@ -15414,6 +15415,7 @@ impl EngineDispatcher {
                     // bounded cooperative drain; a hard deadline never waits.
                     let mut observed_control_exit = None;
                     if control_trigger.is_some() {
+                        session_inventory.observe_control();
                         if worker_already_exited {
                             // Child caches a reaped status; this never signals a
                             // numeric PID that could now identify another task.
@@ -15425,6 +15427,7 @@ impl EngineDispatcher {
                                 route.send(&nonce, NativeSessionControlCommand::Cancel).is_ok()
                             })
                         {
+                            session_inventory.observe_cancel_sent();
                             loop {
                                 let now = Instant::now();
                                 if now >= drain_deadline || started.elapsed() >= timeout {
@@ -15464,6 +15467,8 @@ impl EngineDispatcher {
                         if observed_control_exit.is_none() {
                             observed_control_exit = child.try_wait().ok().flatten();
                         }
+                    } else {
+                        session_inventory.observe_deadline();
                     }
                     let process_cleanup =
                         if worker_already_exited || observed_control_exit.is_some() {
@@ -15551,6 +15556,10 @@ impl EngineDispatcher {
                         effect_evidence.journal_complete = false;
                     }
                     if let Some(ledger) = verified_final_host_effect_ledger.as_deref() {
+                        if effect_evidence.journal_complete {
+                            session_inventory
+                                .observe_reconciled_provider_calls(effect_evidence.entries.len());
+                        }
                         session_inventory.finish(
                             NativeSessionOutcomeKind::ControlStopped,
                             NativeSessionEffectObservation::from_verified_ledger(Some(ledger)),
@@ -15974,6 +15983,7 @@ impl EngineDispatcher {
                     reconciled.process_outcomes.as_deref(),
                     process_spawn_admission.is_some(),
                 );
+                session_inventory.observe_reconciled_provider_calls(reconciled.entries.len());
                 if let Some(slot) = deferred_finalizer {
                     *slot = Some(
                         crate::ops::native_session_inventory::DeferredNativeSessionFinalizer::new(
@@ -16116,6 +16126,7 @@ impl EngineDispatcher {
                     phase: "execution".to_string(),
                 };
                 let actionable = dispatch_error.to_actionable();
+                session_inventory.observe_reconciled_provider_calls(reconciled.entries.len());
                 session_inventory.finish(
                     NativeSessionOutcomeKind::ExecutionFailed,
                     native_session_effect_observation(
@@ -16163,6 +16174,7 @@ impl EngineDispatcher {
                 validate_envelope(&schema_version, &response_nonce).map_err(|error| {
                     protocol_failure(&mut session_inventory, error, "worker protocol")
                 })?;
+                session_inventory.observe_reconciled_provider_calls(reconciled.entries.len());
                 let panic_evidence = NativeSessionPanicEvidence::from_validated_response(
                     &panic_message,
                     cleanup_successful,

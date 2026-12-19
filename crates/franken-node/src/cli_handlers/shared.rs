@@ -1813,6 +1813,9 @@ pub(crate) fn audit_input_source(
         return Ok("synthetic_self_test_fixture");
     }
     let hint = match command {
+        "runtime.supervision-audit" | "runtime.region-quiescence-audit" => {
+            "Supply --session <uuid> from run --json, or pass"
+        }
         "migrate.kit-plan" => "Supply --project-path or a pinned capsule for minimization, or pass",
         "ops.dgis-fixture-suite" => "Supply --fixture-file or --seed-file, or pass",
         _ => "Pass",
@@ -1851,6 +1854,11 @@ pub(crate) fn emit_audit_diagnostic(
             "evidence_class": report["evidence_class"],
             "live_state_backed": report["live_state_backed"],
         });
+        if let Some(session) = report.get("session_nonce") {
+            diagnostic["session_nonce"] = session.clone();
+            diagnostic["scope"] = report["scope"].clone();
+            diagnostic["incomplete_reasons"] = report["incomplete_reasons"].clone();
+        }
         if let Some(economics) = report.get("proof_economics_slo") {
             diagnostic["proof_economics_slo"] = serde_json::json!({
                 "source": economics["source"],

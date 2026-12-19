@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
+use frankenengine_verifier_sdk::native_session::{
+    NativeWorkerLifecycle, WORKER_OUTCOME_RECEIPT_SCHEMA,
+};
 use fsqlite::compat::{Transaction, TransactionExt};
 use fsqlite::{Connection, SqliteValue};
 use serde::{Deserialize, Serialize};
@@ -459,7 +462,22 @@ struct NativeSessionOutcomeReceipt {
     product_root_key_id: String,
     admission_sha256: String,
     outcome: NativeSessionOutcome,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_worker_lifecycle"
+    )]
+    worker_lifecycle: Option<NativeWorkerLifecycle>,
     signature_hex: String,
+}
+
+fn deserialize_worker_lifecycle<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<NativeWorkerLifecycle>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    NativeWorkerLifecycle::deserialize(deserializer).map(Some)
 }
 
 /// Immutable authentication of the complete admission, including its project
@@ -603,6 +621,8 @@ impl NativeSessionOutcomeReceipt {
             product_root_key_id: &'a str,
             admission_sha256: &'a str,
             outcome: &'a NativeSessionOutcome,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            worker_lifecycle: Option<NativeWorkerLifecycle>,
         }
 
         bounded_json(
@@ -612,6 +632,7 @@ impl NativeSessionOutcomeReceipt {
                 product_root_key_id: &self.product_root_key_id,
                 admission_sha256: &self.admission_sha256,
                 outcome: &self.outcome,
+                worker_lifecycle: self.worker_lifecycle,
             },
             MAX_OUTCOME_RECEIPT_BYTES,
         )
@@ -634,7 +655,7 @@ impl NativeSessionOutcomeReceipt {
         root: &ed25519_dalek::SigningKey,
     ) -> Result<Self> {
         let verifying_key = root.verifying_key();
-        Self::issue_with_verifying_key(admission, outcome, root, &verifying_key)
+        Self::issue_with_verifying_key(admission, outcome, root, &verifying_key, None)
     }
 
     fn issue_with_verifying_key(
@@ -642,6 +663,7 @@ impl NativeSessionOutcomeReceipt {
         outcome: &NativeSessionOutcome,
         root: &ed25519_dalek::SigningKey,
         verifying_key: &ed25519_dalek::VerifyingKey,
+        worker_lifecycle: Option<NativeWorkerLifecycle>,
     ) -> Result<Self> {
         use ed25519_dalek::Signer as _;
 
@@ -649,11 +671,17 @@ impl NativeSessionOutcomeReceipt {
         validate_outcome(admission, outcome)?;
         let encoded = EncodedAdmission::new(admission)?;
         let mut receipt = Self {
-            schema_version: OUTCOME_RECEIPT_SCHEMA.to_owned(),
+            schema_version: if worker_lifecycle.is_some() {
+                WORKER_OUTCOME_RECEIPT_SCHEMA
+            } else {
+                OUTCOME_RECEIPT_SCHEMA
+            }
+            .to_owned(),
             session_nonce: admission.session_nonce.clone(),
             product_root_key_id: admission.product_root_key_id.clone(),
             admission_sha256: encoded.sha256.clone(),
             outcome: outcome.clone(),
+            worker_lifecycle,
             signature_hex: String::new(),
         };
         receipt.signature_hex = hex::encode(root.sign(&receipt.preimage()?).to_bytes());
@@ -675,7 +703,22 @@ impl NativeSessionOutcomeReceipt {
         trusted_root: &ed25519_dalek::VerifyingKey,
     ) -> Result<()> {
         let admission = encoded.admission;
-        if self.schema_version != OUTCOME_RECEIPT_SCHEMA
+        let expected_schema = if let Some(worker) = self.worker_lifecycle {
+            if !worker.is_consistent()
+                || self.outcome.process == NativeSessionProcessObservation::NotSpawned
+                || worker.reaped_ms.is_some()
+                    != (self.outcome.process == NativeSessionProcessObservation::WorkerReaped)
+                || worker.containment_empty_ms.is_some() != self.outcome.containment_empty_observed
+                || (self.outcome.kind == NativeSessionOutcomeKind::ControlStopped
+                    && worker.control_observed_ms.is_none())
+            {
+                bail!("native-session worker lifecycle contradicts its outcome");
+            }
+            WORKER_OUTCOME_RECEIPT_SCHEMA
+        } else {
+            OUTCOME_RECEIPT_SCHEMA
+        };
+        if self.schema_version != expected_schema
             || self.session_nonce != admission.session_nonce
             || self.product_root_key_id != admission.product_root_key_id
             || self.product_root_key_id
@@ -3499,7 +3542,7 @@ fn retain_outcome_receipt(
     admission: &NativeSessionAdmission,
     outcome: &NativeSessionOutcome,
 ) -> Result<()> {
-    retain_outcome_receipt_with_cached_root(protected_root, admission, outcome, None)
+    retain_outcome_receipt_with_cached_root(protected_root, admission, outcome, None, None)
 }
 
 fn retain_outcome_receipt_with_cached_root(
@@ -3507,6 +3550,7 @@ fn retain_outcome_receipt_with_cached_root(
     admission: &NativeSessionAdmission,
     outcome: &NativeSessionOutcome,
     cached_root: Option<&CachedOutcomeSigningContext>,
+    worker_lifecycle: Option<NativeWorkerLifecycle>,
 ) -> Result<()> {
     use std::io::Write as _;
 
@@ -3556,8 +3600,13 @@ fn retain_outcome_receipt_with_cached_root(
         verify_admission_capture_with_root(protected_root, admission, &loaded_key)?;
         (&loaded_root, &loaded_key)
     };
-    let receipt =
-        NativeSessionOutcomeReceipt::issue_with_verifying_key(admission, outcome, root, key)?;
+    let receipt = NativeSessionOutcomeReceipt::issue_with_verifying_key(
+        admission,
+        outcome,
+        root,
+        key,
+        worker_lifecycle,
+    )?;
     let bytes = bounded_json(&receipt, MAX_OUTCOME_RECEIPT_BYTES)?;
     let directory = protected_root.join(OUTCOME_RECEIPT_DIRECTORY);
     let created_directory = ensure_runtime_evidence_directory_with_status(&directory, true)?;
@@ -3572,7 +3621,7 @@ fn retain_outcome_receipt_with_cached_root(
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
             let existing = read_outcome_receipt(protected_root, admission, key)?
                 .context("retained native-session outcome disappeared during publication")?;
-            if existing.outcome != *outcome {
+            if existing.outcome != *outcome || existing.worker_lifecycle != worker_lifecycle {
                 bail!("native-session outcome receipt is immutable once observed");
             }
         }
@@ -3896,6 +3945,7 @@ pub(crate) struct NativeSessionInventoryGuard {
     supervisor_lease: Option<supervisor_lease::SupervisorLease>,
     cached_root: Option<CachedOutcomeSigningContext>,
     prepared_outcome: Option<NativeSessionOutcome>,
+    worker: Option<(std::time::Instant, NativeWorkerLifecycle)>,
     #[cfg(unix)]
     post_admit_usage: Option<(DatabaseStateFingerprint, usize, usize)>,
 }
@@ -4443,6 +4493,7 @@ impl NativeSessionInventoryGuard {
                 capture_identity,
             }),
             prepared_outcome: None,
+            worker: None,
             #[cfg(unix)]
             post_admit_usage,
         };
@@ -4478,16 +4529,66 @@ impl NativeSessionInventoryGuard {
         )
     }
 
+    // Historical inventory fixtures can represent a worker without a PID.
+    #[cfg(test)]
     pub(crate) fn worker_started(&mut self) {
         self.process = NativeSessionProcessObservation::Unproven;
     }
 
+    pub(crate) fn observe_spawn(&mut self, worker_pid: u32) {
+        self.process = NativeSessionProcessObservation::Unproven;
+        self.worker = Some((
+            std::time::Instant::now(),
+            NativeWorkerLifecycle {
+                supervisor_pid: std::process::id(),
+                worker_pid,
+                control_observed_ms: None,
+                deadline_observed_ms: None,
+                cancel_sent_ms: None,
+                forced_cleanup_requested_ms: None,
+                reaped_ms: None,
+                containment_empty_ms: None,
+                reconciled_provider_calls: None,
+                outcome_observed_ms: 0,
+            },
+        ));
+    }
+
+    fn observe_worker(&mut self, record: impl FnOnce(&mut NativeWorkerLifecycle, u32)) {
+        if let Some((started, worker)) = &mut self.worker {
+            let elapsed = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            record(worker, elapsed);
+        }
+    }
+
+    pub(crate) fn observe_control(&mut self) {
+        self.observe_worker(|worker, ms| worker.control_observed_ms = Some(ms));
+    }
+
+    pub(crate) fn observe_deadline(&mut self) {
+        self.observe_worker(|worker, ms| worker.deadline_observed_ms = Some(ms));
+    }
+
+    pub(crate) fn observe_cancel_sent(&mut self) {
+        self.observe_worker(|worker, ms| worker.cancel_sent_ms = Some(ms));
+    }
+
+    pub(crate) fn observe_forced_cleanup_request(&mut self) {
+        self.observe_worker(|worker, ms| worker.forced_cleanup_requested_ms = Some(ms));
+    }
+
+    pub(crate) fn observe_reconciled_provider_calls(&mut self, count: usize) {
+        self.observe_worker(|worker, _| worker.reconciled_provider_calls = Some(count));
+    }
+
     pub(crate) fn worker_reaped(&mut self) {
         self.process = NativeSessionProcessObservation::WorkerReaped;
+        self.observe_worker(|worker, ms| worker.reaped_ms = Some(ms));
     }
 
     pub(crate) fn containment_empty(&mut self) {
         self.containment_empty_observed = true;
+        self.observe_worker(|worker, ms| worker.containment_empty_ms = Some(ms));
     }
 
     fn prepare_outcome_receipt(
@@ -4498,6 +4599,7 @@ impl NativeSessionInventoryGuard {
         if self.finished || self.prepared_outcome.is_some() {
             return;
         }
+        self.observe_worker(|worker, ms| worker.outcome_observed_ms = ms);
         let outcome = NativeSessionOutcome {
             observed_at: Utc::now(),
             kind,
@@ -4511,6 +4613,7 @@ impl NativeSessionInventoryGuard {
             &self.admission,
             &outcome,
             self.cached_root.as_ref(),
+            self.worker.map(|(_, worker)| worker),
         ) {
             Ok(()) => {
                 self.prepared_outcome = Some(outcome);
@@ -4623,11 +4726,17 @@ impl NativeSessionInventoryGuard {
     }
 
     fn persist_outcome(&self, outcome: &NativeSessionOutcome) -> Result<()> {
+        let worker_lifecycle = self.worker.map(|(started, mut worker)| {
+            worker.outcome_observed_ms =
+                u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            worker
+        });
         retain_outcome_receipt_with_cached_root(
             &self.protected_root,
             &self.admission,
             outcome,
             self.cached_root.as_ref(),
+            worker_lifecycle,
         )?;
         self.persist_outcome_in_inventory(outcome)
     }
@@ -12918,6 +13027,7 @@ mod tests {
                 &admission,
                 &outcome,
                 guard.cached_root.as_ref(),
+                None,
             )
             .is_err(),
             "world-readable keys/ directory must fail closed instead of trusting cached signing root"
@@ -12932,6 +13042,7 @@ mod tests {
                 &admission,
                 &outcome,
                 guard.cached_root.as_ref(),
+                None,
             )
             .is_err(),
             "tampered identity capture must fail closed instead of trusting cached signing root"

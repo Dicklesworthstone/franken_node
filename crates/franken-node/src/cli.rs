@@ -670,6 +670,13 @@ pub struct RuntimeSupervisionAuditArgs {
     #[command(flatten)]
     pub evidence: AuditEvidenceArgs,
 
+    /// Inspect one authenticated local worker by session UUID from run --json.
+    #[arg(long, conflicts_with_all = [
+        "self_test_fixture", "strategy", "max_restarts", "window_ms", "failures",
+        "drain_timeout_ms", "subsystem", "policy_id",
+    ])]
+    pub session: Option<String>,
+
     /// Supervision restart strategy (`one-for-one`, `one-for-all`, `rest-for-one`).
     #[arg(long, default_value = "one-for-one")]
     pub strategy: String,
@@ -711,6 +718,13 @@ pub struct RuntimeSupervisionAuditArgs {
 pub struct RuntimeRegionQuiescenceAuditArgs {
     #[command(flatten)]
     pub evidence: AuditEvidenceArgs,
+
+    /// Inspect one authenticated local worker by session UUID from run --json.
+    #[arg(long, conflicts_with_all = [
+        "self_test_fixture", "drain_budget_ms", "elapsed_drain_ms", "voi_budget_units",
+        "inject_durability_violation",
+    ])]
+    pub session: Option<String>,
 
     /// Default drain budget in milliseconds for the region hierarchy.
     #[arg(long, default_value_t = 500)]

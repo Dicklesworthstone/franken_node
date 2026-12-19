@@ -59,6 +59,9 @@ const MAX_PANIC_MESSAGE_BYTES: usize = 4096;
 const MAX_WAL_EVENTS: usize = 2048;
 const ADMISSION_RECEIPT_SCHEMA: &str = "franken-node/native-session-admission-receipt/v1";
 const OUTCOME_RECEIPT_SCHEMA: &str = "franken-node/native-session-outcome-receipt/v1";
+/// A v2 receipt signs the worker history together with the original admission
+/// commitment and terminal observation. A v1 receipt has no such history.
+pub const WORKER_OUTCOME_RECEIPT_SCHEMA: &str = "franken-node/native-session-outcome-receipt/v2";
 const INTERRUPTION_SCHEMA: &str = "franken-node/native-effect-interruption-evidence/v1";
 const ADMISSION_HASH_DOMAIN: &[u8] = b"franken-node/native-session-admission/v1\0";
 const ADMISSION_SIGNATURE_DOMAIN: &[u8] = b"franken-node/native-session-admission-signature/v1\0";
@@ -184,6 +187,65 @@ fn serialize_security_epoch<S: serde::Serializer>(
     serializer.collect_str(epoch)
 }
 
+/// One supervisor's observations of its direct worker, scoped by the signed
+/// session nonce. PIDs are diagnostic labels and must never be used for control.
+/// All offsets use the same monotonic clock starting at successful spawn.
+/// A saturated offset is a lower bound. No history is inferred for descendants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeWorkerLifecycle {
+    pub supervisor_pid: u32,
+    pub worker_pid: u32,
+    #[serde(deserialize_with = "required_option")]
+    pub control_observed_ms: Option<u32>,
+    #[serde(deserialize_with = "required_option")]
+    pub deadline_observed_ms: Option<u32>,
+    #[serde(deserialize_with = "required_option")]
+    pub cancel_sent_ms: Option<u32>,
+    #[serde(deserialize_with = "required_option")]
+    pub forced_cleanup_requested_ms: Option<u32>,
+    #[serde(deserialize_with = "required_option")]
+    pub reaped_ms: Option<u32>,
+    #[serde(deserialize_with = "required_option")]
+    pub containment_empty_ms: Option<u32>,
+    /// Only a reconciled final response establishes the expected journal length.
+    #[serde(deserialize_with = "required_option")]
+    pub reconciled_provider_calls: Option<usize>,
+    pub outcome_observed_ms: u32,
+}
+
+impl NativeWorkerLifecycle {
+    /// Check the ordering of observations, without assuming that a cancellation
+    /// was acknowledged or that a request for forced cleanup succeeded.
+    #[must_use]
+    pub fn is_consistent(&self) -> bool {
+        let stop = self.control_observed_ms.or(self.deadline_observed_ms);
+        let force = self.forced_cleanup_requested_ms;
+        self.worker_pid != 0
+            && self.supervisor_pid != 0
+            && self.supervisor_pid != self.worker_pid
+            && !(self.control_observed_ms.is_some() && self.deadline_observed_ms.is_some())
+            && self.cancel_sent_ms.is_none_or(|sent| {
+                self.control_observed_ms.is_some_and(|start| start <= sent)
+            })
+            && self.deadline_observed_ms.is_none_or(|_| force.is_some())
+            && self
+                .reconciled_provider_calls
+                .is_none_or(|n| self.reaped_ms.is_some() && n <= MAX_WAL_EVENTS / 2)
+            && [stop, self.cancel_sent_ms, force, self.reaped_ms, self.containment_empty_ms]
+                .into_iter()
+                .flatten()
+                .all(|time| time <= self.outcome_observed_ms)
+            && force.is_none_or(|time| self.cancel_sent_ms.or(stop).is_none_or(|s| s <= time))
+            // Namespace-empty and reap can occur in either order. Both must
+            // follow any cancellation or forced cleanup request.
+            && [self.reaped_ms, self.containment_empty_ms]
+                .into_iter()
+                .flatten()
+                .all(|time| force.or(self.cancel_sent_ms).or(stop).is_none_or(|s| s <= time))
+    }
+}
+
 /// A bounded summary of authenticated statements. The private panic text, WAL
 /// request commitments and dependency inventory are deliberately not repeated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -202,6 +264,10 @@ pub struct VerifiedNativeSessionForensics {
     pub admitted_at: String,
     pub observed_at: Option<String>,
     pub outcome_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_lifecycle: Option<NativeWorkerLifecycle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_spawn_authority_granted: Option<bool>,
     pub process_observation: Option<&'static str>,
     pub effect_observation: Option<&'static str>,
     pub containment_empty_observed: Option<bool>,
@@ -227,6 +293,65 @@ pub struct VerifiedNativeSessionForensics {
     pub replay_certified: bool,
     pub quiescence_certified: bool,
     pub historical_completeness: bool,
+}
+
+impl VerifiedNativeSessionForensics {
+    /// What prevents accounting for the direct worker and local provider
+    /// obligations? An empty result says nothing about external commits,
+    /// restart policy, or quiescence beyond this admission.
+    #[must_use]
+    pub fn worker_audit_gaps(&self) -> Vec<&'static str> {
+        let mut gaps = Vec::new();
+        if self.observed_at.is_none() {
+            gaps.push("missing_signed_outcome");
+        }
+        if self.process_observation != Some("worker_reaped") {
+            gaps.push("worker_reap_unproven");
+        }
+        match self.worker_lifecycle {
+            None => gaps.push("missing_worker_history"),
+            Some(worker) => {
+                if worker.outcome_observed_ms == u32::MAX {
+                    gaps.push("worker_clock_saturated");
+                }
+                if worker.reconciled_provider_calls.is_none() {
+                    gaps.push("provider_count_unreconciled");
+                }
+            }
+        }
+        match self.process_spawn_authority_granted {
+            Some(false) => {}
+            Some(true) if self.containment_empty_observed == Some(true) => {}
+            _ => gaps.push("descendant_cleanup_unproven"),
+        }
+        if !matches!(
+            self.outcome_kind,
+            "completed" | "execution_failed" | "control_stopped"
+        ) || self.effect_observation != Some("final_ledger_observed")
+            || self.failed_effect_count != Some(0)
+        {
+            gaps.push("terminal_effects_unproven");
+        }
+        if let Some(journal) = &self.durable_journal {
+            if journal.trailing_partial_record {
+                gaps.push("partial_provider_record");
+            }
+            if journal.indeterminate_provider_calls != 0 {
+                gaps.push("outstanding_provider_calls");
+            }
+            if let Some(expected) = self
+                .worker_lifecycle
+                .and_then(|w| w.reconciled_provider_calls)
+                && (journal.admitted_provider_calls != expected
+                    || journal.returned_provider_calls != expected)
+            {
+                gaps.push("provider_history_length_mismatch");
+            }
+        } else {
+            gaps.push("missing_provider_journal");
+        }
+        gaps
+    }
 }
 
 /// Stable failures do not include private or attacker-controlled evidence.
@@ -665,6 +790,8 @@ struct OutcomePayload {
     product_root_key_id: String,
     admission_sha256: String,
     outcome: Outcome,
+    #[serde(default, deserialize_with = "nonnull_option")]
+    worker_lifecycle: Option<NativeWorkerLifecycle>,
 }
 
 #[derive(Deserialize)]
@@ -1338,6 +1465,8 @@ pub fn inspect_native_session_forensics(
         admitted_at: admission.admitted_at.clone(),
         observed_at: None,
         outcome_kind: "pending",
+        worker_lifecycle: None,
+        process_spawn_authority_granted: admission.process_spawn_authority_granted,
         process_observation: None,
         effect_observation: None,
         containment_empty_observed: None,
@@ -1361,7 +1490,12 @@ pub fn inspect_native_session_forensics(
             signed_outcome.payload_json.as_bytes(),
             MAX_OUTCOME_PAYLOAD_BYTES,
         )?;
-        if payload.schema_version != OUTCOME_RECEIPT_SCHEMA
+        let expected_schema = if payload.worker_lifecycle.is_some() {
+            WORKER_OUTCOME_RECEIPT_SCHEMA
+        } else {
+            OUTCOME_RECEIPT_SCHEMA
+        };
+        if payload.schema_version != expected_schema
             || payload.session_nonce != admission.session_nonce
             || payload.product_root_key_id != admission.product_root_key_id
             || payload.admission_sha256 != verified.admission_sha256
@@ -1378,6 +1512,20 @@ pub fn inspect_native_session_forensics(
             )
             .map_err(|_| NativeSessionForensicError::OutcomeSignatureInvalid)?;
         validate_outcome(&admission, &payload.outcome)?;
+        if let Some(worker) = payload.worker_lifecycle {
+            if !worker.is_consistent()
+                || payload.outcome.process == ProcessObservation::NotSpawned
+                || worker.reaped_ms.is_some()
+                    != (payload.outcome.process == ProcessObservation::WorkerReaped)
+                || worker.containment_empty_ms.is_some()
+                    != payload.outcome.containment_empty_observed
+                || (payload.outcome.kind == OutcomeKind::ControlStopped
+                    && worker.control_observed_ms.is_none())
+            {
+                return Err(NativeSessionForensicError::ObservationInvalid);
+            }
+            verified.worker_lifecycle = Some(worker);
+        }
         if let Some(prefix) = &durable_journal {
             validate_journal_outcome(&prefix.entries, &payload.outcome)?;
         }
