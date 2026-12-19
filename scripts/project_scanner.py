@@ -6,7 +6,7 @@ Scans a JS/TS project directory for Node.js/Bun API usage, dependency
 risks, and migration readiness. Produces a structured JSON report.
 
 Usage:
-    python3 scripts/project_scanner.py <project_dir> [--json] [--franken-node /absolute/path/to/franken-node]
+    python3 scripts/project_scanner.py <project_dir> [--json] [--franken-node /absolute/path/to/franken-node] [--verify-installed-cache DIR]
     python3 scripts/project_scanner.py --self-test [--json]
 """
 
@@ -23,8 +23,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from scripts import install_locked_packages as locked
+from scripts.dependency_inventory import InventoryError
+from scripts.dependency_inventory import scan_dependencies as dependency_inventory
 from scripts.lib.test_logger import configure_test_logging
-from scripts.dependency_inventory import InventoryError, scan_dependencies as dependency_inventory
 
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY_PATH = ROOT / "docs" / "COMPATIBILITY_REGISTRY.json"
@@ -359,7 +361,36 @@ def compute_readiness(risk_dist: dict) -> str:
     return "ready"
 
 
-def scan_project(project_dir: Path, *, franken_node: Path | None = None) -> dict:
+def _verified_dependencies(project_dir, cache):
+    """Join the scanner's independent lock inventory to the on-disk byte check."""
+    deadline = time.monotonic() + 120
+
+    def checkpoint():
+        if time.monotonic() >= deadline:
+            raise InventoryError("installed dependency verification deadline exceeded")
+
+    try:
+        before = locked.capture(project_dir)
+        dependencies = scan_dependencies(project_dir)
+        observed = locked.install(project_dir, cache, [], checkpoint, verify_only=True)
+    except locked.Refusal as error:
+        raise InventoryError(f"{error.code}: {error}") from error
+    expected = {(dep["package_path"], dep["name"], dep["version"]) for dep in dependencies
+                if dep.get("source") == before[0] and dep.get("package_path") is not None}
+    actual = {(pkg["path"], pkg["name"], pkg["version"]) for pkg in observed["packages"]}
+    if (expected != actual or before[0] != observed["lock"]
+            or hashlib.sha256(before[1]).hexdigest() != observed["manifest_sha256"]
+            or hashlib.sha256(before[2]).hexdigest() != observed["lock_sha256"]):
+        raise InventoryError("installed package inventory disagrees with captured lock")
+    return dependencies, {
+        "status": "verified", "scope": "locked_archive_bytes_and_placements",
+        "package_count": len(actual),
+        **{k: observed[k] for k in ("lock", "manifest_sha256", "lock_sha256", "tree_sha256", "file_count")},
+    }
+
+
+def scan_project(project_dir: Path, *, franken_node: Path | None = None,
+                 verify_installed_cache: Path | None = None) -> dict:
     """Full project scan producing a report."""
     project_dir = Path(project_dir)
     registry = load_registry() if franken_node is None else None
@@ -368,7 +399,11 @@ def scan_project(project_dir: Path, *, franken_node: Path | None = None) -> dict
     api_usage = _scan_sources(project_dir, registry, franken_node)
 
     # Scan dependencies
-    dependencies = scan_dependencies(project_dir)
+    installed = None
+    if verify_installed_cache is None:
+        dependencies = scan_dependencies(project_dir)
+    else:
+        dependencies, installed = _verified_dependencies(project_dir, verify_installed_cache)
 
     # Compute risk distribution
     risk_dist = {"low": 0, "medium": 0, "high": 0, "critical": 0}
@@ -406,6 +441,7 @@ def scan_project(project_dir: Path, *, franken_node: Path | None = None) -> dict
         },
         "api_usage": api_usage,
         "dependencies": dependencies,
+        **({"installed_dependencies": installed} if installed is not None else {}),
         "recommendations": recommendations,
     }
 
@@ -473,7 +509,7 @@ def main():
     json_output = "--json" in sys.argv
     is_self_test = "--self-test" in sys.argv
 
-    if is_self_test:
+    if is_self_test and all(arg in ("--self-test", "--json") for arg in sys.argv[1:]):
         result = self_test()
         if json_output:
             print(json.dumps(result, indent=2))
@@ -489,10 +525,13 @@ def main():
     parser.add_argument("project_dir", type=Path)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--franken-node", type=Path, help="Absolute path to the trusted native scanner binary")
+    parser.add_argument("--verify-installed-cache", type=Path, metavar="DIR",
+                        help="Require installed npm v3 packages to match offline SHA-512 archives")
     args = parser.parse_args()
     project_dir = args.project_dir
     try:
-        report = scan_project(project_dir, franken_node=args.franken_node)
+        report = scan_project(project_dir, franken_node=args.franken_node,
+                              verify_installed_cache=args.verify_installed_cache)
     except (InventoryError, OSError) as error:
         if json_output:
             print(json.dumps({"project": str(project_dir), "status": "error", "error": str(error)}))
@@ -506,6 +545,9 @@ def main():
         s = report["summary"]
         print(f"Project: {report['project']}")
         print(f"Scanner: {report['scanner']}")
+        if "installed_dependencies" in report:
+            checked = report["installed_dependencies"]
+            print(f"Verified {checked['package_count']} locked packages, tree SHA-256 {checked['tree_sha256']}")
         print(f"Unresolved sites: {s['unresolved_sites']}")
         print(f"APIs detected: {s['total_apis_detected']}")
         print(f"Risk: low={s['risk_distribution']['low']} medium={s['risk_distribution']['medium']} "

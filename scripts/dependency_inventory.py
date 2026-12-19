@@ -9,11 +9,11 @@ Spec: https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json/
 from __future__ import annotations
 
 import json
-from fnmatch import fnmatchcase
 import os
-from pathlib import Path
 import re
 import stat
+from fnmatch import fnmatchcase
+from pathlib import Path
 
 MAX_MANIFEST_BYTES = 512 * 1024
 MAX_LOCK_BYTES = 16 * 1024 * 1024

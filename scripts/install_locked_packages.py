@@ -9,12 +9,10 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-from contextlib import contextmanager
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import signal
 import stat
@@ -23,6 +21,8 @@ import tarfile
 import tempfile
 import time
 import zlib
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
 
 if __package__:
     from . import dependency_inventory as inventory
@@ -149,7 +149,7 @@ def declarations(doc, where):
     require(isinstance(meta, dict), "invalid_metadata", f"invalid peer metadata in {where}")
     for name, flags in meta.items():
         require(name in result["peerDependencies"] and isinstance(flags, dict)
-                and set(flags) <= {"optional"} and type(flags.get("optional", False)) is bool,
+                and set(flags) <= {"optional"} and isinstance(flags.get("optional", False), bool),
                 "invalid_metadata", f"invalid peer metadata in {where}")
     result["peerDependenciesMeta"] = meta
     return result
@@ -184,7 +184,7 @@ def plan(inputs, checkpoint):
     require(isinstance(manager, str) and manager.split("@", 1)[0] == "npm",
             "unsupported_lock", "application declares a different package manager")
     packages = lock.get("packages")
-    require(type(lock.get("lockfileVersion")) is int and lock["lockfileVersion"] == 3
+    require(isinstance(lock.get("lockfileVersion"), int) and lock["lockfileVersion"] == 3
             and isinstance(packages, dict) and isinstance(packages.get(""), dict),
             "unsupported_lock", "expected npm lockfileVersion 3 with a root package")
     require(len(packages) <= MAX_PACKAGES + 1, "limit", "package budget exceeded")
@@ -200,6 +200,8 @@ def plan(inputs, checkpoint):
             continue
         parent, name = placement(path)
         require(parent in packages and isinstance(record, dict), "invalid_layout", path)
+        for flag in ("hasInstallScript", "link", "dev", "optional", "devOptional", "inBundle"):
+            inventory._bool(record, flag)
         actual = package_name(record.get("name", name))
         numeric(record.get("version"))
         declarations(record, path)
@@ -452,10 +454,11 @@ def install(project, cache, archives, checkpoint, *, verify_only=False):
     with locked_directory(project):
         inputs = capture(project)
         locations, packages, routes = plan(inputs, checkpoint)
-        if archives:
+        if archives and locations:
             cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-        require(cache.is_dir(), "cache_miss", "offline cache directory missing")
-        with locked_directory(cache):
+        require(not locations or cache.is_dir(), "cache_miss", "offline cache directory missing")
+        # A dependency-free lock needs no cache, even on a read-only verification.
+        with locked_directory(cache) if locations else nullcontext():
             tree, directories, supplied = assemble(locations, packages, cache, archives, checkpoint)
             destination = project / "node_modules"
             present = os.path.lexists(destination)
@@ -472,7 +475,7 @@ def install(project, cache, archives, checkpoint, *, verify_only=False):
             }
             if not present:
                 checkpoint()
-                stage_parent = cache if cache.stat().st_dev == project.stat().st_dev else project
+                stage_parent = cache if locations and cache.stat().st_dev == project.stat().st_dev else project
                 stage = Path(tempfile.mkdtemp(prefix=".franken-install-", dir=stage_parent))
                 for directory in sorted(directories):
                     checkpoint()

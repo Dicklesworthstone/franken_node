@@ -6517,6 +6517,58 @@ with paths. `summary.unresolved_sites` is separate from
 comes from the standalone text scan. Even a clean syntax-tree scan cannot
 predict every runtime value or authorize an effect.
 
+### Install locked application dependencies offline
+
+On a POSIX host, [the offline installer](scripts/install_locked_packages.py)
+builds an ordinary `node_modules` directory for a fresh application. It runs
+separately from the runtime and uses the Python standard library. Start with
+a trusted application manifest, its npm v3 lock and the exact local gzip tar
+archives identified by that lock. Point `--cache` outside the project.
+
+```bash
+python3 scripts/install_locked_packages.py ./app --cache "$HOME/.cache/franken-packages" \
+  --archive ./vendor/server-1.0.0.tgz --archive ./vendor/router-2.0.0.tgz --json
+python3 scripts/install_locked_packages.py ./app --cache "$HOME/.cache/franken-packages" \
+  --verify-only --json
+python3 scripts/project_scanner.py ./app --verify-installed-cache "$HOME/.cache/franken-packages" --json
+```
+
+Supply one `--archive` per uncached digest. Filenames are incidental. The
+installer compares the compressed bytes with the lock's SHA-512 integrity
+value, checks the package manifest and writes verified objects as
+`<sha512-hex>.tgz`. For another fresh copy with the same lock, omit the
+archive arguments. The tool rechecks the cache on each use. It never fetches a
+`resolved` URL, calls a package manager or runs an install hook.
+
+- Use one `package-lock.json` or `npm-shrinkwrap.json` with
+  `lockfileVersion: 3` and a root entry. The lock selects physical package
+  locations. The installer checks direct, development, nested, scoped,
+  aliased and peer dependencies. Missing optional routes appear with a null
+  target. Every package present in the lock still requires a verified archive.
+- Supported version requests are stable numeric triples, a caret or tilde
+  followed by a full triple, and `*`. Overrides, workspace links, bundled
+  dependencies, platform filters, native addons, bin links and lifecycle
+  work require separate handling. Unsupported inputs fail before publication.
+- Supply ordinary tar files and directories under `package/`. Links, special
+  entries, extended headers and embedded `node_modules` are refused. Limits
+  include 2,000 placements, 50,000 files, 16 MiB per compressed archive,
+  64 MiB per expanded archive and 256 MiB for the installed file contents.
+- Use an operator-controlled workspace and cache. Cooperating writers take
+  advisory locks. The installer verifies the staged files, rechecks the
+  manifest and lock, then publishes by one directory rename. It verifies
+  an existing tree in place and refuses any mismatch. To change versions,
+  install into a fresh application directory. Interruptions before publication
+  can leave private staging directories and verified cache objects. A retry
+  uses a fresh stage. `--timeout` sets the cooperative deadline in seconds.
+
+The JSON report includes dependency routes, archive identities and a
+`tree_sha256` over sorted relative paths and file content hashes.
+`--verify-only` requires the existing tree and never populates the cache.
+The scanner's optional `installed_dependencies` section confirms package
+placements and bytes. It preserves the scanner's risk findings. Exercise the
+application separately under the intended runtime and policy to check
+conditional exports and behavior.
+
 ### Native smoke sequences
 
 On Linux, when the resolved migration policy permits native smoke and the captured

@@ -4,10 +4,10 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tarfile
+from pathlib import Path
 
 import pytest
 
@@ -88,7 +88,7 @@ def invoke(project, cache, archives=(), *options, error=None):
     args = [sys.executable, str(installer.__file__), str(project), "--cache", str(cache), "--json"]
     for path in archives:
         args.extend(["--archive", str(path)])
-    result = subprocess.run([*args, *options], text=True, capture_output=True, timeout=20)
+    result = subprocess.run([*args, *options], text=True, capture_output=True, timeout=20, check=False)
     assert result.returncode == (1 if error else 0), (result.stdout, result.stderr)
     report = json.loads(result.stdout)
     assert report["ok"] == (error is None)
@@ -136,6 +136,24 @@ def test_offline_layout_matches_node_routes_and_conditional_exports(tmp_path):
     assert read_tree(second) == read_tree(project)
 
 
+@pytest.mark.parametrize("filename", ["package-lock.json", "npm-shrinkwrap.json"])
+def test_empty_lock_does_not_need_or_populate_a_cache(tmp_path, filename):
+    project = tmp_path / "empty"
+    project.mkdir()
+    cache = tmp_path / "absent"
+    (project / "package.json").write_text("{}")
+    (project / filename).write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+    invoke(project, cache, (), "--verify-only", error="missing_tree")
+    invoke(project, cache, [tmp_path / "unneeded.tgz"], error="unexpected_archive")
+    assert not (project / "node_modules").exists()
+    result = invoke(project, cache)
+    assert result["lock"] == filename and result["cache_imports"] == 0
+    assert result["packages"] == [] and result["routes"] == []
+    assert result["file_count"] == 0 and list((project / "node_modules").iterdir()) == []
+    assert invoke(project, cache, (), "--verify-only")["tree_sha256"] == result["tree_sha256"]
+    assert not cache.exists()
+
+
 def test_failure_never_mutates_previously_installed_tree(tmp_path):
     project, cache, archives = fixture(tmp_path)
     invoke(project, cache, archives)
@@ -149,6 +167,35 @@ def test_failure_never_mutates_previously_installed_tree(tmp_path):
     assert read_tree(project) == before
 
 
+def test_scanner_joins_the_real_tree_without_upgrading_inventory_or_publishing(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    scanner = [sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project)]
+    checked = [*scanner, "--verify-installed-cache", str(cache)]
+
+    def run(command, code=0):
+        proc = subprocess.run(command, capture_output=True, timeout=15, text=True, check=False)
+        assert proc.returncode == code, (proc.stdout, proc.stderr)
+        return proc.stdout
+
+    baseline = json.loads(run([*scanner, "--json"]))
+    assert "installed_dependencies" not in baseline
+    error = json.loads(run([*checked, "--json"], 2))
+    assert error["status"] == "error" and "cache_miss" in error["error"]
+    assert not cache.exists() and not (project / "node_modules").exists()
+    result = invoke(project, cache, archives)
+    report = json.loads(run([*checked, "--json"]))
+    assert report["dependencies"] == baseline["dependencies"]
+    assert report["summary"] == baseline["summary"]
+    summary = report["installed_dependencies"]
+    assert summary["package_count"] == 5 and summary["file_count"] == 11
+    assert summary["tree_sha256"] == result["tree_sha256"]
+    assert "Verified 5 locked packages" in run(checked)
+    assert run([*checked, "--self-test", "--json"], 2) == ""
+    (project / "node_modules/peer/index.js").write_text("different")
+    failed = json.loads(run([*checked, "--json"], 2))
+    assert "tree_conflict" in failed["error"] and "summary" not in failed
+
+
 @pytest.mark.parametrize("mutation,error", [
     ("v2", "unsupported_lock"), ("multiple", "unsupported_lock"),
     ("layout", "invalid_layout"), ("unreachable", "unreachable_package"),
@@ -156,6 +203,7 @@ def test_failure_never_mutates_previously_installed_tree(tmp_path):
     ("range", "version_conflict"), ("native", "native_denied"),
     ("script", "lifecycle_denied"), ("alias", "version_conflict"),
     ("ambiguous", "invalid_metadata"), ("sri", "unsupported_integrity"),
+    ("invalid-flag", "invalid_metadata"),
 ])
 def test_refuse_unsupported_lock_before_publication(tmp_path, mutation, error):
     project, cache, archives = fixture(tmp_path)
@@ -181,6 +229,8 @@ def test_refuse_unsupported_lock_before_publication(tmp_path, mutation, error):
         dep["gypfile"] = True
     elif mutation == "script":
         dep["hasInstallScript"] = True
+    elif mutation == "invalid-flag":
+        dep["optional"] = "false"
     elif mutation == "alias":
         dep["name"] = "another"
     elif mutation == "sri":
@@ -317,7 +367,7 @@ def test_archive_limit_and_no_process_spawn_on_refusal(tmp_path):
     assert not marker.exists() and not (project / "node_modules").exists()
 
 
-def test_repeated_builds_cannot_rely_on_alias_or_unsupported_range(tmp_path):
+def test_alias_keeps_its_placement_and_unsupported_ranges_are_refused(tmp_path):
     project, cache, archives = fixture(tmp_path)
     path = project / "package-lock.json"
     lock = json.loads(path.read_text())
