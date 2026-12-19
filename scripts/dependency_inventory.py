@@ -130,13 +130,18 @@ def _read(path: Path, limit: int, *, budget: list[int] | None = None, jsonc: boo
         budget[0] -= len(raw)
         if budget[0] < 0:
             raise InventoryError("workspace metadata exceeds aggregate byte limit")
+    return parse_metadata_object(raw, path.name, jsonc=jsonc)
+
+
+def parse_metadata_object(raw: bytes, label: str, *, jsonc: bool = False) -> dict:
+    """Apply the same JSON checks to captured files and package archive members."""
     try:
         value = json.loads(_jsonc(raw) if jsonc else raw,
                            object_pairs_hook=_unique, parse_constant=_constant)
     except (ValueError, UnicodeError, RecursionError) as error:
-        raise InventoryError(f"{path.name}: invalid dependency JSON") from error
+        raise InventoryError(f"{label}: invalid dependency JSON") from error
     if not isinstance(value, dict):
-        raise InventoryError(f"{path.name}: metadata must be an object")
+        raise InventoryError(f"{label}: metadata must be an object")
     return value
 
 
