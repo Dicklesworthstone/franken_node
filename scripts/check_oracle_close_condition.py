@@ -2210,6 +2210,11 @@ def validate_l2_evidence(artifacts_dir: Path, data: dict, case_log: Path | None 
 
     if published_fields(mirror) != published_fields(data):
         raise ValueError("L2 verdict mirror disagrees with primary")
+    return validate_l2_measurements(artifacts_dir, data, case_log)
+
+
+def validate_l2_measurements(artifacts_dir: Path, data: dict, case_log: Path | None = None) -> dict | None:
+    """Recompute the evidence before publication and again when reading the published pair."""
     evidence = data.get("evidence")
     if not isinstance(evidence, dict):
         raise ValueError("L2 evidence object missing")

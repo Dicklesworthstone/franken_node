@@ -2577,6 +2577,54 @@ pub fn compute_l2_oracle_input_digest(
     recompute_l2_observations(&verdict_doc, case_log_path)
 }
 
+// Keep this in sync with _validate_l2_pass in scripts/check_oracle_close_condition.py.
+// The log hash binds the bytes, but a pass still needs a matching process outcome.
+fn validate_l2_pass(
+    test_id: &str,
+    negative: Option<&Value>,
+    exit_code: Option<i64>,
+    detail: &str,
+    timed_out: bool,
+) -> Result<()> {
+    if timed_out {
+        bail!("L2 case `{test_id}` claims a native pass after timeout");
+    }
+    let Some(negative) = negative.filter(|value| !value.is_null()) else {
+        if exit_code != Some(0) || detail != "ok" {
+            bail!("L2 case `{test_id}` claims a positive pass without exit 0 and ok");
+        }
+        return Ok(());
+    };
+
+    let phase = get_str(negative, &["phase"]).unwrap_or_default();
+    let expected = get_str(negative, &["type"]).unwrap_or_default();
+    let observed = detail
+        .strip_prefix("negative_matched:")
+        .and_then(|value| value.split_once(':'));
+    if !matches!(phase, "parse" | "early" | "resolution" | "runtime")
+        || !matches!(
+            expected,
+            "Error"
+                | "EvalError"
+                | "RangeError"
+                | "ReferenceError"
+                | "SyntaxError"
+                | "TypeError"
+                | "URIError"
+                | "AggregateError"
+                | "SuppressedError"
+                | "Test262Error"
+        )
+        || exit_code != Some(1)
+        || observed != Some((phase, expected))
+    {
+        bail!(
+            "L2 case `{test_id}` claims a negative pass without the declared exception and exit 1"
+        );
+    }
+    Ok(())
+}
+
 fn recompute_l2_observations(
     verdict_doc: &Value,
     case_log_path: &Path,
@@ -2697,8 +2745,26 @@ fn recompute_l2_observations(
             .get("franken_timed_out")
             .and_then(Value::as_bool)
             .with_context(|| format!("L2 case `{test_id}` missing boolean franken_timed_out"))?;
+        let node_timed_out = match obj.get("node_timed_out") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .with_context(|| format!("L2 case `{test_id}` has non-boolean node_timed_out"))?,
+        };
+        if (node_timed_out || node_detail == "timeout")
+            && (node_pass || verdict == OracleColor::Green)
+        {
+            bail!("L2 case `{test_id}` Node timeout contradicts a pass or GREEN verdict");
+        }
 
         if franken_pass {
+            validate_l2_pass(
+                &test_id,
+                obj.get("negative"),
+                franken_exit_code,
+                &franken_detail,
+                timed_out,
+            )?;
             franken_passed = franken_passed.saturating_add(1);
         } else {
             franken_failed = franken_failed.saturating_add(1);
@@ -5814,6 +5880,79 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
         let rows = fs::read_to_string(fixture.join(log)).expect("case log");
         fs::write(tmp.path().join(log), rows.replacen("\"ok\"", "\"oK\"", 1)).expect("tamper");
         assert!(validate().iter().any(|f| f.contains("case_log_sha256")));
+    }
+
+    #[test]
+    fn l2_rechecks_process_outcomes_even_when_case_log_hash_matches() {
+        let temp = TempDir::new().expect("L2 test root");
+        let mut verdict = serde_json::json!({
+            "verdict": "GREEN",
+            "source_revision": {
+                "schema_version": crate::ops::SOURCE_REVISION_SCHEMA,
+                "franken_node_commit": "1".repeat(40),
+                "franken_engine_commit": "2".repeat(40),
+            },
+            "evidence": {"tests_passed": 1, "tests_failed": 0}
+        });
+        let positive = serde_json::json!({
+            "test_id": "language/case.js", "node_pass": true,
+            "franken_pass": true, "franken_exit_code": 0,
+            "franken_detail": "ok", "franken_timed_out": false
+        });
+        let mut negative = positive.clone();
+        negative["negative"] = serde_json::json!({"phase": "parse", "type": "SyntaxError"});
+        negative["franken_exit_code"] = Value::from(1);
+        negative["franken_detail"] = Value::from("negative_matched:parse:SyntaxError");
+        let mut runtime = negative.clone();
+        runtime["negative"] = serde_json::json!({"phase": "runtime", "type": "ReferenceError"});
+        runtime["franken_detail"] = Value::from("negative_matched:runtime:ReferenceError");
+
+        let mut cases = vec![
+            (positive.clone(), true),
+            (negative.clone(), true),
+            (runtime.clone(), true),
+        ];
+        for (base, key, value) in [
+            (&positive, "franken_exit_code", Value::Null),
+            (&positive, "franken_exit_code", Value::from(-9)),
+            (&positive, "franken_exit_code", Value::from(1)),
+            (
+                &positive,
+                "franken_detail",
+                Value::from("unexpected_error:panic"),
+            ),
+            (&positive, "franken_timed_out", Value::Bool(true)),
+            (&positive, "node_timed_out", Value::Bool(true)),
+            (&positive, "node_timed_out", Value::from(0)),
+            (&positive, "node_detail", Value::from("timeout")),
+            (&negative, "negative", Value::Null),
+            (&negative, "negative", serde_json::json!([])),
+            (&negative, "franken_exit_code", Value::from(0)),
+            (
+                &negative,
+                "franken_detail",
+                Value::from("negative_matched:runtime:SyntaxError"),
+            ),
+            (
+                &runtime,
+                "franken_detail",
+                Value::from("negative_matched:runtime:TypeError"),
+            ),
+            (&runtime, "franken_exit_code", Value::from(101)),
+        ] {
+            let mut row = base.clone();
+            row[key] = value;
+            cases.push((row, false));
+        }
+        for (index, (row, valid)) in cases.iter().enumerate() {
+            let path = temp.path().join(format!("case-{index}.jsonl"));
+            let bytes = serde_json::to_vec(row).expect("case bytes");
+            verdict["evidence"]["case_log_sha256"] =
+                Value::from(hex::encode(Sha256::digest(&bytes)));
+            fs::write(&path, bytes).expect("case log");
+            let result = recompute_l2_observations(&verdict, &path);
+            assert_eq!(result.is_ok(), *valid, "unexpected disposition for {row}");
+        }
     }
 
     fn write_dsr_test_workspace(

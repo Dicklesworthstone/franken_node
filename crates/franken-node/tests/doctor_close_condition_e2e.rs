@@ -1448,6 +1448,44 @@ fn write_bound_l1_verdict_fixture(root: &Path) {
 }
 
 #[test]
+fn doctor_close_condition_rejects_rehashed_pass_after_signal() {
+    let root = fixture_root();
+    let control = run_close_condition_receipt(root.path(), 53);
+    assert_eq!(control["composite_verdict"], "GREEN");
+
+    let log = root.path().join("test262_language_slice_cases.jsonl");
+    let raw = fs::read_to_string(&log).expect("case log");
+    let (first, rest) = raw.split_once('\n').expect("two cases");
+    let mut row: Value = serde_json::from_str(first).expect("first case");
+    assert_eq!(row["franken_pass"], true);
+    row["franken_exit_code"] = Value::from(-9);
+    let changed = format!("{row}\n{rest}");
+    write_fixture(&log, &changed);
+    let digest = hex::encode(Sha256::digest(changed.as_bytes()));
+    for file in ["l2_engine_boundary_verdict.json", "l2_engine_verdict.json"] {
+        let path = root.path().join("artifacts/oracle").join(file);
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        doc["evidence"]["case_log_sha256"] = Value::from(digest.as_str());
+        write_fixture(&path, &doc.to_string());
+    }
+
+    let receipt = run_close_condition_receipt(root.path(), 53);
+    let l2 = &receipt["L2_engine_boundary_oracle"];
+    assert_eq!(receipt["L1_product_oracle"]["verdict"], "GREEN");
+    assert_eq!(receipt["release_policy_linkage"]["verdict"], "GREEN");
+    assert_eq!(l2["summary"]["passing_checks"], 4);
+    assert_eq!(l2["verdict"], "RED");
+    assert_eq!(receipt["composite_verdict"], "RED");
+    assert!(l2["blocking_findings"].as_array().is_some_and(|findings| {
+        findings.iter().any(|finding| {
+            finding
+                .as_str()
+                .is_some_and(|s| s.contains("positive pass without exit 0"))
+        })
+    }));
+}
+
+#[test]
 fn doctor_close_condition_rejects_a_single_changed_l2_digest_byte() {
     let root = fixture_root();
     let control = run_close_condition_receipt(root.path(), 52);

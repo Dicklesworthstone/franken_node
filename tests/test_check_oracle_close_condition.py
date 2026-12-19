@@ -762,6 +762,46 @@ class TestCheckDimension:
         assert result["verdict"] == "GREEN"
         assert result["error"] is None
 
+    def test_l2_pass_requires_matching_exit_phase_and_exception_after_rehash(self, tmp_path):
+        dim = self._dim("l2_engine_boundary")
+        base = ORACLE_GATE_FIXTURES / "pass_v2"
+        doc = json.loads((base / dim["artifact"]).read_bytes())
+        log = tmp_path / "test262_language_slice_cases.jsonl"
+        first, second = map(json.loads, (base / log.name).read_bytes().splitlines())
+        parse = dict(first, negative={"phase": "parse", "type": "SyntaxError"},
+                     franken_detail="negative_matched:parse:SyntaxError", franken_exit_code=1)
+        runtime = dict(first, negative={"phase": "runtime", "type": "ReferenceError"},
+                       franken_detail="negative_matched:runtime:ReferenceError", franken_exit_code=1)
+        valid = [first, parse, runtime, dict(first, node_pass=False, node_detail="unexpected_error:TypeError")]
+        invalid = [
+            *(dict(first, franken_exit_code=code) for code in (-9, None, False, 1, 101)),
+            {k: v for k, v in first.items() if k != "franken_exit_code"},
+            {k: v for k, v in first.items() if k != "franken_detail"},
+            dict(first, franken_detail="unexpected_error:panic"),
+            dict(first, franken_timed_out=True), dict(first, node_timed_out=True),
+            dict(first, node_detail="timeout"), dict(first, node_timed_out=0),
+            dict(parse, negative=None), dict(parse, negative=[]), dict(parse, franken_exit_code=0),
+            dict(parse, franken_detail="negative_matched:runtime:SyntaxError"),
+            dict(runtime, franken_detail="negative_matched:runtime:TypeError"),
+            dict(runtime, franken_exit_code=101),
+            dict(runtime, negative={"phase": "runtime", "type": "panic"},
+                 franken_detail="negative_matched:runtime:panic"),
+        ]
+        for expected, cases in (("GREEN", valid), ("RED", invalid)):
+            for case in cases:
+                log.write_text(f"{json.dumps(case)}\n{json.dumps(second)}\n")
+                doc["evidence"]["case_log_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+                for name in (dim["artifact"], "l2_engine_verdict.json"):
+                    (tmp_path / name).write_text(json.dumps(doc))
+                result = mod.check_dimension(tmp_path, dim, require_green=False)
+                assert result["verdict"] == expected, (case, result)
+                try:
+                    mod.compute_l2_oracle_input_digest(tmp_path / dim["artifact"], log)
+                except ValueError:
+                    assert expected == "RED", case
+                else:
+                    assert expected == "GREEN", case
+
     def test_l2_missing_or_drifted_mirror_fails_with_green_primary(self, tmp_path):
         dim = self._dim("l2_engine_boundary")
         base = ORACLE_GATE_FIXTURES / "pass_v2"

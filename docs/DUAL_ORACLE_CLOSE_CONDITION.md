@@ -377,3 +377,32 @@ receipt signed by an independently trusted Ed25519 key.
 Public charter metric: `artifacts/compat/corpus_pass.json` is bound to the
 same observed pass rate. `pending` / backfill notes / GREEN-while-below-floor
 are blocking findings in the Rust close-condition receipt.
+
+### Checking Test262 case outcomes
+
+A matching log digest proves which bytes the verdict covers. The readers
+also check that a passing case describes a successful outcome. For ordinary
+cases that requires an exit code of 0, the detail `ok` and no timeout.
+For a Test262 negative it requires exit 1, no timeout and the exact detail
+`negative_matched:<phase>:<type>` from the declared negative. Of the 1,092
+passes in the December 11 log, 877 were ordinary, 214 matched a parse
+SyntaxError and one matched a runtime ReferenceError. A separate reference
+failure remains visible. A Node timeout rules out GREEN.
+
+The published Linux x86_64 v0.2.0 CLI predates these checks. In an isolated
+test with a synthetic green L1 and all four split checks passing, it reported
+a green composite for a red L2, a missing primary, a missing mirror and
+a changed mirror digest. A successful invocation alone cannot certify a
+deployment.
+
+The following comparison covers 21 synthetic controls in the Python reader
+before and after bd-reality-20260923-26n9r.158. The controls kept both verdicts
+in agreement and recomputed the log hash after changing each observation.
+They measure reader behavior only.
+
+| Accepted by | Count | Observations |
+|---|---:|---|
+| Both | 4 | Positive, parse negative, runtime negative, native success with a separate non-timeout reference failure |
+| Earlier reader only | 15 | Seven invalid positive outcomes, seven contradictory negative outcomes and one passing Node observation with a timeout |
+| Updated reader only | 0 | None |
+| Neither | 2 | Native timeout or boolean exit code |

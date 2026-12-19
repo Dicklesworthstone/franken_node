@@ -7091,6 +7091,16 @@ See [`docs/DUAL_ORACLE_CLOSE_CONDITION.md`](docs/DUAL_ORACLE_CLOSE_CONDITION.md)
 The committed L2 language slice is **RED** at 1,092/1,200 (91.00%) on
 2026-12-11. The two L2 verdicts must agree on every field except `notes`.
 Both bind the raw observation log through `evidence.case_log_sha256`.
+The 1,092 passes include 215 tests that correctly raised an expected
+exception. Each such pass must record exit 1 and match the declared phase
+and exception type. Positive cases require exit 0 and `ok`.
+
+**Release caution.** The published Linux x86_64 v0.2.0 binary can report
+L2 GREEN from four passing split checks while the Test262 verdict is RED
+or missing. Use the current checkout's `python3 scripts/check_oracle_close_condition.py --json`
+for local checks. Release qualification still requires authenticated
+`/dsr` evidence.
+
 The 2026-11-18 L1 report in `artifacts/13/compatibility_corpus_results.json`
 records **`545/560` (`97.32%`)** overall (`0` IFC refusals, `11/16` families at `100%`
 including `child_process 30/30` and `tls 40/40`, all `16/16` families `>= 80%`), but the

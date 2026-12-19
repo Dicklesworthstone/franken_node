@@ -119,7 +119,7 @@ def _make_complete_passing_rows() -> list[dict]:
     return rows
 
 
-def _snapshot(root: Path, *, language=1000, modules=1, failures=0, node_timeouts=0):
+def _snapshot(root: Path, *, language=1000, modules=1, failures=0, node_timeouts=0, first_case=None):
     """Supply raw observations to the production publisher, never an H1 row override."""
     log = root / runner.CASE_LOG_REF
     log.parent.mkdir(parents=True)
@@ -131,7 +131,10 @@ def _snapshot(root: Path, *, language=1000, modules=1, failures=0, node_timeouts
                 "node_pass": i >= node_timeouts,
                 "node_timed_out": i < node_timeouts,
                 "franken_pass": i >= failures,
+                "franken_detail": "ok" if i >= failures else "unexpected_error:TypeError",
+                "franken_exit_code": 0 if i >= failures else 1,
                 "franken_timed_out": False,
+                **(first_case if i == 0 and first_case else {}),
             }) + "\n")
     total = language + modules
     summary = {
@@ -193,6 +196,26 @@ def test_h1_checks_both_oracles_and_binds_the_case_log(tmp_path):
         log.write("\n")
     rejected = _h1(tmp_path)
     assert rejected["state"] == "failed" and "case_log_sha256" in rejected["reason"]
+
+
+def test_h1_publisher_and_reader_reject_rehashed_pass_on_process_failure(tmp_path):
+    with pytest.raises(ValueError, match="positive pass"):
+        _snapshot(tmp_path, first_case={"franken_exit_code": -9})
+    directory = tmp_path / "artifacts/oracle"
+    names = ("l2_engine_boundary_verdict.json", "l2_engine_verdict.json")
+    assert all(not (directory / name).exists() for name in names)
+
+    # Independently recreate matching publications with the bad log's real digest.
+    control = tmp_path / "control"
+    assert _snapshot(control) == "GREEN"
+    directory.mkdir(exist_ok=True)
+    digest = hashlib.sha256((tmp_path / runner.CASE_LOG_REF).read_bytes()).hexdigest()
+    for name in names:
+        doc = json.loads((control / "artifacts/oracle" / name).read_bytes())
+        doc["evidence"]["case_log_sha256"] = digest
+        (directory / name).write_text(json.dumps(doc))
+    row = _h1(tmp_path)
+    assert row["state"] == "failed" and "positive pass" in row["reason"]
 
 
 def test_h1_rejects_standalone_green_mirror(tmp_path):

@@ -859,11 +859,13 @@ def publish_l2_snapshot(root: Path, summary: dict[str, Any]) -> str:
         "notes": ["Measured Test262 slice only. Split-contract checks and signed release evidence are separate."],
     }
     directory = root / "artifacts" / "oracle"
+    # Never leave even a standalone GREEN mirror for an inconsistent run.
+    oracle.validate_l2_measurements(directory, verdict)
     directory.mkdir()
     encoded = json.dumps(verdict, indent=2) + "\n"
     with (directory / "l2_engine_verdict.json").open("x", encoding="utf-8") as mirror:
         mirror.write(encoded)
-    # A missing primary fails closed if validation or the write is interrupted.
+    # Recheck the published mirror and its inputs before committing the primary.
     oracle.validate_l2_evidence(directory, verdict)
     with (directory / "l2_engine_boundary_verdict.json").open("x", encoding="utf-8") as primary:
         primary.write(encoded)
