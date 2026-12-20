@@ -118,6 +118,161 @@ def read_tree(project):
     return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
+def v2_fixture(base):
+    project, cache, archives = fixture(base, development=True)
+    lock = project / "package-lock.json"
+    doc = json.loads(lock.read_bytes())
+    packages = doc["packages"]
+    packages[""]["dependencies"]["aliased"] = "npm:leaf@^2"
+    packages["node_modules/aliased"] = {**packages["node_modules/leaf"], "name": "leaf"}
+    (project / "package.json").write_text(json.dumps(packages[""]))
+
+    def legacy(name, version, **fields):
+        record = packages["node_modules/" + name]
+        return {"version": version, "resolved": record["resolved"], "integrity": record["integrity"], **fields}
+
+    # npm's nested view describes physical children. Peer requests live
+    # only in packages, while optional requests are listed under requires.
+    doc.update(lockfileVersion=2, requires=True, dependencies={
+        "@fixture/dual": legacy("@fixture/dual", "1.1.0", requires={"leaf": "^1.0.0"}, dependencies={
+            "leaf": legacy("@fixture/dual/node_modules/leaf", "1.0.0")}),
+        "leaf": legacy("leaf", "2.0.0"),
+        "aliased": legacy("aliased", "npm:leaf@2.0.0"),
+        "peer": legacy("peer", "1.2.3"),
+        "extra": legacy("extra", "1.0.0", devOptional=True),
+        "@tools/build": legacy("@tools/build", "1.0.0", dev=True,
+                               requires={"leaf": "2", "extra": "*", "node-addon-api": "^1"}, dependencies={
+            "node-addon-api": legacy("@tools/build/node_modules/node-addon-api", "1.0.0",
+                                     dev=True, optional=True, requires={"@tools/build": "1"})}),
+    })
+    lock.write_text(json.dumps(doc))
+    return project, cache, archives
+
+
+@pytest.mark.parametrize("filename", ["package-lock.json", "npm-shrinkwrap.json"])
+@pytest.mark.parametrize("omit_dev", [False, True])
+def test_v2_offline_install_matches_v3_without_double_counting(tmp_path, filename, omit_dev):
+    project, cache, archives = v2_fixture(tmp_path)
+    lock = project / filename
+    if filename != "package-lock.json":
+        (project / "package-lock.json").rename(lock)
+    original = lock.read_bytes()
+    options = ["--omit-dev"] if omit_dev else []
+    result = invoke(project, cache, archives[:5] if omit_dev else archives, *options)
+    assert lock.read_bytes() == original
+    assert result["lock"] == filename and result["lockfile_version"] == 2
+    assert result["cache_imports"] == (5 if omit_dev else 7)
+    assert len(result["packages"]) == (6 if omit_dev else 8)
+    assert invoke(project, cache, (), "--verify-only", *options)["tree_sha256"] == result["tree_sha256"]
+    observed = subprocess.run(["node", "--no-global-search-paths", "-e",
+                               "require('./main.js'); console.log(require('aliased'));"],
+                              cwd=project, check=True, env={"PATH": os.environ["PATH"]},
+                              capture_output=True, timeout=10)
+    assert (observed.stdout, observed.stderr) == (b"require:inner:peer:outer:optional\nouter\n", b"")
+    other = tmp_path / "v3"
+    other.mkdir()
+    (other / "package.json").write_bytes((project / "package.json").read_bytes())
+    (other / filename).write_text(json.dumps({"lockfileVersion": 3, "packages": json.loads(original)["packages"]}))
+    rebuilt = invoke(other, cache, (), *options)
+    assert rebuilt["lockfile_version"] == 3 and rebuilt["lock_sha256"] != result["lock_sha256"]
+    assert rebuilt["cache_imports"] == 0 and read_tree(other) == read_tree(project)
+    for key in ("packages", "routes", "tree_sha256", "file_count"):
+        assert rebuilt[key] == result[key]
+    request = project_request(tmp_path)
+    captured, = runner.capture_project(project, request, include_installed=True)["cases"]
+    checked = runner.verify_installed_capture(captured, project, cache, runner.Cancellation(), omit_dev=omit_dev)
+    assert checked["lockfile_version"] == 2 and checked["tree_sha256"] == result["tree_sha256"]
+
+
+def test_v2_legacy_only_drift_invalidates_existing_installation(tmp_path):
+    project, cache, archives = v2_fixture(tmp_path)
+    installed = invoke(project, cache, archives[:5], "--omit-dev")
+    tree = read_tree(project)
+    cached = {p.name: p.read_bytes() for p in cache.glob("*.tgz")}
+    scanner = [sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project)]
+    checked = [*scanner, "--verify-installed-cache", str(cache), "--omit-dev"]
+    verify = [sys.executable, str(installer.__file__), str(project), "--cache", str(cache),
+              "--verify-only", "--omit-dev"]
+    for command in (checked, verify):
+        output = subprocess.check_output(command, text=True, timeout=15)
+        assert "Verified package-lock.json (npm lockfile v2)" in output
+    before = json.loads(subprocess.check_output([*checked, "--json"], timeout=15))
+    summary = before["installed_dependencies"]
+    assert summary["lockfile_version"] == 2 and summary["package_count"] == 6
+    assert summary["tree_sha256"] == installed["tree_sha256"]
+    alias, = [dep for dep in before["dependencies"] if dep["package_path"] == "node_modules/aliased"]
+    assert (alias["name"], alias["version"]) == ("leaf", "2.0.0")
+
+    lock = project / "package-lock.json"
+    doc = json.loads(lock.read_bytes())
+    doc["dependencies"]["@tools/build"]["integrity"] = doc["dependencies"]["leaf"]["integrity"]
+    lock.write_text(json.dumps(doc))
+    inventory = json.loads(subprocess.check_output([*scanner, "--json"], timeout=15))
+    assert inventory["dependencies"] == before["dependencies"]
+    assert "installed_dependencies" not in inventory
+    failed = subprocess.run([*checked, "--json"], capture_output=True, timeout=15, check=False)
+    assert failed.returncode == 2 and "lock_conflict" in json.loads(failed.stdout)["error"]
+    invoke(project, cache, (), "--omit-dev", "--verify-only", error="lock_conflict")
+    assert read_tree(project) == tree and {p.name: p.read_bytes() for p in cache.glob("*.tgz")} == cached
+
+
+@pytest.mark.parametrize("mutation,error", [
+    ("extra", "lock_conflict"), ("missing", "lock_conflict"), ("wrong_depth", "lock_conflict"),
+    ("alias", "lock_conflict"), ("integrity", "lock_conflict"), ("resolved", "lock_conflict"),
+    ("dev_child", "lock_conflict"), ("optional", "lock_conflict"), ("peer", "lock_conflict"),
+    ("range", "lock_conflict"), ("flag_type", "invalid_metadata"), ("nested_type", "lock_conflict"),
+    ("bundled", "unsupported_metadata"), ("root", "unsupported_lock"), ("no_requires", "unsupported_lock"),
+    ("null_resolved", "invalid_metadata"), ("legacy_only", "unsupported_lock"),
+    ("v1", "unsupported_lock"), ("v4", "unsupported_lock"), ("float", "unsupported_lock"),
+])
+def test_v2_conflicts_refused_before_cache_access_even_for_omitted_tools(tmp_path, mutation, error):
+    project, cache, archives = v2_fixture(tmp_path)
+    lock = project / "package-lock.json"
+    doc = json.loads(lock.read_bytes())
+    old = doc["dependencies"]
+    tool = old["@tools/build"]
+    if mutation == "extra":
+        old["unlisted"] = old["leaf"]
+    elif mutation == "missing":
+        old.pop("peer")
+    elif mutation == "wrong_depth":
+        tool["dependencies"]["leaf"] = old["@fixture/dual"]["dependencies"].pop("leaf")
+    elif mutation == "alias":
+        old["aliased"]["version"] = "2.0.0"
+    elif mutation == "integrity":
+        old["leaf"]["integrity"] = old["peer"]["integrity"]
+    elif mutation == "resolved":
+        old["leaf"]["resolved"] = old["peer"]["resolved"]
+    elif mutation == "dev_child":
+        tool["dependencies"]["node-addon-api"]["version"] = "1.0.1"
+    elif mutation == "optional":
+        tool["requires"].pop("node-addon-api")
+    elif mutation == "peer":
+        old["@fixture/dual"]["requires"]["peer"] = "^1.0.0"
+    elif mutation == "range":
+        tool["requires"]["leaf"] = "^2"
+    elif mutation == "flag_type":
+        tool["dev"] = 1
+    elif mutation == "nested_type":
+        tool["dependencies"] = []
+    elif mutation == "bundled":
+        tool["bundled"] = True
+    elif mutation == "root":
+        doc["requires"] = False
+    elif mutation == "no_requires":
+        doc.pop("requires")
+    elif mutation == "null_resolved":
+        doc["packages"]["node_modules/leaf"].pop("resolved")
+        old["leaf"]["resolved"] = None
+    elif mutation == "legacy_only":
+        doc.pop("packages")
+    else:
+        doc["lockfileVersion"] = {"v1": 1, "v4": 4, "float": 2.0}[mutation]
+    lock.write_text(json.dumps(doc))
+    invoke(project, cache, archives[:5], "--omit-dev", error=error)
+    assert not cache.exists() and not (project / "node_modules").exists()
+
+
 def npm_object(root, archive):
     digest = hashlib.sha512(archive.read_bytes()).hexdigest()
     return root / "_cacache" / "content-v2" / "sha512" / digest[:2] / digest[2:4] / digest[4:]
@@ -674,17 +829,22 @@ def test_offline_layout_matches_node_routes_and_conditional_exports(tmp_path):
 
 
 @pytest.mark.parametrize("filename", ["package-lock.json", "npm-shrinkwrap.json"])
-def test_empty_lock_does_not_need_or_populate_a_cache(tmp_path, filename):
+@pytest.mark.parametrize("version", [2, 3])
+def test_empty_lock_does_not_need_or_populate_a_cache(tmp_path, filename, version):
     project = tmp_path / "empty"
     project.mkdir()
     cache = tmp_path / "absent"
     (project / "package.json").write_text("{}")
-    (project / filename).write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+    lock = {"lockfileVersion": version, "packages": {"": {}}}
+    if version == 2:
+        lock["requires"] = True
+    (project / filename).write_text(json.dumps(lock))
     invoke(project, cache, (), "--verify-only", error="missing_tree")
     invoke(project, cache, [tmp_path / "unneeded.tgz"], error="unexpected_archive")
     assert not (project / "node_modules").exists()
     result = invoke(project, cache)
     assert result["lock"] == filename and result["cache_imports"] == 0
+    assert result["lockfile_version"] == version
     assert result["packages"] == [] and result["routes"] == []
     assert result["file_count"] == 0 and list((project / "node_modules").iterdir()) == []
     assert invoke(project, cache, (), "--verify-only")["tree_sha256"] == result["tree_sha256"]

@@ -6653,7 +6653,7 @@ predict every runtime value or authorize an effect.
 On a POSIX host, [the offline installer](scripts/install_locked_packages.py)
 builds an ordinary `node_modules` directory for a fresh application. It runs
 separately from the runtime and uses the Python standard library. Start with
-a trusted application manifest, its npm v3 lock and the exact local gzip tar
+a trusted application manifest, its npm v2 or v3 lock and the exact local gzip tar
 archives identified by that lock. Point `--cache` outside the project.
 If npm has already cached the archives, pass the directory that contains
 `_cacache` as a read-only source.
@@ -6710,11 +6710,18 @@ The scanner still reports risks for the entire lock. Changing the selection
 never prunes or expands an existing tree in place.
 
 - Use one `package-lock.json` or `npm-shrinkwrap.json` with
-  `lockfileVersion: 3` and a root entry. The lock selects physical package
-  locations. The installer checks direct, development, nested, scoped,
+  `lockfileVersion` 2 or 3 and a root entry in `packages`. The installer
+  reports the version in `lockfile_version` and uses `packages` to locate
+  each dependency. It checks direct, development, nested, scoped,
   aliased and peer dependencies. Missing optional routes appear with a null
   target. The default installation requires a verified archive for every
   package present in the lock.
+- For v2, the installer also requires `"requires": true` and checks the
+  nested `dependencies` tree against every placement before opening the
+  cache, even with `--omit-dev`. Names, versions, archive locations,
+  integrity values, flags and ordinary and optional requests must agree.
+  Peer requests come from `packages`. The nested tree adds no packages
+  to the install. A dependency-free v2 lock can omit that tree.
 - Each locked version must be a stable numeric triple. Requests support
   partial versions and trailing wildcards (`4`, `1.2.x`, `*`), caret and
   tilde ranges, comparison operators, space-separated intersections,

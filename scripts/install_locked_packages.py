@@ -280,8 +280,8 @@ def runtime_placements(packages, requests, routes, checkpoint):
 def check_v2_projection(lock, locations, requests, checkpoint):
     """Cross-check npm's nested v1 view without using it to resolve any edge."""
     roots = lock.get("dependencies", {})
-    require(isinstance(roots, dict) and (not locations or roots) and lock.get("requires", True) is True,
-            "unsupported_lock", "npm v2 needs a complete legacy dependencies tree")
+    require(isinstance(roots, dict) and (not locations or roots) and lock.get("requires") is True,
+            "unsupported_lock", "npm v2 needs requires=true and a complete legacy dependencies tree")
     flags = ("dev", "optional", "devOptional", "peer")
     fields = {"version", "resolved", "integrity", "requires", "dependencies", *flags}
     remaining = set(locations)
@@ -300,8 +300,9 @@ def check_v2_projection(lock, locations, requests, checkpoint):
             name, version = locations[path]["name"], record["version"]
             if name != alias:
                 version = f"npm:{name}@{version}"
-            if "resolved" in record:
-                inventory._string(record["resolved"], "resolved archive location")
+            for entry in (record, legacy):
+                if "resolved" in entry:
+                    inventory._string(entry["resolved"], "resolved archive location")
             require(legacy.get("version") == version and legacy.get("integrity") == record["integrity"]
                     and legacy.get("resolved") == record.get("resolved")
                     and all(inventory._bool(legacy, key) == inventory._bool(record, key) for key in flags),
