@@ -483,7 +483,8 @@ def verify_installed_capture(case: dict, directory: Path, cache: Path,
         "scope": "captured_npm_manifest_lock_and_installed_files",
         "package_count": len(checked["packages"]),
         **({"omit_dev": True, "omitted_dev_count": len(checked["omitted_dev"])} if omit_dev else {}),
-        **{key: checked[key] for key in ("lock", "manifest_sha256", "lock_sha256", "tree_sha256", "file_count")},
+        **{key: checked[key] for key in ("lock", "lockfile_version", "manifest_sha256", "lock_sha256",
+                                        "tree_sha256", "file_count")},
     }
 
 

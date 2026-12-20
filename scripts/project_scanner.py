@@ -389,7 +389,8 @@ def _verified_dependencies(project_dir, cache, *, omit_dev):
         "status": "verified", "scope": "locked_archive_bytes_and_placements",
         "package_count": len(actual),
         **({"omit_dev": True, "omitted_dev_count": len(omitted)} if omit_dev else {}),
-        **{k: observed[k] for k in ("lock", "manifest_sha256", "lock_sha256", "tree_sha256", "file_count")},
+        **{k: observed[k] for k in ("lock", "lockfile_version", "manifest_sha256", "lock_sha256",
+                                    "tree_sha256", "file_count")},
     }
 
 
@@ -532,7 +533,7 @@ def main():
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--franken-node", type=Path, help="Absolute path to the trusted native scanner binary")
     parser.add_argument("--verify-installed-cache", type=Path, metavar="DIR",
-                        help="Require installed npm v3 packages to match offline SHA-512 archives")
+                        help="Require installed npm v2 or v3 packages to match offline SHA-512 archives")
     parser.add_argument("--omit-dev", action="store_true",
                         help="Verify an installation made with --omit-dev and retain all lockfile risk findings")
     args = parser.parse_args()
@@ -556,6 +557,7 @@ def main():
         if "installed_dependencies" in report:
             checked = report["installed_dependencies"]
             print(f"Verified {checked['package_count']} locked packages, tree SHA-256 {checked['tree_sha256']}")
+            print(f"Verified {checked['lock']} (npm lockfile v{checked['lockfile_version']})")
             if args.omit_dev:
                 count = checked["omitted_dev_count"]
                 print(f"Omitted {count} development-only placement{'s' if count != 1 else ''} from the installed tree")

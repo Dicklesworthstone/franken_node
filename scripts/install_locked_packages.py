@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Materialize a supported npm v3 lock offline for migration on a POSIX host.
+"""Materialize a supported npm v2 or v3 lock offline for migration on a POSIX host.
 
 The lock is supplied by the operator. SRI verifies compressed bytes against
 that lock. No package manager, registry, build tool or guest script is invoked.
@@ -277,6 +277,48 @@ def runtime_placements(packages, requests, routes, checkpoint):
     return runtime
 
 
+def check_v2_projection(lock, locations, requests, checkpoint):
+    """Cross-check npm's nested v1 view without using it to resolve any edge."""
+    roots = lock.get("dependencies", {})
+    require(isinstance(roots, dict) and (not locations or roots) and lock.get("requires", True) is True,
+            "unsupported_lock", "npm v2 needs a complete legacy dependencies tree")
+    flags = ("dev", "optional", "devOptional", "peer")
+    fields = {"version", "resolved", "integrity", "requires", "dependencies", *flags}
+    remaining = set(locations)
+    pending = [("", roots)]
+    while pending:
+        parent, children = pending.pop()
+        for alias, legacy in children.items():
+            checkpoint()
+            path = parent + "node_modules/" + package_name(alias)
+            require(path in remaining and isinstance(legacy, dict),
+                    "lock_conflict", f"unexpected npm v2 dependency at {path}")
+            remaining.remove(path)
+            require(legacy.keys() <= fields, "unsupported_metadata",
+                    f"unsupported npm v2 legacy metadata at {path}")
+            record = lock["packages"][path]
+            name, version = locations[path]["name"], record["version"]
+            if name != alias:
+                version = f"npm:{name}@{version}"
+            if "resolved" in record:
+                inventory._string(record["resolved"], "resolved archive location")
+            require(legacy.get("version") == version and legacy.get("integrity") == record["integrity"]
+                    and legacy.get("resolved") == record.get("resolved")
+                    and all(inventory._bool(legacy, key) == inventory._bool(record, key) for key in flags),
+                    "lock_conflict", f"npm v2 package identity or flags disagree at {path}")
+            # The legacy format omits peers. Optional requests take precedence
+            # over ordinary requests, including when a target is absent.
+            spec = requests[path]
+            expected = spec["dependencies"] | spec["optionalDependencies"]
+            require(legacy.get("requires", {}) == expected,
+                    "lock_conflict", f"npm v2 requests disagree at {path}")
+            nested = legacy.get("dependencies", {})
+            require(isinstance(nested, dict), "lock_conflict", f"invalid npm v2 children at {path}")
+            if nested:
+                pending.append((path + "/", nested))
+    require(not remaining, "lock_conflict", f"missing npm v2 dependencies at {sorted(remaining)[:3]}")
+
+
 def plan(inputs, checkpoint, *, omit_dev=False):
     filename, manifest_raw, lock_raw = inputs
     manifest = inventory.parse_metadata_object(manifest_raw, "package.json")
@@ -285,9 +327,9 @@ def plan(inputs, checkpoint, *, omit_dev=False):
     require(isinstance(manager, str) and manager.split("@", 1)[0] == "npm",
             "unsupported_lock", "application declares a different package manager")
     packages = lock.get("packages")
-    require(isinstance(lock.get("lockfileVersion"), int) and lock["lockfileVersion"] == 3
+    require(type(lock.get("lockfileVersion")) is int and lock["lockfileVersion"] in (2, 3)
             and isinstance(packages, dict) and isinstance(packages.get(""), dict),
-            "unsupported_lock", "expected npm lockfileVersion 3 with a root package")
+            "unsupported_lock", "expected npm lockfileVersion 2 or 3 with a root package")
     require(len(packages) <= MAX_PACKAGES + 1, "limit", "package budget exceeded")
     root = packages[""]
     requests = {"": declarations(root, "root")}
@@ -316,6 +358,8 @@ def plan(inputs, checkpoint, *, omit_dev=False):
         }
 
     routes = resolve_routes(locations, requests, checkpoint)
+    if lock["lockfileVersion"] == 2:
+        check_v2_projection(lock, locations, requests, checkpoint)
     omitted = []
     if omit_dev:
         runtime = runtime_placements(packages, requests, routes, checkpoint)
@@ -326,7 +370,7 @@ def plan(inputs, checkpoint, *, omit_dev=False):
     # below because a lock can omit bin metadata.
     for path in locations:
         require(not packages[path].get("bin"), "unsupported_metadata", f"{path} requires bin links")
-    return locations, packages, routes, omitted
+    return locations, lock, routes, omitted
 
 
 def resolve_routes(locations, requests, checkpoint):
@@ -611,13 +655,13 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
                     "invalid_layout", "keep the npm cache separate from the project and installer cache")
     with locked_directory(project):
         inputs = capture(project)
-        locations, packages, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev)
+        locations, lock, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev)
         if (archives or npm_cache is not None) and locations:
             cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         require(not locations or cache.is_dir(), "cache_miss", "offline cache directory missing")
         # A dependency-free lock needs no cache, even on a read-only verification.
         with locked_directory(cache) if locations else nullcontext():
-            tree, directories, supplied = assemble(locations, packages, cache, archives, checkpoint,
+            tree, directories, supplied = assemble(locations, lock["packages"], cache, archives, checkpoint,
                                                    npm_cache=npm_cache)
             destination = project / "node_modules"
             present = os.path.lexists(destination)
@@ -626,7 +670,8 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
                 verify_tree(destination, tree, directories, checkpoint)
             imported, npm_imported = store_archives(cache, supplied, checkpoint)
             report = {
-                "lock": inputs[0], "manifest_sha256": hashlib.sha256(inputs[1]).hexdigest(),
+                "lock": inputs[0], "lockfile_version": lock["lockfileVersion"],
+                "manifest_sha256": hashlib.sha256(inputs[1]).hexdigest(),
                 "lock_sha256": hashlib.sha256(inputs[2]).hexdigest(), "tree_sha256": tree_digest(tree),
                 "packages": list(locations.values()), "routes": routes,
                 "file_count": len(tree), "cache_imports": imported,
@@ -700,6 +745,7 @@ def main():
     elif report["ok"]:
         print(f"{report['outcome']} {len(report['packages'])} packages, "
               f"{report['file_count']} files, tree SHA-256 {report['tree_sha256']}")
+        print(f"Verified {report['lock']} (npm lockfile v{report['lockfile_version']})")
         if args.npm_cache is not None:
             print(f"Imported {report['npm_cache_imports']} archives from the npm cache")
         if args.omit_dev:
