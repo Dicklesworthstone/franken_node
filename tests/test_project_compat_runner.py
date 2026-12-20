@@ -1515,6 +1515,9 @@ else:
             failed = observe(**{field: "guest details"})
             self.assertTrue(failed["execution_failed"])
             self.assertNotIn("guest details", json.dumps(failed))
+            stale = observe(start_time_utc="2025-12-31T23:59:59Z", **{field: "guest details"})
+            self.assertEqual(stale["status"], "mismatch")
+            self.assertNotIn("execution_failed", stale)
         observe()
         receipt.write_bytes(receipt.read_bytes().replace(b"balanced", b"strict"))
         self.assertEqual(runner.observe_native_receipt(self.root, "./main.js", "strict", 0, [], [],

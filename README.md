@@ -4878,7 +4878,7 @@ above, set `"sources": ["src"]`. The following command also captures
 
 ```bash
 python3 scripts/project_compat_runner.py --project-dir ./app --project-contract ./case.json \
-  --verify-installed-cache "$HOME/.cache/franken-packages" \
+  --verify-installed-cache "$HOME/.cache/franken-packages" --require-native-receipt \
   --bin ./target/release/franken-node --node node --bun bun --policy all \
   --artifacts-dir /tmp/answer-locked-comparison
 ```
@@ -4901,6 +4901,24 @@ use `--corpus` and `--expect-corpus-sha256` without `--verify-installed-cache`.
 The retained corpus preserves the package tree digest, including an empty
 installation. Replays check those frozen inputs without claiming a fresh
 observation of the original project or cache.
+
+Pass `--require-native-receipt` on both runs to require local execution
+evidence for each selected policy. On Unix the runner checks for an empty
+receipt store after initialization, then looks for exactly one new record
+along the captured path from the project root to the entry directory.
+It checks the v1 checksum, date and UUID filename, UTC execution interval,
+entry, engine, profile, policy, exit code and requested output grants.
+Explicit grants require a receipt at the project root. A receipt reporting
+an execution failure or interruption prevents a pass.
+
+Both reports record `native_receipt_required` and the candidate's
+`native_receipt` status. A matched record includes the SHA-256 of the file.
+If only the required native receipt check fails, that policy gets `ERROR`.
+Guest differences and output grant failures remain visible
+as `FAIL` when the references agree with the contract. The check establishes
+local consistency. It cannot authenticate the writer or establish which
+source revision produced the executable. Use `--expect-source` to check
+the embedded product and engine revisions separately.
 
 To test the installer and both conditional exports against a native build
 under all three policies, run the following from the repository root.
@@ -5167,7 +5185,7 @@ the embedded hash.
 
 | Receipt status | What to check |
 |---|---|
-| `matched` | The native engine, entry, policy, profile, exit code and exact scope agree. Check guest results and final file changes separately. |
+| `matched` | The native engine, entry, policy, profile, exit code, execution window and exact scope agree. Check guest results and final file changes separately. |
 | `mismatch` | A readable record has a different identity, outcome or scope. A failed admission may omit the scope. |
 | `missing` | The receipt store is empty. Consult the candidate's stderr and the setup result. |
 | `invalid` | Inspect the store for extra records, links, an unreadable or oversized file, malformed JSON or a failed integrity check. |

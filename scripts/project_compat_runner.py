@@ -1089,7 +1089,8 @@ def observe_native_receipt(workspace: Path, entry: str, policy: str, exit_code: 
                    and receipt_scope_matches(doc, files, roots))
         result: dict[str, str | bool] = {"status": "matched" if matches else "mismatch", "sha256": digest(raw)}
         # A failed guest can still have received exactly the requested authority.
-        if "execution_failure" in doc or "interruption_evidence" in doc:
+        # Never attribute an unrelated or stale record's failure to this guest.
+        if matches and ("execution_failure" in doc or "interruption_evidence" in doc):
             result["execution_failed"] = True
         return result
     except (OSError, ValueError, RecursionError, OverflowError):
