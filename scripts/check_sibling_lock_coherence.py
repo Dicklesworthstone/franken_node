@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import re
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
 
@@ -318,19 +319,37 @@ def _evaluate_crate_cardinality(
     )
 
 
+class LockAnalysis(NamedTuple):
+    checks: list[dict[str, Any]]
+    digest: str | None
+    duplicates: dict[str, list[str]]
+    importers: dict[str, dict[str, list[str]]]
+
+
 def check_cargo_lock(
     cargo_lock: Path,
     *,
     strict_single_gen: bool = False,
     today: datetime.date | None = None,
-) -> list[dict[str, Any]]:
-    checks: list[dict[str, Any]] = []
+) -> LockAnalysis:
+    # All checks, importer details and the digest must refer to one read.
     if not cargo_lock.is_file():
-        return [{"check": "cargo_lock_exists", "pass": False, "detail": f"missing {cargo_lock}"}]
+        missing = {"check": "cargo_lock_exists", "pass": False, "detail": f"missing {cargo_lock}"}
+        return LockAnalysis([missing], None, {}, {})
+    try:
+        raw = cargo_lock.read_bytes()
+        packages = tomllib.loads(raw.decode("utf-8")).get("package")
+        if not isinstance(packages, list) or not all(isinstance(pkg, dict) for pkg in packages):
+            raise ValueError("expected an array of package tables")
+        for pkg in packages:
+            if not isinstance(pkg.get("dependencies", []), list):
+                raise ValueError(f"{pkg.get('name')}: dependencies must be an array")
+    except (OSError, ValueError) as error:
+        invalid = {"check": "cargo_lock:parse", "pass": False, "detail": str(error)}
+        return LockAnalysis([invalid], None, {}, {})
 
+    checks: list[dict[str, Any]] = []
     effective_today = today or datetime.date.today()
-    parsed = tomllib.loads(cargo_lock.read_text(encoding="utf-8"))
-    packages = parsed.get("package", [])
     versions_by_name: dict[str, set[str]] = {}
     node_deps: list[str] = []
     fastapi_http_entries: list[list[str]] = []
@@ -420,7 +439,7 @@ def check_cargo_lock(
     }
     multi_gen_targets = {
         name: sorted(versions_by_name[name])
-        for name in (prefix_crates | set(MAX_CRATE_GENERATIONS))
+        for name in sorted(prefix_crates | set(MAX_CRATE_GENERATIONS))
         if len(versions_by_name.get(name, set())) > 1
     }
     importers_map = _trace_importers_from_packages(packages, multi_gen_targets)
@@ -472,35 +491,7 @@ def check_cargo_lock(
         }
     )
     checks.append(_check_substrate_edges(packages, versions_by_name))
-    return checks
-
-
-def _trace_duplicate_crate_importers(
-    cargo_lock: Path, duplicate_crates: dict[str, list[str]]
-) -> dict[str, dict[str, list[str]]]:
-    """Return {crate_name: {version: sorted_importers}} for every duplicated crate."""
-    if not duplicate_crates or not cargo_lock.is_file():
-        return {}
-    parsed = tomllib.loads(cargo_lock.read_text(encoding="utf-8"))
-    importers: dict[str, dict[str, set[str]]] = {
-        crate: {ver: set() for ver in vers} for crate, vers in duplicate_crates.items()
-    }
-    for pkg in parsed.get("package", []):
-        pkg_name = pkg.get("name")
-        pkg_ver = pkg.get("version")
-        if not isinstance(pkg_name, str) or not isinstance(pkg_ver, str):
-            continue
-        pkg_label = f"{pkg_name} {pkg_ver}"
-        for dep in pkg.get("dependencies", []):
-            if not isinstance(dep, str):
-                continue
-            parts = dep.split()
-            if len(parts) >= 2 and parts[0] in importers and parts[1] in importers[parts[0]]:
-                importers[parts[0]][parts[1]].add(pkg_label)
-    return {
-        crate: {ver: sorted(srcs) for ver, srcs in ver_map.items()}
-        for crate, ver_map in importers.items()
-    }
+    return LockAnalysis(checks, hashlib.sha256(raw).hexdigest(), multi_gen_targets, importers_map)
 
 
 def _inspect_local_sibling_drift(
@@ -944,6 +935,42 @@ def check_engine_pin_coherence(
     return checks, canonical_ref
 
 
+def check_locked_offline(cargo_lock: Path, expected_digest: str | None) -> dict[str, Any]:
+    """Ask Cargo to resolve the workspace owning the exact lock we inspected."""
+    check = {"check": "cargo_metadata:locked_offline", "pass": False}
+    if cargo_lock.name != "Cargo.lock" or cargo_lock.is_symlink() or expected_digest is None:
+        return {**check, "detail": "expected a regular workspace Cargo.lock"}
+    root = cargo_lock.resolve().parent
+    manifest = root / "Cargo.toml"
+    if not manifest.is_file():
+        return {**check, "detail": "missing Cargo.toml beside the selected Cargo.lock"}
+    try:
+        proc = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--locked", "--offline",
+             "--manifest-path", str(manifest)],
+            cwd=root, capture_output=True, timeout=120, check=False,
+        )
+        if proc.returncode:
+            diagnostic = proc.stderr.decode("utf-8", errors="replace").strip()[-2048:]
+            return {**check, "detail": f"cargo metadata exited {proc.returncode}: {diagnostic}"}
+        data = json.loads(proc.stdout)
+        if Path(data["workspace_root"]).resolve() != root:
+            return {**check, "detail": "Cargo resolved a different workspace root"}
+        nodes = {node["id"] for node in data["resolve"]["nodes"]}
+        members = set(data["workspace_members"])
+        if not members or not members <= nodes:
+            return {**check, "detail": "workspace members missing from the resolved graph"}
+        if hashlib.sha256(cargo_lock.read_bytes()).hexdigest() != expected_digest:
+            return {**check, "detail": "Cargo.lock changed during verification"}
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
+        return {**check, "detail": f"cannot verify cargo metadata: {error}"}
+    return {
+        **check, "pass": True, "detail": f"resolved {len(nodes)} packages offline",
+        "workspace_root": str(root), "lock_sha256": expected_digest,
+        "workspace_members": len(members), "resolved_packages": len(nodes),
+    }
+
+
 def run_checks(
     siblings_tsv: Path = DEFAULT_SIBLINGS_TSV,
     cargo_lock: Path = DEFAULT_CARGO_LOCK,
@@ -952,16 +979,12 @@ def run_checks(
     check_local_git: bool = True,
     strict_single_gen: bool = False,
     today: datetime.date | None = None,
+    locked_offline: bool = False,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     checks.extend(check_siblings_tsv(siblings_tsv, check_local_git=check_local_git))
-    checks.extend(
-        check_cargo_lock(
-            cargo_lock,
-            strict_single_gen=strict_single_gen,
-            today=today,
-        )
-    )
+    lock = check_cargo_lock(cargo_lock, strict_single_gen=strict_single_gen, today=today)
+    checks.extend(lock.checks)
     checks.extend(check_workflows(workflows_dir))
     engine_checks, canonical_engine_ref = check_engine_pin_coherence(
         workflows_dir=workflows_dir,
@@ -982,29 +1005,16 @@ def run_checks(
     if canonical_engine_ref:
         repo_pins["franken_engine"] = canonical_engine_ref
 
-    duplicate_crates: dict[str, list[str]] = {}
-    if cargo_lock.is_file():
-        parsed = tomllib.loads(cargo_lock.read_text(encoding="utf-8"))
-        versions_by_name: dict[str, set[str]] = {}
-        for pkg in parsed.get("package", []):
-            name = pkg.get("name")
-            ver = pkg.get("version")
-            if isinstance(name, str) and isinstance(ver, str):
-                versions_by_name.setdefault(name, set()).add(ver)
-        for crate_name in sorted(
-            {
-                name
-                for name in versions_by_name
-                if name.startswith(CARDINALITY_ONE_PREFIXES) or name in MAX_CRATE_GENERATIONS
-            }
-        ):
-            vers = sorted(versions_by_name.get(crate_name, set()))
-            if len(vers) > 1:
-                duplicate_crates[crate_name] = vers
-    duplicate_crate_importers = _trace_duplicate_crate_importers(cargo_lock, duplicate_crates)
     local_sibling_head_drift = (
         _inspect_local_sibling_drift(ROOT.parent, repo_pins) if check_local_git else {}
     )
+    metadata_status = "not_run"
+    if locked_offline:
+        metadata = check_locked_offline(cargo_lock, lock.digest)
+        checks.append(metadata)
+        metadata_status = "coherent" if metadata["pass"] else "failed"
+    elif any(not check["pass"] for check in checks):
+        metadata_status = "drift_detected"
 
     passing = sum(1 for c in checks if c["pass"])
     failing = len(checks) - passing
@@ -1017,13 +1027,13 @@ def run_checks(
         "strict_single_gen": strict_single_gen,
         "overall_pass": overall,
         "verdict": "PASS" if overall else "FAIL",
-        "locked_metadata_status": "coherent" if overall else "drift_detected",
+        "locked_metadata_status": metadata_status,
         "failure_code": None if overall else f"ERR_SIBLING_LOCK_COHERENCE:{first_failed}",
         "repo_pins": repo_pins,
         "local_sibling_head_drift": local_sibling_head_drift,
         "active_waivers": ACTIVE_MULTI_GEN_WAIVERS,
-        "duplicate_crates": duplicate_crates,
-        "duplicate_crate_importers": duplicate_crate_importers,
+        "duplicate_crates": lock.duplicates,
+        "duplicate_crate_importers": lock.importers,
         "summary": {
             "passing": passing,
             "failing": failing,
@@ -1031,11 +1041,6 @@ def run_checks(
         },
         "checks": checks,
     }
-
-
-def self_test() -> tuple[bool, list[dict[str, Any]]]:
-    report = run_checks()
-    return report["overall_pass"], report["checks"]
 
 
 def emit_check_events(checks: list[dict[str, Any]]) -> None:
@@ -1050,6 +1055,10 @@ def main() -> int:
     parser.add_argument("--workflows-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
     parser.add_argument("--no-local-git", action="store_true")
     parser.add_argument(
+        "--locked-offline", action="store_true",
+        help="Also run cargo metadata --locked --offline in the selected Cargo.lock workspace",
+    )
+    parser.add_argument(
         "--strict-single-gen",
         action="store_true",
         help="Enforce cardinality-1 across all tracked crates (fails closed on multi-gen Cargo.lock debt)",
@@ -1061,12 +1070,22 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true", help="Run self-test")
     args = parser.parse_args()
 
+    report = run_checks(
+        siblings_tsv=args.siblings_tsv,
+        cargo_lock=args.cargo_lock,
+        workflows_dir=args.workflows_dir,
+        check_local_git=not args.no_local_git,
+        strict_single_gen=args.strict_single_gen,
+        locked_offline=args.locked_offline,
+    )
     if args.self_test:
-        ok, checks = self_test()
+        ok, checks = report["overall_pass"], report["checks"]
         if args.structured_logs_jsonl:
             emit_check_events(checks)
         payload = {
             "self_test_passed": ok,
+            "locked_metadata_status": report["locked_metadata_status"],
+            "failure_code": report["failure_code"],
             "checks_total": len(checks),
             "checks_passing": sum(1 for c in checks if c["pass"]),
             "checks_failing": sum(1 for c in checks if not c["pass"]),
@@ -1077,13 +1096,6 @@ def main() -> int:
             print("PASS" if ok else "FAIL")
         return 0 if ok else 1
 
-    report = run_checks(
-        siblings_tsv=args.siblings_tsv,
-        cargo_lock=args.cargo_lock,
-        workflows_dir=args.workflows_dir,
-        check_local_git=not args.no_local_git,
-        strict_single_gen=args.strict_single_gen,
-    )
     if args.structured_logs_jsonl:
         emit_check_events(report["checks"])
         event = {
@@ -1091,6 +1103,8 @@ def main() -> int:
             "verdict": report["verdict"],
             "repo_pins": report["repo_pins"],
             "strict_single_gen": report["strict_single_gen"],
+            "locked_metadata_status": report["locked_metadata_status"],
+            "failure_code": report["failure_code"],
             "duplicate_crates": report["duplicate_crates"],
             "summary": report["summary"],
         }
@@ -1100,7 +1114,8 @@ def main() -> int:
     else:
         print(
             f"sibling_lock_coherence: {report['verdict']} "
-            f"({report['summary']['passing']}/{report['summary']['total']})"
+            f"({report['summary']['passing']}/{report['summary']['total']}), "
+            f"locked metadata {report['locked_metadata_status']}"
         )
         for check in report["checks"]:
             if not check["pass"]:

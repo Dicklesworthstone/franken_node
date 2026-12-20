@@ -32,6 +32,27 @@ Nothing resets or removes existing source. An interrupted new fetch can leave an
 incomplete checkout that must be inspected rather than silently replaced on retry.
 `--verify-only` never fetches or moves a branch.
 
+## Check dependency resolution before compiling
+
+After bootstrap, run the following in the workspace with the pinned Rust
+toolchain and registry dependencies already cached.
+
+```bash
+python3 scripts/check_sibling_lock_coherence.py --locked-offline --json
+```
+
+The default check inspects pins, lock entries and static workflow references.
+On a static pass, `locked_metadata_status` is `not_run`. Adding
+`--locked-offline` runs `cargo metadata --locked --offline` against the
+workspace beside the selected `Cargo.lock`. The report records its lock digest
+and resolved package count on success. A stale lock or missing cached crate
+fails the check. Inspect the Cargo diagnostic and the bootstrap receipt before
+changing any pins. A successful resolution still needs the source receipt to
+identify the sibling revisions and a separate build to prove compilation.
+
+Add `--strict-single-gen` to reject even the documented temporary version
+waivers. Use the overall verdict to check both requirements.
+
 ## Installation
 
 `install.sh --method source --node-ref COMMIT --engine-ref COMMIT` uses the selected

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import shutil
@@ -26,7 +27,92 @@ class TestCheckSiblingLockCoherence(unittest.TestCase):
         report = mod.run_checks()
         self.assertTrue(report["overall_pass"], json.dumps(report, indent=2))
         self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["locked_metadata_status"], "not_run")
         self.assertEqual(report["summary"]["failing"], 0)
+
+    def test_locked_offline_uses_selected_workspace_and_detects_sibling_drift(self) -> None:
+        # A local path-only workspace lets Cargo exercise the lock without
+        # requiring registry contents or editing the repository's siblings.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "product"
+            root.mkdir()
+            packages = ("asupersync", "fastapi-http", "fastapi-core", "franken-kernel",
+                        "franken-decision", "franken-evidence", "fsqlite-error")
+            for name in (*packages, "frankenengine-node"):
+                directory = root if name == "frankenengine-node" else base / name
+                (directory / "src").mkdir(parents=True)
+                (directory / "src/lib.rs").touch()
+                manifest = f'[package]\nname = "{name}"\nversion = "0.7.0"\nedition = "2021"\n'
+                if directory == root:
+                    manifest += "[workspace]\n[dependencies]\n"
+                    manifest += "".join(f'{dep} = {{ path = "../{dep}" }}\n' for dep in packages)
+                elif name == "fastapi-http":
+                    manifest += '[dependencies]\nasupersync = { path = "../asupersync" }\n'
+                (directory / "Cargo.toml").write_text(manifest, encoding="utf-8")
+            subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root,
+                           capture_output=True, check=True, timeout=30)
+            lock = root / "Cargo.lock"
+            original = lock.read_bytes()
+            command = [sys.executable, str(SCRIPT), "--cargo-lock", str(lock),
+                       "--no-local-git", "--locked-offline", "--json", "--structured-logs-jsonl"]
+            clean = subprocess.run(command, capture_output=True, timeout=30, check=False)
+            self.assertEqual(clean.returncode, 0, (clean.stdout, clean.stderr))
+            report = json.loads(clean.stdout)
+            self.assertEqual(report["locked_metadata_status"], "coherent")
+            check = report["checks"][-1]
+            self.assertEqual(check["workspace_root"], str(root.resolve()))
+            self.assertEqual(check["lock_sha256"], hashlib.sha256(original).hexdigest())
+            self.assertEqual(check["resolved_packages"], 8)
+            self.assertEqual(check["workspace_members"], 1)
+            mismatch = mod.check_locked_offline(lock, hashlib.sha256(original + b"\n").hexdigest())
+            self.assertFalse(mismatch["pass"])
+            self.assertIn("changed during verification", mismatch["detail"])
+
+            changed = base / "fastapi-http/Cargo.toml"
+            changed.write_text(changed.read_text().replace("0.7.0", "0.7.1"))
+            drift = subprocess.run(command, capture_output=True, timeout=30, check=False)
+            self.assertEqual(drift.returncode, 1, (drift.stdout, drift.stderr))
+            failed = json.loads(drift.stdout)
+            self.assertEqual(failed["checks"][:-1], report["checks"][:-1])
+            self.assertEqual(failed["locked_metadata_status"], "failed")
+            self.assertEqual(failed["failure_code"], "ERR_SIBLING_LOCK_COHERENCE:cargo_metadata:locked_offline")
+            self.assertIn("--locked", failed["checks"][-1]["detail"])
+            self.assertEqual(json.loads(drift.stderr.splitlines()[-1])["failure_code"], failed["failure_code"])
+            self.assertEqual(lock.read_bytes(), original)
+
+    def test_locked_offline_never_falls_back_to_the_callers_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("Cargo.lock", "alternate.lock"):
+                with self.subTest(name=name):
+                    lock = Path(tmp) / name
+                    shutil.copyfile(ROOT / "Cargo.lock", lock)
+                    result = mod.run_checks(cargo_lock=lock, check_local_git=False, locked_offline=True)
+                    self.assertFalse(result["overall_pass"])
+                    self.assertEqual(result["locked_metadata_status"], "failed")
+                    self.assertIn("cargo_metadata:locked_offline", result["failure_code"])
+
+    def test_bad_lock_returns_a_structured_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "Cargo.lock"
+            for content in (b"[[package", b"package = [1]", b"[[package]]\ndependencies = 1", b"\xff"):
+                with self.subTest(content=content):
+                    lock.write_bytes(content)
+                    result = mod.run_checks(cargo_lock=lock, check_local_git=False, locked_offline=True)
+                    self.assertFalse(result["overall_pass"])
+                    self.assertEqual(result["failure_code"], "ERR_SIBLING_LOCK_COHERENCE:cargo_lock:parse")
+                    self.assertEqual(result["locked_metadata_status"], "failed")
+                    self.assertEqual(lock.read_bytes(), content)
+
+    def test_self_test_honors_strict_mode(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--self-test", "--strict-single-gen", "--no-local-git", "--json"],
+            capture_output=True, timeout=15, check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["self_test_passed"])
+        self.assertGreater(report["checks_failing"], 0)
 
     def test_node_fastapi_split_or_fourth_asupersync_generation_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -631,7 +717,7 @@ dependencies = ["asupersync 0.7.0"]
                         f'dependencies = ["{dep}"]\n',
                         encoding="utf-8",
                     )
-                    failures = [c["detail"] for c in mod.check_cargo_lock(path) if not c["pass"]]
+                    failures = [c["detail"] for c in mod.check_cargo_lock(path).checks if not c["pass"]]
                     if expected is None:
                         self.assertEqual(failures, [])
                     else:
@@ -649,7 +735,7 @@ dependencies = ["asupersync 0.7.0"]
                         'dependencies = ["asupersync 0.3.10"]\n',
                         encoding="utf-8",
                     )
-                    failures = [c["detail"] for c in mod.check_cargo_lock(path) if not c["pass"]]
+                    failures = [c["detail"] for c in mod.check_cargo_lock(path).checks if not c["pass"]]
                     self.assertIn("invalid package identity", "; ".join(failures))
 
     def test_same_version_in_two_sources_is_not_one_package(self) -> None:
@@ -660,7 +746,7 @@ dependencies = ["asupersync 0.7.0"]
                 + '\n[[package]]\nname = "asupersync"\nversion = "0.7.0"\n',
                 encoding="utf-8",
             )
-            failures = [c["detail"] for c in mod.check_cargo_lock(path) if not c["pass"]]
+            failures = [c["detail"] for c in mod.check_cargo_lock(path).checks if not c["pass"]]
             self.assertIn("duplicate package asupersync 0.7.0", "; ".join(failures))
 
     def test_waiver_requires_exact_published_importer_and_target(self) -> None:
@@ -682,7 +768,7 @@ dependencies = ["asupersync 0.7.0"]
                     original = f"{package}\n{registry}"
                     self.assertEqual(lock.count(original), 1)
                     path.write_text(lock.replace(original, replacement), encoding="utf-8")
-                    checks = mod.check_cargo_lock(path, today=datetime.date(2027, 6, 30))
+                    checks = mod.check_cargo_lock(path, today=datetime.date(2027, 6, 30)).checks
                     self.assertIn(expected, "; ".join(c["detail"] for c in checks if not c["pass"]))
 
     def test_waived_generation_requires_its_converged_peer(self) -> None:
