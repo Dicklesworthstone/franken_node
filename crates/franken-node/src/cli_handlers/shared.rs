@@ -1576,6 +1576,19 @@ pub(crate) fn run_preflight_block_error(report: &RunPreFlightReport) -> Actionab
                 "franken-node trust scan .",
             )
         }
+        // A refresh alone cannot remediate a revoked or quarantined package.
+        PreFlightVerdict::Blocked {
+            reason, violations, ..
+        } if !violations.is_empty()
+            && violations
+                .iter()
+                .all(|violation| violation.kind == TrustViolationKind::RevocationStale) =>
+        {
+            ActionableError::new(
+                format!("run blocked by trust preflight: {reason}"),
+                report.receipt.rollback_command.as_str(),
+            )
+        }
         PreFlightVerdict::Blocked { reason, .. } => ActionableError::new(
             format!(
                 "run blocked by trust preflight: {reason}. Refresh trust state with `{}` after remediation",

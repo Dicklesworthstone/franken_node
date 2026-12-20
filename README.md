@@ -4883,6 +4883,13 @@ python3 scripts/project_compat_runner.py --project-dir ./app --project-contract 
   --artifacts-dir /tmp/answer-locked-comparison
 ```
 
+Each policy starts with a fresh trust registry. The command above keeps a
+strict refusal in the results and exits unsuccessfully if any policy fails.
+For example, strict mode blocks untracked dependencies before guest execution,
+even when the installed bytes match the lock. Check the strict candidate's
+`execution/stderr.log` and the [dependency policy](#check-dependency-policy).
+The runner never imports your trust database or refreshes revocations.
+
 Only run trusted applications and packages. The runner verifies the installation
 against the offline archives before launching any runtime, then compares the
 captured bytes with the verified manifest, lock and tree digests. It checks

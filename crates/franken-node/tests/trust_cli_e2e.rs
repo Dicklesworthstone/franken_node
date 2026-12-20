@@ -2390,6 +2390,48 @@ fn run_json_fails_closed_on_invalid_runtime_override() {
 }
 
 #[test]
+fn strict_stale_frontier_suggests_receipted_refresh() -> Result<(), Box<dyn std::error::Error>> {
+    let workspace = tempfile::tempdir()?;
+    let path = workspace.path();
+    write_run_package_manifest(path, &[("lodash", "4.17.21")]);
+    let init = run_cli_in_workspace(
+        path,
+        &["init", "--profile", "strict", "--out-dir", ".", "--scan"],
+    );
+    assert!(init.status.success(), "{init:?}");
+
+    let blocked = run_cli_in_workspace(path, &["run", "--policy", "strict", "--json", "index.js"]);
+    assert!(!blocked.status.success(), "{blocked:?}");
+    let report = parse_json_stdout(&blocked, "strict after offline trust scan");
+    assert_eq!(report["verdict"]["status"], "blocked");
+    let violations = report["verdict"]["violations"]
+        .as_array()
+        .ok_or("missing trust violations")?;
+    assert_eq!(violations.len(), 1, "{report}");
+    assert_eq!(violations[0]["kind"], "revocation_stale");
+    assert!(report.get("dispatch").is_none());
+    assert_eq!(report["receipt"]["decision"], "denied");
+    let recovery = report["receipt"]["rollback_command"]
+        .as_str()
+        .ok_or("missing recovery command")?;
+    assert_eq!(recovery, "franken-node trust sync --force");
+
+    let console = run_cli_in_workspace(
+        path,
+        &["run", "--policy", "strict", "--console-only", "index.js"],
+    );
+    assert!(!console.status.success(), "{console:?}");
+    assert!(console.stdout.is_empty(), "{console:?}");
+    let error = String::from_utf8_lossy(&console.stderr);
+    let fixes: Vec<_> = error
+        .lines()
+        .filter_map(|line| line.strip_prefix("fix_command="))
+        .collect();
+    assert_eq!(fixes, [recovery], "{error}");
+    Ok(())
+}
+
+#[test]
 fn run_blocked_preflight_error_suggests_trust_list() {
     let workspace = seeded_fixture_trust_workspace();
     write_run_package_manifest(workspace.path(), &[("@beta/telemetry-bridge", "^0.9.1")]);
