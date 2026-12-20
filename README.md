@@ -4923,12 +4923,43 @@ local consistency. It cannot authenticate the writer or establish which
 source revision produced the executable. Use `--expect-source` to check
 the embedded product and engine revisions separately.
 
+#### Require the reviewed native module graph
+
+Pass `--frozen-modules` to the comparison runner to request captured module
+execution for every native case, including installations without package
+links. This also requires a fresh native receipt. The candidate's
+`native_module_graph` in both reports records the observed graph hash,
+module and route counts, and contained-link policy. A graph check that
+fails despite matching behavior yields `ERROR`. Reference commands stay
+unchanged.
+
+To require a particular graph, review the output of
+`franken-node verify source-graph ./app src/main.cjs --json` for the
+intended application and retain its `input_hash` separately. Use that
+reviewed value as `GRAPH_HASH` on a fresh comparison or a replay.
+
+```bash
+saved=/tmp/answer-locked-comparison
+python3 scripts/project_compat_runner.py --corpus "$saved/corpus.json" \
+  --expect-corpus-sha256 "$(jq -er .corpus_sha256 "$saved/report.json")" \
+  --baseline-report "$saved/report.json" --frozen-module-graph-hash "$GRAPH_HASH" \
+  --bin ./target/release/franken-node --node node --bun bun --policy all \
+  --artifacts-dir /tmp/answer-reviewed-graph
+```
+
+`--frozen-module-graph-hash` implies `--frozen-modules` and accepts one
+selected case. Use `--case` to select it in a larger corpus. The runtime
+checks the graph before executing the application. The runner compares
+the receipt with the same pin afterward. Keep this value separate from
+the installed tree digest. An edit to the application entry can change
+the graph while every installed package stays byte-for-byte identical.
+
 To test the installer and both conditional exports against a native build
 under all three policies, run the following from the repository root.
 
 ```bash
 FRANKEN_NODE_BIN=./target/release/franken-node python3 -m pytest -q \
-  tests/test_install_locked_packages.py -k test_native_installed_package
+  tests/test_install_locked_packages.py -k test_native_installed
 ```
 
 #### Capture binary data and linked packages

@@ -488,6 +488,53 @@ def test_native_installed_package_matches_node_across_policies(tmp_path, entry, 
     assert report["verdict"] == "PASS", report["results"]
 
 
+@pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for native graph admission")
+@pytest.mark.parametrize("entry", ["main.js", "main.mjs"])
+def test_native_installed_graph_pin_binds_the_selected_export_before_execution(tmp_path, entry):
+    binary = runner.executable(os.environ["FRANKEN_NODE_BIN"])
+    project, cache, archives = fixture(tmp_path, development=True)
+    installed = invoke(project, cache, archives[:5], "--omit-dev")
+    request = project_request(tmp_path, entry)
+    review = runner.supervise([str(binary), "verify", "source-graph", str(project), entry, "--json"],
+                              tmp_path / "review", cwd=tmp_path, wall_time_ms=20000)
+    assert review["outcome"] == "completed" and review["output_complete"], review
+    assert review["runtime_exit_code"] == 0, Path(review["stderr_path"]).read_text()
+    graph = runner.read_manifest(Path(review["stdout_path"]))
+    assert graph["fully_resolved"] and not graph["execution_performed"]
+    pin = graph["input_hash"]
+
+    def compare(name):
+        captured = runner.capture_project(project, request, include_installed=True)
+        return runner.run_corpus(captured, binary, runner.executable("node"), tmp_path / name,
+                                 installed_project=(project, cache), omit_dev=True,
+                                 frozen_module_graph_hash=pin)
+
+    approved = compare("approved")
+    assert approved["verdict"] == "PASS", approved["results"]
+    assert approved["installed_dependencies"]["tree_sha256"] == installed["tree_sha256"]
+    row = json.loads((tmp_path / "approved/observations.jsonl").read_bytes())
+    assert row["frozen_module_graph_hash"] == pin and row["native_receipt_required"]
+    observed = row["candidate"]["native_module_graph"]
+    assert observed["graph_input_hash"] == pin and observed["status"] == "matched"
+    assert observed["modules"] >= 2 and observed["routes"] >= 1
+    assert observed["contained_symlinks"] is False
+
+    # Keep package bytes and observable behavior the same. A stale source
+    # graph must still stop the guest before it emits anything.
+    with (project / entry).open("a") as source:
+        source.write("// revised application\n")
+    changed = compare("changed")
+    assert changed["installed_dependencies"] == approved["installed_dependencies"]
+    assert changed["corpus_sha256"] != approved["corpus_sha256"]
+    assert changed["verdict"] == "FAIL", changed["results"]
+    result, = changed["results"]
+    assert not result["reference"]["differences"]
+    candidate = result["candidate"]
+    execution = Path(candidate["receipt_path"]).parent
+    assert candidate["exit_code"] != 0 and not (execution / "stdout.log").read_bytes()
+    assert b"ERR_MODULE_REGISTRY_PIN_MISMATCH" in (execution / "stderr.log").read_bytes()
+
+
 @pytest.mark.parametrize("change", ["package.json", "package-lock.json", "node_modules/peer/index.js"])
 def test_frozen_installation_refuses_valid_but_different_current_bytes(tmp_path, change):
     project, cache, archives = fixture(tmp_path)

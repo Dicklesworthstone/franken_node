@@ -588,6 +588,48 @@ else:
                         for flag in ("--frozen-modules", "--frozen-module-symlinks"):
                             self.assertEqual(actual.count(flag), int(expected))
 
+    def test_native_graph_pin_requires_one_case_and_canonical_digest_before_staging(self):
+        for pin in ("", "a" * 64, "sha256:" + "A" * 64, "sha256:" + "b" * 63, 23):
+            with self.subTest(pin=pin), self.assertRaisesRegex(ValueError, "--frozen-module-graph-hash"):
+                self.run_cases(case(), frozen_module_graph_hash=pin)
+        with self.assertRaisesRegex(ValueError, "one selected case"):
+            self.run_cases(case(), case("other"), frozen_module_graph_hash="sha256:" + "d" * 64)
+        self.assertFalse((self.root / "artifacts").exists())
+
+    def test_graph_pin_only_reaches_native_command_and_requires_evidence(self):
+        self.write_no_receipt_adapter()
+        fixture = case()
+        fixture["args"] = ["--frozen-modules", "guest"]
+        manifest = self.root / "projects.json"
+        manifest.write_bytes(runner.encoded(corpus(case("other"), fixture)))
+        pin = "sha256:" + "b" * 64
+        for flag, value in (("--frozen-modules", []), ("--frozen-module-graph-hash", [pin])):
+            dest = self.root / flag
+            with self.subTest(flag=flag), patch("sys.stdout"):
+                status = runner.main(["--corpus", str(manifest), "--bin", str(self.native),
+                                      "--node", str(self.node), "--artifacts-dir", str(dest),
+                                      "--case", "answer", flag, *value])
+                self.assertEqual(status, 1)
+                report = json.loads((dest / "report.json").read_bytes())
+                row = json.loads((dest / "observations.jsonl").read_bytes())
+                for doc in (report, row):
+                    self.assertTrue(doc["native_receipt_required"])
+                    self.assertTrue(doc["frozen_modules_requested"])
+                    self.assertEqual(doc.get("frozen_module_graph_hash"), pin if value else None)
+                self.assertEqual(row["candidate"]["native_receipt"]["status"], "missing")
+                self.assertEqual((row["verdict"], row["phase"]), ("ERROR", "candidate_observation"))
+                result, = report["results"]
+                native = json.loads(Path(result["candidate"]["receipt_path"]).read_bytes())["command"]
+                reference = json.loads(Path(result["reference"]["receipt_path"]).read_bytes())["command"]
+                self.assertEqual(reference[1:], ["./main.js", *fixture["args"]])
+                options = native[:native.index("--")]
+                self.assertEqual(native[len(options) + 1:], fixture["args"])
+                self.assertEqual(options.count("--frozen-modules"), 1)
+                self.assertNotIn("--frozen-module-symlinks", options)
+                self.assertEqual(options.count("--frozen-module-graph-hash"), int(bool(value)))
+                if value:
+                    self.assertEqual(options[-2:], [flag, pin])
+
     def test_filesystem_delta_detects_undeclared_changes_with_identical_console(self):
         fixture = case()
         fixture["files"]["main.js"] = """
@@ -1425,7 +1467,7 @@ else:
         self.assertEqual(record["candidate"]["output_grant_receipt"], {"status": "missing"})
         self.assertEqual(record["phase"], "candidate_comparison")
 
-    def test_receipt_requirement_preserves_guest_and_reference_failures(self):
+    def write_no_receipt_adapter(self):
         self.native.write_text(f"""#!{sys.executable}
 import pathlib, sys
 if sys.argv[1] == '--version':
@@ -1435,6 +1477,9 @@ elif sys.argv[1] == 'init':
 else:
     print(0 if sys.argv[2] == './wrong.js' else 42)
 """)
+
+    def test_receipt_requirement_preserves_guest_and_reference_failures(self):
+        self.write_no_receipt_adapter()
         bad_contract = case("bad-contract")
         bad_contract["expected"]["stdout"] = "0\n"
         manifest = self.root / "projects.json"
@@ -1490,16 +1535,35 @@ else:
         receipt = self.root / ".franken-node/state/execution-receipts/2026-01-02" / (identity + ".json")
         receipt.parent.mkdir(parents=True)
 
-        def observe(**changes):
+        def observe(*, frozen=False, pin=None, **changes):
             doc = {**core, **changes}
             payload = json.dumps(doc, separators=(",", ":")).encode()
             doc["receipt_hash"] = "sha256:" + hashlib.sha256(b"run_execution_receipt_v1:" + payload).hexdigest()
             receipt.write_text(json.dumps(doc, indent=2))
-            return runner.observe_native_receipt(self.root, "./main.js", "balanced", 0, [], [], window)
+            return runner.observe_native_receipt(self.root, "./main.js", "balanced", 0, [], [], window,
+                                                 frozen_modules=frozen, frozen_module_graph_hash=pin)
 
         matched = observe()
         self.assertEqual(matched, {"status": "matched",
                                    "sha256": "sha256:" + hashlib.sha256(receipt.read_bytes()).hexdigest()})
+        pin = "sha256:" + "c" * 64
+        graph = dict(graph_input_hash=pin, entrypoint="main.js", modules=2, routes=1, contained_symlinks=False)
+        self.assertEqual(observe(frozen=True)["native_module_graph"], {"status": "missing"})
+        self.assertNotIn("native_module_graph", observe(native_module_graph=graph))
+        self.assertNotIn("native_module_graph", observe(pin=pin, policy_mode="strict", native_module_graph=graph))
+        accepted = observe(pin=pin, native_module_graph=graph)["native_module_graph"]
+        self.assertEqual(accepted, {"status": "matched", "graph_input_hash": pin,
+                                    "modules": 2, "routes": 1, "contained_symlinks": False})
+        for change in (dict(modules=0), dict(modules=True), dict(routes=-1), dict(routes=False),
+                       dict(entrypoint=""), dict(graph_input_hash="sha256:bad"), dict(contained_symlinks=0)):
+            with self.subTest(change=change):
+                result = observe(frozen=True, native_module_graph={**graph, **change})
+                self.assertEqual(result["native_module_graph"], {"status": "invalid"})
+        for change in (dict(graph_input_hash="sha256:" + "d" * 64), dict(contained_symlinks=True),
+                       dict(script_entry=True)):
+            with self.subTest(change=change):
+                result = observe(pin=pin, native_module_graph={**graph, **change})
+                self.assertEqual(result["native_module_graph"]["status"], "mismatch")
         for change in (dict(runtime_used="node"), dict(app_path="./other.js"), dict(profile="strict"),
                        dict(policy_mode="strict"), dict(receipt_id="wrong"), dict(exit_code=False),
                        dict(start_time_utc="2026-01-01T23:59:59.999999998Z"),

@@ -20,6 +20,9 @@ root manifest, lock and entire node_modules tree. Match the installer's
 its packages must be trusted for execution, even after byte verification.
 Use --require-native-receipt on capture and replay to check the native run
 against a fresh execution receipt in the initialized project's state store.
+Use --frozen-modules to run the native resolver on a captured source graph.
+For a single selected project, --frozen-module-graph-hash also pins that graph
+before execution. Both modes require a matching native receipt.
 For npm workspaces and pnpm installs, select each package link and the
 physical package it names, including transitive virtual-store packages. Pass
 --frozen-module-symlinks to exercise native contained-link resolution for
@@ -97,6 +100,7 @@ MAX_PROJECT_BYTES = 1024 * 1024
 MAX_FILES = 256
 MAX_CASES = 256
 ID = re.compile(r"[a-z][a-z0-9_-]{0,79}\Z")
+GRAPH_PIN = re.compile(r"sha256:[0-9a-f]{64}")
 PACKAGE_PART = r"[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*"
 INSTALLED_PACKAGE = rf"node_modules/(?:@{PACKAGE_PART}/)?{PACKAGE_PART}"
 PACKAGE_LINK = re.compile(rf"(?:.*/)?{INSTALLED_PACKAGE}\Z")
@@ -1060,9 +1064,30 @@ def receipt_scope_matches(doc: dict, files: Sequence[str], roots: Sequence[str])
     return scope == expected and scope["granted"] is True
 
 
+def receipt_module_graph(graph: Any, expected_hash: str | None, contained_symlinks: bool) -> dict:
+    """Keep only the identity and counts from a matching execution receipt."""
+    if graph is None:
+        return {"status": "missing"}
+    if (not isinstance(graph, dict)
+            or not isinstance(graph.get("graph_input_hash"), str)
+            or not GRAPH_PIN.fullmatch(graph["graph_input_hash"])
+            or not isinstance(graph.get("entrypoint"), str) or not graph["entrypoint"].strip()
+            or type(graph.get("modules")) is not int or graph["modules"] < 1
+            or type(graph.get("routes")) is not int or graph["routes"] < 0
+            or type(graph.get("contained_symlinks")) is not bool):
+        return {"status": "invalid"}
+    matches = ((expected_hash is None or graph["graph_input_hash"] == expected_hash)
+               and graph["contained_symlinks"] is contained_symlinks
+               and graph.get("script_entry", False) is False)
+    return {"status": "matched" if matches else "mismatch",
+            **{key: graph[key] for key in ("graph_input_hash", "modules", "routes", "contained_symlinks")}}
+
+
 def observe_native_receipt(workspace: Path, entry: str, policy: str, exit_code: int | None,
                            files: Sequence[str], roots: Sequence[str], window_ns: tuple[int, int],
-                           entry_dir: PurePosixPath = PurePosixPath(".")) -> dict[str, str | bool]:
+                           entry_dir: PurePosixPath = PurePosixPath("."), *,
+                           frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
+                           contained_symlinks: bool = False) -> dict[str, Any]:
     """Check receipt consistency and scope. This is not a signature or publisher check."""
     try:
         record = scoped_run_receipt(workspace, entry_dir, root_only=bool(files or roots))
@@ -1089,7 +1114,10 @@ def observe_native_receipt(workspace: Path, entry: str, policy: str, exit_code: 
                    and doc.get("policy_mode") == doc.get("profile") == policy
                    and type(doc.get("exit_code")) is int and doc["exit_code"] == exit_code
                    and receipt_scope_matches(doc, files, roots))
-        result: dict[str, str | bool] = {"status": "matched" if matches else "mismatch", "sha256": digest(raw)}
+        result: dict[str, Any] = {"status": "matched" if matches else "mismatch", "sha256": digest(raw)}
+        if matches and (frozen_modules or frozen_module_graph_hash is not None):
+            result["native_module_graph"] = receipt_module_graph(
+                doc.get("native_module_graph"), frozen_module_graph_hash, contained_symlinks)
         # A failed guest can still have received exactly the requested authority.
         # Never attribute an unrelated or stale record's failure to this guest.
         if matches and ("execution_failure" in doc or "interruption_evidence" in doc):
@@ -1103,7 +1131,10 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                       policy: str, limits: dict[str, Any], reference_verdict: str,
                       frozen_module_symlinks: bool, reference: dict,
                       output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
-                      output_roots: Sequence[str] = (), require_native_receipt: bool = False) -> dict[str, Any]:
+                      output_roots: Sequence[str] = (), require_native_receipt: bool = False,
+                      frozen_modules: bool = False, frozen_module_graph_hash: str | None = None) -> dict[str, Any]:
+    frozen_modules = frozen_modules or frozen_module_graph_hash is not None
+    require_native_receipt = require_native_receipt or frozen_modules
     candidate = directory / "candidate"
     workspace = candidate / "project"
     stage(case, workspace, output_dirs)
@@ -1162,8 +1193,12 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
     command = [str(binary), "run", entry, "--policy", policy, "--runtime", "franken-engine", "--console-only"]
     command.extend(grants)
     apply_link_override = frozen_module_symlinks and bool(case.get("package_links"))
+    if frozen_modules or apply_link_override:
+        command.append("--frozen-modules")
     if apply_link_override:
-        command.extend(["--frozen-modules", "--frozen-module-symlinks"])
+        command.append("--frozen-module-symlinks")
+    if frozen_module_graph_hash is not None:
+        command.extend(["--frozen-module-graph-hash", frozen_module_graph_hash])
     command.extend(f"--conditions={name}" for name in case.get("conditions", []))
     if case.get("args"):
         command.extend(["--", *case["args"]])
@@ -1175,7 +1210,13 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         leg["differences"].append("filesystem_delta")
     if grants or require_native_receipt:
         receipt = observe_native_receipt(workspace, entry, policy, leg["exit_code"],
-                                         output_files, output_roots, (started_ns, ended_ns), entry_dir)
+                                         output_files, output_roots, (started_ns, ended_ns), entry_dir,
+                                         frozen_modules=frozen_modules, frozen_module_graph_hash=frozen_module_graph_hash,
+                                         contained_symlinks=apply_link_override)
+        if graph := receipt.pop("native_module_graph", None):
+            leg["native_module_graph"] = graph
+            if graph["status"] != "matched":
+                leg["differences"].append("native_module_graph")
         for field, requested in (("output_grant_receipt", bool(grants)), ("native_receipt", require_native_receipt)):
             if requested:
                 leg[field] = receipt
@@ -1190,7 +1231,7 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
     elif reference_verdict == "PASS" and leg["differences"]:
         # A missing receipt is an evidence error only if the behavior matched.
         # Keep real runtime or output grant failures visible.
-        result["verdict"] = "ERROR" if leg["differences"] == ["native_receipt"] else "FAIL"
+        result["verdict"] = "ERROR" if native_evidence_only(leg) else "FAIL"
     return result
 
 
@@ -1216,7 +1257,7 @@ def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
         "stdout_sha256", "stdout_bytes", "stderr_sha256", "stderr_bytes",
     )}
     result["differences"] = sorted({item.split(":", 1)[0] for item in leg.get("differences", [])})
-    for field in ("output_grant_receipt", "native_receipt"):
+    for field in ("output_grant_receipt", "native_receipt", "native_module_graph"):
         if field in leg:
             result[field] = leg[field]
     if "files" in leg:
@@ -1233,6 +1274,10 @@ def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
             result["comparison_sha256"] = effects["comparison_delta"]["sha256"]
             result["scope_sha256"] = digest(encoded(effects["comparison_scope"]))
     return result
+
+
+def native_evidence_only(leg: dict) -> bool:
+    return leg["differences"] in (["native_receipt"], ["native_module_graph"])
 
 
 def comparison_phase(row: dict, native: dict, references: dict) -> str:
@@ -1253,7 +1298,7 @@ def comparison_phase(row: dict, native: dict, references: dict) -> str:
         return "reference_disagreement"
     if native["verdict"] == "REFERENCE_FAILED":
         return "reference_expectation"
-    if candidate["differences"] == ["native_receipt"]:
+    if native_evidence_only(candidate):
         return "candidate_observation"
     return "match" if native["verdict"] == "PASS" else "candidate_comparison"
 
@@ -1280,7 +1325,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
         "output_grants_sha256": report.get("output_grants_sha256"),
         "staged_output_dirs_sha256": report.get("staged_output_dirs_sha256"),
     }
-    for field in ("installed_dependencies", "native_receipt_required"):
+    for field in ("installed_dependencies", "native_receipt_required", "frozen_modules_requested",
+                  "frozen_module_graph_hash"):
         if field in report:
             binding[field] = report[field]
     with path.open("xb") as output:
@@ -1320,7 +1366,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              directory: Path, policy: str, limits: dict[str, Any],
              frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
              output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
-             output_roots: Sequence[str] = (), require_native_receipt: bool = False) -> dict[str, Any]:
+             output_roots: Sequence[str] = (), require_native_receipt: bool = False,
+             frozen_modules: bool = False, frozen_module_graph_hash: str | None = None) -> dict[str, Any]:
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
                               "case_sha256": digest(encoded(case))}
     directory.mkdir()
@@ -1352,7 +1399,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     if policy != "all":
         result.update(observe_candidate(case, binary, entry, directory, policy, limits,
                                         reference_verdict, frozen_module_symlinks, result["reference"],
-                                        output_files, output_dirs, output_roots, require_native_receipt))
+                                        output_files, output_dirs, output_roots, require_native_receipt,
+                                        frozen_modules, frozen_module_graph_hash))
     else:
         profiles = result["profiles"] = {}
         for profile in POLICIES:
@@ -1362,7 +1410,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
                 profiles[profile] = observe_candidate(
                     case, binary, entry, directory / profile, profile, limits,
                     reference_verdict, frozen_module_symlinks, result["reference"],
-                    output_files, output_dirs, output_roots, require_native_receipt)
+                    output_files, output_dirs, output_roots, require_native_receipt,
+                    frozen_modules, frozen_module_graph_hash)
             except (OSError, ValueError) as error:
                 profiles[profile] = {"verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
         if limits["cancellation"].signum is not None:
@@ -1449,6 +1498,8 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 output_dirs=report.get("staged_output_dirs", {}).get(case_id, ()),
                 output_roots=report.get("output_roots", {}).get(case_id, ()),
                 require_native_receipt=report.get("native_receipt_required", False),
+                frozen_modules=report.get("frozen_modules_requested", False),
+                frozen_module_graph_hash=report.get("frozen_module_graph_hash"),
             )
         except (OSError, ValueError) as error:
             result = {"id": case_id, "category": case["category"],
@@ -1462,6 +1513,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                policy: str = "balanced", selected: Sequence[str] = (),
                frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
                require_native_receipt: bool = False,
+               frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
                grant_outputs: Sequence[Sequence[str]] = (),
                stage_output_dirs: Sequence[Sequence[str]] = (),
                grant_output_roots: Sequence[Sequence[str]] = (),
@@ -1478,6 +1530,11 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                reference_change: str | None = None) -> dict[str, Any]:
     validate_corpus(corpus)
     reject_runtime_overrides()
+    if frozen_module_graph_hash is not None:
+        if not isinstance(frozen_module_graph_hash, str) or not GRAPH_PIN.fullmatch(frozen_module_graph_hash):
+            raise ValueError("--frozen-module-graph-hash requires sha256: and 64 lowercase hex digits")
+        frozen_modules = True
+    require_native_receipt = require_native_receipt or frozen_modules
     if require_native_receipt and (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")):
         raise ValueError("--require-native-receipt requires Unix file admission")
     revision = None
@@ -1493,6 +1550,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
         raise ValueError("corpus digest does not match --expect-corpus-sha256")
     cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
+    if frozen_module_graph_hash is not None and len(cases) != 1:
+        raise ValueError("--frozen-module-graph-hash requires one selected case")
     cancellation = cancellation or Cancellation()
     installation = None
     if omit_dev and installed_project is None:
@@ -1555,6 +1614,10 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     if require_native_receipt:
         report["native_receipt_required"] = True
         report["claim_scope"] += "; checked native receipt consistency without signature verification"
+    if frozen_modules:
+        report["frozen_modules_requested"] = True
+    if frozen_module_graph_hash is not None:
+        report["frozen_module_graph_hash"] = frozen_module_graph_hash
     if "staged_output_dirs" in scope:
         report["claim_scope"] += "; extra empty directories staged on every leg"
     if "output_grants" in scope:
@@ -1703,6 +1766,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--grant-output-root", action="append", nargs=2, metavar=("CASE_ID", "DIR"), default=[],
                         help="allow native writes inside a captured or explicitly staged output directory. "
                              "Every captured file inside must have an expected file assertion.")
+    parser.add_argument("--frozen-modules", action="store_true",
+                        help="run native cases from captured modules and require a receipted module graph")
+    parser.add_argument("--frozen-module-graph-hash", metavar="SHA256",
+                        help="pin the native graph before execution for one selected case. Implies --frozen-modules.")
     parser.add_argument("--frozen-module-symlinks", action="store_true",
                         help="pass native frozen-module and contained-symlink flags for cases with package links")
     parser.add_argument("--case", action="append", default=[], dest="selected")
@@ -1734,6 +1801,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 policy=args.policy, selected=args.selected, wall_time_ms=args.wall_time_ms,
                 frozen_module_symlinks=args.frozen_module_symlinks, compare_filesystem=args.compare_filesystem,
                 require_native_receipt=args.require_native_receipt,
+                frozen_modules=args.frozen_modules, frozen_module_graph_hash=args.frozen_module_graph_hash,
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
                 grant_output_roots=args.grant_output_root,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
