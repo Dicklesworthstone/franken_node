@@ -248,27 +248,32 @@ def runtime_placements(packages, requests, routes, checkpoint):
     """Derive development-only placements from the validated routes, never from flags alone."""
     runtime_edges = {}
     required_edges = {}
+    required_runtime_edges = {}
     for route in routes:
         source, target = route["from"], route["to"]
         if target is None:
             continue
-        if route["section"] != "devDependencies":
+        development = route["section"] == "devDependencies"
+        if not development:
             runtime_edges.setdefault(source, []).append(target)
         if not optional_request(requests[source], route["section"], route["name"]):
             required_edges.setdefault(source, []).append(target)
+            if not development:
+                required_runtime_edges.setdefault(source, []).append(target)
     runtime = reachable(runtime_edges, checkpoint)
     required = reachable(required_edges, checkpoint)
-    # An optional child of a dev tool can be both dev and optional. A shared
-    # devOptional placement instead has a runtime path and must be retained.
+    required_runtime = reachable(required_runtime_edges, checkpoint)
+    # A dev tool's optional child can have both dev and optional set. In
+    # contrast, devOptional means required by a tool and reachable at
+    # runtime, but every runtime path crosses at least one optional edge.
     for path, record in packages.items():
         if not path:
             continue
-        dev = record.get("dev", False)
-        require(dev == (path not in runtime),
-                "dev_conflict", f"{path} development flags disagree with the locked routes")
-        if dev:
-            require(not record.get("devOptional") and record.get("optional", False) == (path not in required),
-                    "dev_conflict", f"{path} optional flags disagree with the development routes")
+        dev_optional = path in runtime and path in required and path not in required_runtime
+        for flag, expected in (("dev", path not in runtime), ("optional", path not in required),
+                               ("devOptional", dev_optional)):
+            require(record.get(flag, False) == expected,
+                    "dev_conflict", f"{path} {flag} flag disagrees with the locked routes")
     return runtime
 
 
@@ -698,7 +703,8 @@ def main():
         if args.npm_cache is not None:
             print(f"Imported {report['npm_cache_imports']} archives from the npm cache")
         if args.omit_dev:
-            print(f"Omitted {len(report['omitted_dev'])} development-only placements")
+            count = len(report["omitted_dev"])
+            print(f"Omitted {count} development-only placement{'s' if count != 1 else ''}")
     else:
         print(f"{report['code']} — {report['error']}", file=sys.stderr)
     return 0 if report["ok"] else 1

@@ -4896,8 +4896,11 @@ paths and Bun's automatic package installation. The app can still run arbitrary
 code and access the network.
 
 `report.json` and `observations.jsonl` record the fresh check under
-`installed_dependencies`. Check the runtime verdict separately. For a replay
-use `--corpus` and `--expect-corpus-sha256` without `--verify-installed-cache`.
+`installed_dependencies`. If you installed with `--omit-dev`, also pass it
+alongside `--verify-installed-cache`. The report records `omit_dev` and
+`omitted_dev_count` for that check. Check the runtime verdict separately.
+For a replay use `--corpus` and `--expect-corpus-sha256` without either
+`--verify-installed-cache` or `--omit-dev`.
 The retained corpus preserves the package tree digest, including an empty
 installation. Replays check those frozen inputs without claiming a fresh
 observation of the original project or cache.
@@ -6654,11 +6657,33 @@ with the same lock, omit both `--npm-cache` and `--archive`. Omit them for
 `--verify-only` as well. The tool rechecks the cache on each use. It never fetches a
 `resolved` URL, calls a package manager or runs an install hook.
 
+For a deployment without development tools, start in a fresh application
+directory. Use the same selection for installation and verification.
+
+```bash
+cache="$HOME/.cache/franken-packages"
+python3 scripts/install_locked_packages.py ./deploy --cache "$cache" --npm-cache "$HOME/.npm" --omit-dev --json
+python3 scripts/install_locked_packages.py ./deploy --cache "$cache" --omit-dev --verify-only --json
+python3 scripts/project_scanner.py ./deploy --verify-installed-cache "$cache" --omit-dev --json
+```
+
+`--omit-dev` follows locked routes from the application without the root
+`devDependencies` edges. Packages still reachable through normal, optional
+or peer requests stay installed, even when a development tool also uses them.
+The installer checks the full lock and rejects conflicting `dev`, `optional`
+or `devOptional` flags before opening the cache. Its `omitted_dev` array
+lists the excluded paths.
+Only supply archives for retained packages. The installer skips archives
+used exclusively by omitted packages and makes no claim about their bytes.
+The scanner still reports risks for the entire lock. Changing the selection
+never prunes or expands an existing tree in place.
+
 - Use one `package-lock.json` or `npm-shrinkwrap.json` with
   `lockfileVersion: 3` and a root entry. The lock selects physical package
   locations. The installer checks direct, development, nested, scoped,
   aliased and peer dependencies. Missing optional routes appear with a null
-  target. Every package present in the lock still requires a verified archive.
+  target. The default installation requires a verified archive for every
+  package present in the lock.
 - Each locked version must be a stable numeric triple. Requests support
   partial versions and trailing wildcards (`4`, `1.2.x`, `*`), caret and
   tilde ranges, comparison operators, space-separated intersections,
@@ -6671,8 +6696,10 @@ with the same lock, omit both `--npm-cache` and `--archive`. Omit them for
   request. An optional annotation with no peer request must still match
   the archive manifest and creates no dependency route.
 - Overrides, workspace links, bundled dependencies, platform filters,
-  native addons, bin links and lifecycle work require separate handling.
-  Unsupported inputs fail before publication.
+  native addons and lifecycle work require separate handling. These
+  declarations are checked across the lock even with `--omit-dev`. A tool
+  excluded from the installation can declare a `bin` command. Packages
+  selected for installation cannot require bin links.
 - Supply ordinary tar files and directories under `package/`. Links, special
   entries, extended headers and embedded `node_modules` are refused. Limits
   include 2,000 placements, 50,000 files, 16 MiB per compressed archive,

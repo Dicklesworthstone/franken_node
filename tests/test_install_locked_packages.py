@@ -285,6 +285,26 @@ def test_omit_dev_keeps_shared_and_peer_routes_without_reading_tool_archives(tmp
     assert read_tree(app) == before
 
 
+def test_omit_dev_removes_only_the_dev_alias_of_a_shared_archive(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    lock = project / "package-lock.json"
+    doc = json.loads(lock.read_bytes())
+    packages = doc["packages"]
+    packages[""]["devDependencies"] = {"leaf-tool": "npm:leaf@2"}
+    packages["node_modules/leaf-tool"] = {**packages["node_modules/leaf"], "name": "leaf", "dev": True}
+    (project / "package.json").write_text(json.dumps(packages[""]))
+    lock.write_text(json.dumps(doc))
+    result = invoke(project, cache, archives, "--omit-dev")
+    assert result["omitted_dev"] == ["node_modules/leaf-tool"]
+    assert result["cache_imports"] == len(archives) == 5
+    assert (project / "node_modules/leaf/index.js").read_text() == 'module.exports="outer";'
+    assert not (project / "node_modules/leaf-tool").exists()
+    checked = subprocess.run([sys.executable, str(installer.__file__), str(project), "--cache", str(cache),
+                              "--verify-only", "--omit-dev"], text=True, capture_output=True, timeout=15, check=True)
+    assert "Omitted 1 development-only placement" in checked.stdout.splitlines()
+    assert result["tree_sha256"] in checked.stdout
+
+
 def test_omit_dev_refuses_to_prune_a_full_tree_and_preserves_a_cancelled_retry(tmp_path):
     project, cache, archives = fixture(tmp_path, development=True)
     full = invoke(project, cache, archives)
@@ -314,6 +334,10 @@ def test_omit_dev_refuses_to_prune_a_full_tree_and_preserves_a_cancelled_retry(t
     ("peer", {"dev": True}, "dev_conflict"),
     ("@fixture/dual/node_modules/leaf", {"dev": True}, "dev_conflict"),
     ("extra", {"dev": True}, "dev_conflict"),
+    ("extra", {"devOptional": False}, "dev_conflict"),
+    ("extra", {"optional": True}, "dev_conflict"),
+    ("leaf", {"devOptional": True}, "dev_conflict"),
+    ("peer", {"optional": True}, "dev_conflict"),
     ("@tools/build", {"dev": False}, "dev_conflict"),
     ("@tools/build", {"optional": True}, "dev_conflict"),
     ("@tools/build", {"devOptional": True}, "dev_conflict"),

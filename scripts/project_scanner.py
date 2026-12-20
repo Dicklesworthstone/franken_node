@@ -557,7 +557,8 @@ def main():
             checked = report["installed_dependencies"]
             print(f"Verified {checked['package_count']} locked packages, tree SHA-256 {checked['tree_sha256']}")
             if args.omit_dev:
-                print(f"Omitted {checked['omitted_dev_count']} development-only placements from the installed tree")
+                count = checked["omitted_dev_count"]
+                print(f"Omitted {count} development-only placement{'s' if count != 1 else ''} from the installed tree")
         print(f"Unresolved sites: {s['unresolved_sites']}")
         print(f"APIs detected: {s['total_apis_detected']}")
         print(f"Risk: low={s['risk_distribution']['low']} medium={s['risk_distribution']['medium']} "
