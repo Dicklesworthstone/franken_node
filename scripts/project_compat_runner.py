@@ -15,7 +15,8 @@ Use --project-dir with --project-contract to capture selected files and
 installed packages from a local project. The saved corpus.json can be replayed
 without access to the original project.
 For a locked npm installation, add --verify-installed-cache DIR to include the
-root manifest, lock and entire node_modules tree. The selected application and
+root manifest, lock and entire node_modules tree. Match the installer's
+--omit-dev choice when verifying the cache. The selected application and
 its packages must be trusted for execution, even after byte verification.
 Use --require-native-receipt on capture and replay to check the native run
 against a fresh execution receipt in the initialized project's state store.
@@ -454,7 +455,7 @@ def capture_project(directory: Path, contract_path: Path, *,
 
 
 def verify_installed_capture(case: dict, directory: Path, cache: Path,
-                             cancellation: Cancellation) -> dict:
+                             cancellation: Cancellation, *, omit_dev: bool = False) -> dict:
     """Bind the frozen bytes to a fresh read-only check, before any runtime probe."""
     deadline = time.monotonic() + 120
 
@@ -464,7 +465,7 @@ def verify_installed_capture(case: dict, directory: Path, cache: Path,
 
     files = case["files"]
     check_application_search_paths(directory, files)
-    checked = locked.install(directory, cache, [], checkpoint, verify_only=True)
+    checked = locked.install(directory, cache, [], checkpoint, verify_only=True, omit_dev=omit_dev)
     if set(files).intersection(locked.LOCK_NAMES) != {checked["lock"]}:
         raise ValueError("captured lock differs from the verified installation")
     for name, key in (("package.json", "manifest_sha256"), (checked["lock"], "lock_sha256")):
@@ -477,6 +478,7 @@ def verify_installed_capture(case: dict, directory: Path, cache: Path,
         "status": "verified",
         "scope": "captured_npm_manifest_lock_and_installed_files",
         "package_count": len(checked["packages"]),
+        **({"omit_dev": True, "omitted_dev_count": len(checked["omitted_dev"])} if omit_dev else {}),
         **{key: checked[key] for key in ("lock", "manifest_sha256", "lock_sha256", "tree_sha256", "file_count")},
     }
 
@@ -1466,6 +1468,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                wall_time_ms: int = 10000, max_output_bytes: int = 1024 * 1024,
                cancellation: Cancellation | None = None,
                installed_project: tuple[Path, Path] | None = None,
+               omit_dev: bool = False,
                expected_corpus_sha256: str | None = None,
                expected_selection_sha256: str | None = None,
                expected_output_grants_sha256: str | None = None,
@@ -1492,11 +1495,13 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
     cancellation = cancellation or Cancellation()
     installation = None
+    if omit_dev and installed_project is None:
+        raise ValueError("--omit-dev requires --verify-installed-cache")
     if installed_project is not None:
         if len(corpus["cases"]) != 1:
             raise ValueError("installed dependency verification requires one captured project")
         project, cache = installed_project
-        installation = verify_installed_capture(cases[0], project, cache, cancellation)
+        installation = verify_installed_capture(cases[0], project, cache, cancellation, omit_dev=omit_dev)
     scope = output_scope(cases, grant_outputs, stage_output_dirs, grant_output_roots,
                          expected_output_grants_sha256, expected_staged_output_dirs_sha256)
     compare_filesystem = compare_filesystem or bool(scope)
@@ -1666,6 +1671,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--project-contract", type=Path, help="capture contract with sources, entry and expected observations")
     parser.add_argument("--verify-installed-cache", type=Path, metavar="DIR",
                         help="include the full installed npm tree and verify its bytes against this offline cache before execution")
+    parser.add_argument("--omit-dev", action="store_true",
+                        help="verify the complete tree produced by the installer's --omit-dev mode")
     parser.add_argument("--bin", default=os.environ.get(
         "FRANKEN_NODE_BIN", str(ROOT / "target/release/franken-node")))
     parser.add_argument("--node", default="node")
@@ -1705,6 +1712,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if (args.project_dir is None) != (args.project_contract is None):
             raise ValueError("--project-dir and --project-contract must be supplied together")
+        if args.omit_dev and args.verify_installed_cache is None:
+            raise ValueError("--omit-dev requires --verify-installed-cache")
         installed_project = None
         if args.verify_installed_cache is not None:
             if args.project_dir is None:
@@ -1728,7 +1737,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
                 grant_output_roots=args.grant_output_root,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
-                installed_project=installed_project,
+                installed_project=installed_project, omit_dev=args.omit_dev,
                 expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
                 expected_selection_sha256=args.expect_selection_sha256,
                 expected_output_grants_sha256=args.expect_output_grants_sha256,

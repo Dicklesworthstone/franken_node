@@ -172,8 +172,6 @@ def check_policy(doc, where):
     for key in ("link", "inBundle", "bundledDependencies", "bundleDependencies", "workspaces",
                 "overrides", "os", "cpu", "libc", "hasShrinkwrap"):
         require(not doc.get(key), "unsupported_metadata", f"{where} uses {key}")
-    if where != "root":
-        require(not doc.get("bin"), "unsupported_metadata", f"{where} requires bin links")
 
 
 def declarations(doc, where):
@@ -229,7 +227,52 @@ def capture(project):
             read_file(project / filename, inventory.MAX_LOCK_BYTES))
 
 
-def plan(inputs, checkpoint):
+def optional_request(spec, section, name):
+    return section == "optionalDependencies" or (
+        section == "peerDependencies" and spec["peerDependenciesMeta"].get(name, {}).get("optional", False))
+
+
+def reachable(outgoing, checkpoint):
+    pending = [""]
+    reached = {""}
+    while pending:
+        checkpoint()
+        for target in outgoing.get(pending.pop(), ()):
+            if target not in reached:
+                reached.add(target)
+                pending.append(target)
+    return reached
+
+
+def runtime_placements(packages, requests, routes, checkpoint):
+    """Derive development-only placements from the validated routes, never from flags alone."""
+    runtime_edges = {}
+    required_edges = {}
+    for route in routes:
+        source, target = route["from"], route["to"]
+        if target is None:
+            continue
+        if route["section"] != "devDependencies":
+            runtime_edges.setdefault(source, []).append(target)
+        if not optional_request(requests[source], route["section"], route["name"]):
+            required_edges.setdefault(source, []).append(target)
+    runtime = reachable(runtime_edges, checkpoint)
+    required = reachable(required_edges, checkpoint)
+    # An optional child of a dev tool can be both dev and optional. A shared
+    # devOptional placement instead has a runtime path and must be retained.
+    for path, record in packages.items():
+        if not path:
+            continue
+        dev = record.get("dev", False)
+        require(dev == (path not in runtime),
+                "dev_conflict", f"{path} development flags disagree with the locked routes")
+        if dev:
+            require(not record.get("devOptional") and record.get("optional", False) == (path not in required),
+                    "dev_conflict", f"{path} optional flags disagree with the development routes")
+    return runtime
+
+
+def plan(inputs, checkpoint, *, omit_dev=False):
     filename, manifest_raw, lock_raw = inputs
     manifest = inventory.parse_metadata_object(manifest_raw, "package.json")
     lock = inventory.parse_metadata_object(lock_raw, filename)
@@ -242,9 +285,10 @@ def plan(inputs, checkpoint):
             "unsupported_lock", "expected npm lockfileVersion 3 with a root package")
     require(len(packages) <= MAX_PACKAGES + 1, "limit", "package budget exceeded")
     root = packages[""]
+    requests = {"": declarations(root, "root")}
     require(all(record.get(key, manifest.get(key)) == manifest.get(key)
                 for record in (lock, root) for key in ("name", "version"))
-            and declarations(manifest, "root") == declarations(root, "root"),
+            and declarations(manifest, "root") == requests[""],
             "manifest_drift", "application identity or dependency requests differ from lock")
     locations = {}
     for path, record in sorted(packages.items()):
@@ -260,12 +304,27 @@ def plan(inputs, checkpoint):
             numeric(record.get("version"))
         except Refusal as exc:
             raise Refusal(exc.code, f"{path} has an invalid locked version: {exc}") from exc
-        declarations(record, path)
+        requests[path] = declarations(record, path)
         locations[path] = {
             "path": path, "name": actual, "version": record["version"],
             "sha512": integrity(record.get("integrity"), path),
         }
 
+    routes = resolve_routes(locations, requests, checkpoint)
+    omitted = []
+    if omit_dev:
+        runtime = runtime_placements(packages, requests, routes, checkpoint)
+        omitted = sorted(locations.keys() - runtime)
+        locations = {path: package for path, package in locations.items() if path in runtime}
+        routes = [route for route in routes if route["from"] in runtime and route["section"] != "devDependencies"]
+    # Only materialized packages need bin links. Check the archive separately
+    # below because a lock can omit bin metadata.
+    for path in locations:
+        require(not packages[path].get("bin"), "unsupported_metadata", f"{path} requires bin links")
+    return locations, packages, routes, omitted
+
+
+def resolve_routes(locations, requests, checkpoint):
     # Follow the same nearest placement search used by the migration scanner.
     # Peers must come from the parent environment, never a private shadow.
     pending = [""]
@@ -274,15 +333,14 @@ def plan(inputs, checkpoint):
     while pending:
         checkpoint()
         path = pending.pop()
-        spec = declarations(packages[path], path or "root")
+        spec = requests[path]
         for section in inventory.SECTIONS:
             for name, request in sorted(spec.get(section, {}).items()):
                 if section == "dependencies" and name in spec["optionalDependencies"]:
                     continue
                 require(len(routes) < inventory.MAX_DEPENDENCY_EDGES, "limit", "edge budget exceeded")
                 peer = section == "peerDependencies"
-                optional = section == "optionalDependencies" or (
-                    peer and spec["peerDependenciesMeta"].get(name, {}).get("optional", False))
+                optional = optional_request(spec, section, name)
                 target = inventory._locked_from_workspace(path, name, locations)
                 actual, constraint = inventory._alias(name, request)
                 package_name(actual)
@@ -305,7 +363,7 @@ def plan(inputs, checkpoint):
                                "to": target["path"] if target else None})
     extra = sorted(locations.keys() - reached)
     require(not extra, "unreachable_package", f"unreachable lock entries {extra[:3]}")
-    return locations, packages, routes
+    return routes
 
 
 def archive_files(raw, label, checkpoint):
@@ -427,6 +485,7 @@ def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None
         require(metadata is not None and len(metadata) <= inventory.MAX_MANIFEST_BYTES,
                 "invalid_archive", f"{path} lacks bounded package.json")
         manifest = inventory.parse_metadata_object(metadata, path)
+        require(not manifest.get("bin"), "unsupported_metadata", f"{path} requires bin links")
         require(manifest.get("name") == target["name"] and manifest.get("version") == target["version"]
                 and declarations(manifest, path) == declarations(packages[path], path),
                 "archive_drift", f"identity or dependency declarations differ from lock at {path}")
@@ -527,7 +586,7 @@ def store_archives(cache, supplied, checkpoint):
     return imported, npm_imported
 
 
-def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cache=None):
+def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cache=None, omit_dev=False):
     require(os.name == "posix" and hasattr(os, "O_NOFOLLOW"), "unsupported_host",
             "requires a POSIX host with no-follow file opens")
     require(not project.is_symlink() and not cache.is_symlink(), "invalid_layout",
@@ -547,7 +606,7 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
                     "invalid_layout", "keep the npm cache separate from the project and installer cache")
     with locked_directory(project):
         inputs = capture(project)
-        locations, packages, routes = plan(inputs, checkpoint)
+        locations, packages, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev)
         if (archives or npm_cache is not None) and locations:
             cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         require(not locations or cache.is_dir(), "cache_miss", "offline cache directory missing")
@@ -569,6 +628,8 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
                 "npm_cache_imports": npm_imported,
                 "outcome": "verified_existing" if present else "installed",
             }
+            if omit_dev:
+                report["omitted_dev"] = omitted
             if not present:
                 checkpoint()
                 stage_parent = cache if locations and cache.stat().st_dev == project.stat().st_dev else project
@@ -599,6 +660,8 @@ def main():
                         help="read missing SHA-512 archives from DIR/_cacache (content-v2), offline")
     parser.add_argument("--timeout", type=float, default=120, help="time budget in seconds")
     parser.add_argument("--verify-only", action="store_true", help="require an exact existing tree and cache")
+    parser.add_argument("--omit-dev", action="store_true",
+                        help="install or verify only placements reachable without root devDependencies")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     stopped = False
@@ -619,7 +682,7 @@ def main():
         require(math.isfinite(args.timeout) and args.timeout >= 0, "invalid_deadline",
                 "timeout must be finite and nonnegative")
         report.update(install(args.project, args.cache, args.archive, checkpoint,
-                              verify_only=args.verify_only, npm_cache=args.npm_cache))
+                              verify_only=args.verify_only, npm_cache=args.npm_cache, omit_dev=args.omit_dev))
         report["ok"] = True
     except Refusal as exc:
         report.update(code=exc.code, error=str(exc))
@@ -634,6 +697,8 @@ def main():
               f"{report['file_count']} files, tree SHA-256 {report['tree_sha256']}")
         if args.npm_cache is not None:
             print(f"Imported {report['npm_cache_imports']} archives from the npm cache")
+        if args.omit_dev:
+            print(f"Omitted {len(report['omitted_dev'])} development-only placements")
     else:
         print(f"{report['code']} — {report['error']}", file=sys.stderr)
     return 0 if report["ok"] else 1

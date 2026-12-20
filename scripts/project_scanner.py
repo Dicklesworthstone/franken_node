@@ -361,7 +361,7 @@ def compute_readiness(risk_dist: dict) -> str:
     return "ready"
 
 
-def _verified_dependencies(project_dir, cache):
+def _verified_dependencies(project_dir, cache, *, omit_dev):
     """Join the scanner's independent lock inventory to the on-disk byte check."""
     deadline = time.monotonic() + 120
 
@@ -372,26 +372,32 @@ def _verified_dependencies(project_dir, cache):
     try:
         before = locked.capture(project_dir)
         dependencies = scan_dependencies(project_dir)
-        observed = locked.install(project_dir, cache, [], checkpoint, verify_only=True)
+        observed = locked.install(project_dir, cache, [], checkpoint, verify_only=True, omit_dev=omit_dev)
     except locked.Refusal as error:
         raise InventoryError(f"{error.code}: {error}") from error
-    expected = {(dep["package_path"], dep["name"], dep["version"]) for dep in dependencies
-                if dep.get("source") == before[0] and dep.get("package_path") is not None}
+    placements = [dep for dep in dependencies
+                  if dep.get("source") == before[0] and dep.get("package_path") is not None]
+    omitted = {dep["package_path"] for dep in placements if omit_dev and dep["dev"]}
+    expected = {(dep["package_path"], dep["name"], dep["version"]) for dep in placements
+                if dep["package_path"] not in omitted}
     actual = {(pkg["path"], pkg["name"], pkg["version"]) for pkg in observed["packages"]}
-    if (expected != actual or before[0] != observed["lock"]
+    if (expected != actual or sorted(omitted) != observed.get("omitted_dev", []) or before[0] != observed["lock"]
             or hashlib.sha256(before[1]).hexdigest() != observed["manifest_sha256"]
             or hashlib.sha256(before[2]).hexdigest() != observed["lock_sha256"]):
         raise InventoryError("installed package inventory disagrees with captured lock")
     return dependencies, {
         "status": "verified", "scope": "locked_archive_bytes_and_placements",
         "package_count": len(actual),
+        **({"omit_dev": True, "omitted_dev_count": len(omitted)} if omit_dev else {}),
         **{k: observed[k] for k in ("lock", "manifest_sha256", "lock_sha256", "tree_sha256", "file_count")},
     }
 
 
 def scan_project(project_dir: Path, *, franken_node: Path | None = None,
-                 verify_installed_cache: Path | None = None) -> dict:
+                 verify_installed_cache: Path | None = None, omit_dev: bool = False) -> dict:
     """Full project scan producing a report."""
+    if omit_dev and verify_installed_cache is None:
+        raise InventoryError("--omit-dev requires --verify-installed-cache")
     project_dir = Path(project_dir)
     registry = load_registry() if franken_node is None else None
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -403,7 +409,7 @@ def scan_project(project_dir: Path, *, franken_node: Path | None = None,
     if verify_installed_cache is None:
         dependencies = scan_dependencies(project_dir)
     else:
-        dependencies, installed = _verified_dependencies(project_dir, verify_installed_cache)
+        dependencies, installed = _verified_dependencies(project_dir, verify_installed_cache, omit_dev=omit_dev)
 
     # Compute risk distribution
     risk_dist = {"low": 0, "medium": 0, "high": 0, "critical": 0}
@@ -527,11 +533,13 @@ def main():
     parser.add_argument("--franken-node", type=Path, help="Absolute path to the trusted native scanner binary")
     parser.add_argument("--verify-installed-cache", type=Path, metavar="DIR",
                         help="Require installed npm v3 packages to match offline SHA-512 archives")
+    parser.add_argument("--omit-dev", action="store_true",
+                        help="Verify an installation made with --omit-dev and retain all lockfile risk findings")
     args = parser.parse_args()
     project_dir = args.project_dir
     try:
         report = scan_project(project_dir, franken_node=args.franken_node,
-                              verify_installed_cache=args.verify_installed_cache)
+                              verify_installed_cache=args.verify_installed_cache, omit_dev=args.omit_dev)
     except (InventoryError, OSError) as error:
         if json_output:
             print(json.dumps({"project": str(project_dir), "status": "error", "error": str(error)}))
@@ -548,6 +556,8 @@ def main():
         if "installed_dependencies" in report:
             checked = report["installed_dependencies"]
             print(f"Verified {checked['package_count']} locked packages, tree SHA-256 {checked['tree_sha256']}")
+            if args.omit_dev:
+                print(f"Omitted {checked['omitted_dev_count']} development-only placements from the installed tree")
         print(f"Unresolved sites: {s['unresolved_sites']}")
         print(f"APIs detected: {s['total_apis_detected']}")
         print(f"Risk: low={s['risk_distribution']['low']} medium={s['risk_distribution']['medium']} "

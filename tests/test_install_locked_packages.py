@@ -37,7 +37,7 @@ def sri(raw):
     return "sha512-" + base64.b64encode(hashlib.sha512(raw).digest()).decode()
 
 
-def fixture(base):
+def fixture(base, *, development=False):
     project = base / "application"
     project.mkdir()
     root = {
@@ -45,7 +45,6 @@ def fixture(base):
         "dependencies": {"@fixture/dual": "^1.0.0", "leaf": "2.0.0", "peer": "~1.2.0"},
         "optionalDependencies": {"absent": "1.0.0", "extra": "*"},
     }
-    (project / "package.json").write_text(json.dumps(root))
     (project / "main.js").write_text(
         'console.log(require("@fixture/dual") + ":" + require("leaf") + ":" + require("extra"));\n'
     )
@@ -64,7 +63,7 @@ def fixture(base):
         packages["node_modules/" + where] = {
             "version": version, "integrity": sri(raw),
             "resolved": f"https://registry.invalid/{name}/{version}.tgz",
-            **{k: spec[k] for k in ("dependencies", "peerDependencies", "peerDependenciesMeta")
+            **{k: spec[k] for k in ("dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta")
                if k in spec},
         }
 
@@ -80,6 +79,20 @@ def fixture(base):
     add("peer", "peer", "1.2.3", {"index.js": 'module.exports="peer";'})
     add("extra", "extra", "1.0.0", {"index.js": 'module.exports="optional";'})
     packages["node_modules/extra"]["optional"] = True
+    if development:
+        # A development declaration is also needed by a runtime peer. The tool
+        # shares an optional dependency and has a private cyclic dependency.
+        root["devDependencies"] = {"@tools/build": "1", "peer": root["dependencies"].pop("peer")}
+        packages["node_modules/extra"].pop("optional")
+        packages["node_modules/extra"]["devOptional"] = True
+        add("@tools/build", "@tools/build", "1.0.0", {"index.js": "module.exports = 'tool';"},
+            dependencies={"extra": "*", "leaf": "2"}, optionalDependencies={"node-addon-api": "^1"})
+        add("@tools/build/node_modules/node-addon-api", "node-addon-api", "1.0.0",
+            {"index.js": "module.exports = 'dev';"}, dependencies={"@tools/build": "1"})
+        for path in ("node_modules/@tools/build", "node_modules/@tools/build/node_modules/node-addon-api"):
+            packages[path]["dev"] = True
+        packages["node_modules/@tools/build/node_modules/node-addon-api"]["optional"] = True
+    (project / "package.json").write_text(json.dumps(root))
     lock = {"lockfileVersion": 3, "packages": packages}
     (project / "package-lock.json").write_text(json.dumps(lock))
     return project, base / "offline-cache", archives
@@ -242,6 +255,144 @@ def project_request(tmp_path, entry="main.js", sources=None):
     return path
 
 
+def test_omit_dev_keeps_shared_and_peer_routes_without_reading_tool_archives(tmp_path):
+    project, cache, archives = fixture(tmp_path, development=True)
+    source = tmp_path / "source"
+    seed_npm_cache(source, archives[:5])
+    omitted = ["node_modules/@tools/build", "node_modules/@tools/build/node_modules/node-addon-api"]
+    result = invoke(project, cache, (), "--omit-dev", "--npm-cache", source)
+    assert result["omitted_dev"] == omitted
+    assert result["npm_cache_imports"] == result["cache_imports"] == 5
+    assert len(result["packages"]) == 5
+    assert not (project / "node_modules/@tools").exists()
+    assert all(r["from"] not in omitted and r["to"] not in omitted and r["section"] != "devDependencies"
+               for r in result["routes"])
+    assert {"from": "node_modules/@fixture/dual", "name": "peer", "to": "node_modules/peer",
+            "section": "peerDependencies"} in result["routes"]
+    observed = subprocess.run(["node", "--no-global-search-paths", "main.js"], cwd=project, check=True,
+                              env={"PATH": os.environ["PATH"]}, capture_output=True, timeout=10)
+    assert (observed.stdout, observed.stderr) == (b"require:inner:peer:outer:optional\n", b"")
+    before = read_tree(project)
+    assert invoke(project, cache, (), "--omit-dev", "--verify-only")["tree_sha256"] == result["tree_sha256"]
+    invoke(project, cache, error="cache_miss")
+    invoke(project, cache, archives, error="tree_conflict")
+    assert read_tree(project) == before and len(list(cache.glob("*.tgz"))) == 5
+    # Independent full install of the same runtime files with no dev declarations.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    app, plain_cache, plain_archives = fixture(plain)
+    assert invoke(app, plain_cache, plain_archives)["tree_sha256"] == result["tree_sha256"]
+    assert read_tree(app) == before
+
+
+def test_omit_dev_refuses_to_prune_a_full_tree_and_preserves_a_cancelled_retry(tmp_path):
+    project, cache, archives = fixture(tmp_path, development=True)
+    full = invoke(project, cache, archives)
+    assert len(full["packages"]) == 7 and "omitted_dev" not in full
+    before = read_tree(project)
+    invoke(project, cache, (), "--omit-dev", error="tree_conflict")
+    invoke(project, cache, (), "--verify-only", "--omit-dev", error="tree_conflict")
+    assert read_tree(project) == before
+    app = tmp_path / "retry"
+    app.mkdir()
+    for name in ("package.json", "package-lock.json"):
+        (app / name).write_bytes((project / name).read_bytes())
+
+    def interrupt():
+        if any(cache.glob(".franken-install-*/**/package.json")):
+            raise installer.Refusal("cancelled", "interrupted during staging")
+
+    with pytest.raises(installer.Refusal, match="during staging"):
+        installer.install(app, cache, [], interrupt, omit_dev=True)
+    assert not (app / "node_modules").exists()
+    installed = invoke(app, cache, (), "--omit-dev")
+    assert installed["cache_imports"] == 0 and installed["tree_sha256"] != full["tree_sha256"]
+    assert read_tree(app) == {k: v for k, v in before.items() if not k.startswith("@tools/")}
+
+
+@pytest.mark.parametrize("target,change,error", [
+    ("peer", {"dev": True}, "dev_conflict"),
+    ("@fixture/dual/node_modules/leaf", {"dev": True}, "dev_conflict"),
+    ("extra", {"dev": True}, "dev_conflict"),
+    ("@tools/build", {"dev": False}, "dev_conflict"),
+    ("@tools/build", {"optional": True}, "dev_conflict"),
+    ("@tools/build", {"devOptional": True}, "dev_conflict"),
+    ("@tools/build/node_modules/node-addon-api", {"optional": False}, "dev_conflict"),
+    ("@tools/build", {"hasInstallScript": True}, "lifecycle_denied"),
+    ("@tools/build", {"gypfile": True}, "native_denied"),
+    ("@tools/build", {"integrity": "sha512-invalid"}, "unsupported_integrity"),
+    ("@tools/build", {"dependencies": {"leaf": "9"}}, "version_conflict"),
+    ("@tools/build", {"dependencies": {"missing": "1"}}, "missing_dependency"),
+    ("peer", {"bin": {"peer": "cli.js"}}, "unsupported_metadata"),
+])
+def test_omit_dev_checks_the_entire_lock_before_any_writes(tmp_path, target, change, error):
+    project, cache, archives = fixture(tmp_path, development=True)
+    path = project / "package-lock.json"
+    doc = json.loads(path.read_bytes())
+    doc["packages"]["node_modules/" + target].update(change)
+    path.write_text(json.dumps(doc))
+    invoke(project, cache, archives[:5], "--omit-dev", error=error)
+    assert not cache.exists() and not (project / "node_modules").exists()
+
+
+def test_omit_dev_can_leave_an_empty_tree_without_any_cache(tmp_path):
+    project = tmp_path / "app"
+    project.mkdir()
+    root = {"devDependencies": {"tool": "^1"}}
+    binary = {"version": "1.0.0", "integrity": sri(b"not available"), "bin": {"tool": "cli.js"}, "dev": True}
+    (project / "package.json").write_text(json.dumps(root))
+    (project / "package-lock.json").write_text(json.dumps({
+        "lockfileVersion": 3, "packages": {"": root, "node_modules/tool": binary}}))
+    cache = tmp_path / "unused"
+    invoke(project, cache, error="unsupported_metadata")
+    report = invoke(project, cache, (), "--omit-dev")
+    assert report["packages"] == report["routes"] == []
+    assert report["omitted_dev"] == ["node_modules/tool"]
+    assert invoke(project, cache, (), "--omit-dev", "--verify-only")["file_count"] == 0
+    assert (project / "node_modules").is_dir() and not read_tree(project) and not cache.exists()
+
+
+def test_omit_dev_scanner_keeps_development_risks_and_runner_binds_runtime_bytes(tmp_path):
+    project, cache, archives = fixture(tmp_path, development=True)
+    installed = invoke(project, cache, archives[:5], "--omit-dev")
+    scanner = [sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project)]
+    verify = ["--verify-installed-cache", str(cache), "--omit-dev"]
+
+    def run(command, code=0):
+        proc = subprocess.run(command, capture_output=True, timeout=15, text=True, check=False)
+        assert proc.returncode == code, (proc.stdout, proc.stderr)
+        return proc.stdout
+
+    baseline = json.loads(run([*scanner, "--json"]))
+    observed = json.loads(run([*scanner, *verify, "--json"]))
+    assert baseline["dependencies"] == observed["dependencies"]
+    assert observed["summary"] == baseline["summary"]
+    addon, = [dep for dep in observed["dependencies"]
+              if dep["package_path"] == "node_modules/@tools/build/node_modules/node-addon-api"]
+    assert addon["dev"] is True and addon["risk_level"] == "critical"
+    info = observed["installed_dependencies"]
+    assert info["omit_dev"] and info["omitted_dev_count"] == 2 and info["package_count"] == 5
+    assert "Omitted 2 development-only placements" in run([*scanner, *verify])
+    assert "--verify-installed-cache" in run([*scanner, "--omit-dev", "--json"], 2)
+
+    request = project_request(tmp_path)
+    captured = runner.capture_project(project, request, include_installed=True)
+    case = captured["cases"][0]
+    verified = runner.verify_installed_capture(case, project, cache, runner.Cancellation(), omit_dev=True)
+    assert verified["omit_dev"] and verified["omitted_dev_count"] == 2 and verified["package_count"] == 5
+    assert verified["tree_sha256"] == info["tree_sha256"] == installed["tree_sha256"]
+    assert runner.captured_modules(case["files"]) == read_tree(project)
+    with pytest.raises(installer.Refusal, match="missing"):
+        runner.verify_installed_capture(case, project, cache, runner.Cancellation())
+    output = tmp_path / "artifacts"
+    command = [sys.executable, str(runner.__file__), "--project-dir", str(project), "--project-contract",
+               str(request), "--artifacts-dir", str(output), "--bin", sys.executable, "--node", "node"]
+    assert "--verify-installed-cache" in run([*command, "--omit-dev"], 2)
+    (project / "node_modules/peer/index.js").write_text("changed")
+    assert "tree_conflict" in run([*command, *verify], 2)
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("entry", ["main.js", "main.mjs"])
 def test_frozen_installation_replays_both_conditions_without_project_or_cache(tmp_path, entry):
     project, cache, archives = fixture(tmp_path)
@@ -270,16 +421,20 @@ def test_frozen_installation_replays_both_conditions_without_project_or_cache(tm
 
 @pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for native npm execution")
 @pytest.mark.parametrize("entry", ["main.js", "main.mjs"])
-def test_native_installed_package_matches_node_across_policies(tmp_path, entry):
-    project, cache, archives = fixture(tmp_path)
-    installed = invoke(project, cache, archives)
+@pytest.mark.parametrize("omit_dev", [False, True], ids=["full", "omit-dev"])
+def test_native_installed_package_matches_node_across_policies(tmp_path, entry, omit_dev):
+    project, cache, archives = fixture(tmp_path, development=omit_dev)
+    installed = invoke(project, cache, archives[:5], *(["--omit-dev"] if omit_dev else []))
     request = project_request(tmp_path, entry)
     captured = runner.capture_project(project, request, include_installed=True)
     report = runner.run_corpus(
         captured, runner.executable(os.environ["FRANKEN_NODE_BIN"]), runner.executable("node"),
-        tmp_path / "comparison", installed_project=(project, cache), policy="all", require_native_receipt=True,
+        tmp_path / "comparison", installed_project=(project, cache), omit_dev=omit_dev,
+        policy="all", require_native_receipt=True,
     )
     assert report["installed_dependencies"]["tree_sha256"] == installed["tree_sha256"]
+    if omit_dev:
+        assert report["installed_dependencies"]["omitted_dev_count"] == 2
     assert report["native_receipt_required"] is True
     assert len(report["results"]) == 1, report["provenance_errors"]
     result = report["results"][0]
@@ -296,6 +451,7 @@ def test_native_installed_package_matches_node_across_policies(tmp_path, entry):
     assert [row["policy"] for row in records] == list(runner.POLICIES)
     for row in records:
         policy = row["policy"]
+        assert row["installed_dependencies"] == report["installed_dependencies"]
         root = tmp_path / "comparison/installed-project" / policy / "candidate/project"
         receipt, = (root / ".franken-node/state/execution-receipts").glob("*/*.json")
         raw = receipt.read_bytes()
@@ -554,7 +710,7 @@ def test_refuse_unsupported_lock_before_publication(tmp_path, mutation, error):
 @pytest.mark.parametrize("mutation,error", [
     ("symlink", "unsupported_member"), ("native", "native_denied"),
     ("gyp", "native_denied"), ("duplicate", "invalid_layout"), ("path", "invalid_metadata"),
-    ("hook", "lifecycle_denied"), ("drift", "archive_drift"),
+    ("hook", "lifecycle_denied"), ("drift", "archive_drift"), ("bin", "unsupported_metadata"),
     ("trailing", "invalid_archive"), ("bundled", "invalid_layout"),
 ])
 def test_integrity_alone_cannot_admit_an_unsupported_archive(tmp_path, mutation, error):
@@ -564,6 +720,8 @@ def test_integrity_alone_cannot_admit_an_unsupported_archive(tmp_path, mutation,
         manifest["dependencies"] = {"other": "*"}
     if mutation == "hook":
         manifest["scripts"] = {"postinstall": f"touch {tmp_path}/started"}
+    if mutation == "bin":
+        manifest["bin"] = {"extra": "index.js"}
     entries = [("package.json", json.dumps(manifest)), ("index.js", "module.exports=1")]
     additions = {
         "symlink": ("linked", None), "native": ("addon.node", "native"),
