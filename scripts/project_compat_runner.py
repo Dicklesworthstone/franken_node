@@ -17,6 +17,8 @@ without access to the original project.
 For a locked npm installation, add --verify-installed-cache DIR to include the
 root manifest, lock and entire node_modules tree. The selected application and
 its packages must be trusted for execution, even after byte verification.
+Use --require-native-receipt on capture and replay to check the native run
+against a fresh execution receipt in the initialized project's state store.
 For npm workspaces and pnpm installs, select each package link and the
 physical package it names, including transitive virtual-store packages. Pass
 --frozen-module-symlinks to exercise native contained-link resolution for
@@ -975,8 +977,8 @@ def output_arguments(workspace: Path, files: Sequence[str], roots: Sequence[str]
             *(f"--grant-output-root={name}" for name in roots)]
 
 
-def scoped_run_receipt(workspace: Path) -> tuple[str, bytes] | None:
-    """A fresh init has an empty receipt store. One native invocation may add one record."""
+def read_receipt_store(parent: int, *, initialized: bool) -> tuple[str, str, bytes] | None:
+    """Read one day/UUID record. Only the initialized root must already have a store."""
     def only_child(parent: int) -> str | None:
         with os.scandir(parent) as entries:
             first = next(entries, None)
@@ -984,21 +986,23 @@ def scoped_run_receipt(workspace: Path) -> tuple[str, bytes] | None:
                 raise ValueError("ambiguous native execution receipts")
             return first.name if first else None
 
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
-        parent = None
-        for component in (workspace, ".franken-node", "state", "execution-receipts"):
-            parent = os.open(component, flags, dir_fd=parent)
-            stack.callback(os.close, parent)
+        try:
+            for component in (".franken-node", "state", "execution-receipts"):
+                parent = stack.enter_context(locked.open_directory(component, parent))
+        except FileNotFoundError:
+            if initialized:
+                raise
+            return None
         day = only_child(parent)
         if day is None:
             return None
         if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
             raise ValueError("invalid native receipt directory")
-        dated = os.open(day, flags, dir_fd=parent)
-        stack.callback(os.close, dated)
+        dated = stack.enter_context(locked.open_directory(day, parent))
         name = only_child(dated)
-        if not name or not re.fullmatch(r"[0-9a-f-]{36}\.json", name):
+        if not name or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-"
+                                        r"[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json", name):
             raise ValueError("invalid native receipt name")
         with os.fdopen(os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
                                dir_fd=dated), "rb") as source:
@@ -1010,38 +1014,84 @@ def scoped_run_receipt(workspace: Path) -> tuple[str, bytes] | None:
             if (not os.path.samestat(before, after) or before.st_size != len(raw)
                     or before.st_ctime_ns != after.st_ctime_ns):
                 raise ValueError("native execution receipt changed during observation")
-            return name, raw
+            return day, name, raw
 
 
-def observe_output_grant(workspace: Path, entry: str, policy: str, exit_code: int | None,
-                         files: Sequence[str], roots: Sequence[str]) -> dict[str, str]:
+def scoped_run_receipt(workspace: Path, entry_dir: PurePosixPath, *,
+                       root_only: bool = False) -> tuple[str, str, bytes] | None:
+    """A nested package can own state. Only walk captured ancestors of the operand."""
+    if entry_dir.is_absolute() or ".." in entry_dir.parts:
+        raise ValueError("invalid native receipt scope")
+    with ExitStack() as stack:
+        parent = stack.enter_context(locked.open_directory(workspace))
+        record = read_receipt_store(parent, initialized=True)
+        for component in entry_dir.parts:
+            parent = stack.enter_context(locked.open_directory(component, parent))
+            nested = read_receipt_store(parent, initialized=False)
+            if nested is not None:
+                # Grant names and expected changes are relative to the initialized project.
+                if root_only:
+                    raise ValueError("output grants require a project-root receipt")
+                if record is not None:
+                    raise ValueError("ambiguous native execution receipts")
+                record = nested
+        return record
+
+
+def receipt_time_ns(value: Any) -> int:
+    """Parse the CLI's RFC3339 UTC time without dropping chrono's sub-microsecond digits."""
+    match = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+                         r"(?:\.([0-9]{1,9}))?(?:Z|\+00:00)", value) if isinstance(value, str) else None
+    if not match:
+        raise ValueError("invalid native receipt timestamp")
+    seconds = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+    return int(seconds.timestamp()) * 1_000_000_000 + int((match[2] or "").ljust(9, "0"))
+
+
+def receipt_scope_matches(doc: dict, files: Sequence[str], roots: Sequence[str]) -> bool:
+    if not files and not roots:
+        return "filesystem_write_policy" not in doc
+    expected = {"granted": True, "roots": sorted(roots)}
+    if files:
+        expected["files"] = sorted(files)
+    scope = doc.get("filesystem_write_policy")
+    return scope == expected and scope["granted"] is True
+
+
+def observe_native_receipt(workspace: Path, entry: str, policy: str, exit_code: int | None,
+                           files: Sequence[str], roots: Sequence[str], window_ns: tuple[int, int],
+                           entry_dir: PurePosixPath = PurePosixPath(".")) -> dict[str, str | bool]:
     """Check receipt consistency and scope. This is not a signature or publisher check."""
     try:
-        record = scoped_run_receipt(workspace)
+        record = scoped_run_receipt(workspace, entry_dir, root_only=bool(files or roots))
         if record is None:
             return {"status": "missing"}
-        name, raw = record
+        day, name, raw = record
         doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
         if not isinstance(doc, dict):
             return {"status": "invalid"}
-        # Match compute_run_execution_receipt_hash in main.rs. The v1 core
+        # Match compute_run_execution_receipt_hash in cli_handlers/run.rs. The v1 core
         # retains field order, unlike the sorted campaign manifest.
         advertised = doc.pop("receipt_hash", None)
         core = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         actual = digest(b"run_execution_receipt_v1:" + core)
         if not isinstance(advertised, str) or not hmac.compare_digest(advertised.encode(), actual.encode()):
             return {"status": "invalid", "sha256": digest(raw)}
-        expected = {"granted": True, "roots": sorted(roots)}
-        if files:
-            expected["files"] = sorted(files)
-        scope = doc.get("filesystem_write_policy")
+        started = receipt_time_ns(doc.get("start_time_utc"))
+        ended = receipt_time_ns(doc.get("end_time_utc"))
         matches = (doc.get("schema_version") == "franken-node/run-execution-receipt/v1"
                    and doc.get("receipt_id") == name[:-5] and doc.get("app_path") == entry
+                   and window_ns[0] <= started <= ended <= window_ns[1]
+                   and doc["end_time_utc"][:10] == day
                    and doc.get("runtime_used") == "franken_engine"
                    and doc.get("policy_mode") == doc.get("profile") == policy
                    and type(doc.get("exit_code")) is int and doc["exit_code"] == exit_code
-                   and scope == expected and scope["granted"] is True)
-        return {"status": "matched" if matches else "mismatch", "sha256": digest(raw)}
+                   and receipt_scope_matches(doc, files, roots))
+        result: dict[str, str | bool] = {"status": "matched" if matches else "mismatch", "sha256": digest(raw)}
+        # A failed guest can still have received exactly the requested authority.
+        if "execution_failure" in doc or "interruption_evidence" in doc:
+            result["execution_failed"] = True
+        return result
     except (OSError, ValueError, RecursionError, OverflowError):
         return {"status": "invalid"}
 
@@ -1050,7 +1100,7 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                       policy: str, limits: dict[str, Any], reference_verdict: str,
                       frozen_module_symlinks: bool, reference: dict,
                       output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
-                      output_roots: Sequence[str] = ()) -> dict[str, Any]:
+                      output_roots: Sequence[str] = (), require_native_receipt: bool = False) -> dict[str, Any]:
     candidate = directory / "candidate"
     workspace = candidate / "project"
     stage(case, workspace, output_dirs)
@@ -1091,14 +1141,18 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         if not link.is_symlink() or os.readlink(link) != package_link_text(name, target):
             result["detail"] = f"candidate initialization changed fixture package link: {name}"
             return result
+    entry_dir = PurePosixPath(".")
     try:
         for name in output_dirs:
             path = workspace / name
             if path.resolve(strict=True) != workspace.resolve() / name or any(path.iterdir()):
                 raise ValueError("candidate initialization changed a staged output directory")
         grants = output_arguments(workspace, output_files, output_roots)
-        if grants and scoped_run_receipt(workspace) is not None:
-            raise ValueError("expected an empty receipt store after init")
+        if grants or require_native_receipt:
+            physical = captured_entry_path(case["entry"], case.get("package_links", {}))
+            entry_dir = PurePosixPath(physical).parent if physical in case["files"] else PurePosixPath(physical)
+            if scoped_run_receipt(workspace, entry_dir) is not None:
+                raise ValueError("expected an empty receipt store after init")
     except (OSError, ValueError) as error:
         result["detail"] = f"candidate output configuration failed: {error}"
         return result
@@ -1110,22 +1164,30 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
     command.extend(f"--conditions={name}" for name in case.get("conditions", []))
     if case.get("args"):
         command.extend(["--", *case["args"]])
-    result["candidate"] = observe_project(case, command, candidate, limits, env,
-                                          compare_filesystem="filesystem_delta" in reference)
-    if filesystem_mismatch(reference, result["candidate"]):
-        result["candidate"]["differences"].append("filesystem_delta")
-    if grants:
-        candidate = result["candidate"]
-        grant = observe_output_grant(workspace, entry, policy, candidate["exit_code"], output_files, output_roots)
-        candidate["output_grant_receipt"] = grant
-        if grant["status"] != "matched":
-            candidate["differences"].append("output_grant_receipt")
-    result["candidate"]["frozen_module_symlinks_override"] = apply_link_override
+    started_ns = time.time_ns()
+    leg = result["candidate"] = observe_project(case, command, candidate, limits, env,
+                                                 compare_filesystem="filesystem_delta" in reference)
+    ended_ns = time.time_ns()
+    if filesystem_mismatch(reference, leg):
+        leg["differences"].append("filesystem_delta")
+    if grants or require_native_receipt:
+        receipt = observe_native_receipt(workspace, entry, policy, leg["exit_code"],
+                                         output_files, output_roots, (started_ns, ended_ns), entry_dir)
+        for field, requested in (("output_grant_receipt", bool(grants)), ("native_receipt", require_native_receipt)):
+            if requested:
+                leg[field] = receipt
+                if receipt["status"] != "matched":
+                    leg["differences"].append(field)
+        if receipt.get("execution_failed"):
+            leg["differences"].append("native_execution_failure")
+    leg["frozen_module_symlinks_override"] = apply_link_override
     result["verdict"] = reference_verdict
-    if "filesystem_observation_incomplete" in result["candidate"]["differences"]:
+    if "filesystem_observation_incomplete" in leg["differences"]:
         result["verdict"] = "ERROR"
-    elif reference_verdict == "PASS" and result["candidate"]["differences"]:
-        result["verdict"] = "FAIL"
+    elif reference_verdict == "PASS" and leg["differences"]:
+        # A missing receipt is an evidence error only if the behavior matched.
+        # Keep real runtime or output grant failures visible.
+        result["verdict"] = "ERROR" if leg["differences"] == ["native_receipt"] else "FAIL"
     return result
 
 
@@ -1151,8 +1213,9 @@ def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
         "stdout_sha256", "stdout_bytes", "stderr_sha256", "stderr_bytes",
     )}
     result["differences"] = sorted({item.split(":", 1)[0] for item in leg.get("differences", [])})
-    if "output_grant_receipt" in leg:
-        result["output_grant_receipt"] = leg["output_grant_receipt"]
+    for field in ("output_grant_receipt", "native_receipt"):
+        if field in leg:
+            result[field] = leg[field]
     if "files" in leg:
         # A file error can contain an absolute workspace path. Bind the
         # measured statuses and content digests without that local detail.
@@ -1187,6 +1250,8 @@ def comparison_phase(row: dict, native: dict, references: dict) -> str:
         return "reference_disagreement"
     if native["verdict"] == "REFERENCE_FAILED":
         return "reference_expectation"
+    if candidate["differences"] == ["native_receipt"]:
+        return "candidate_observation"
     return "match" if native["verdict"] == "PASS" else "candidate_comparison"
 
 
@@ -1212,8 +1277,9 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
         "output_grants_sha256": report.get("output_grants_sha256"),
         "staged_output_dirs_sha256": report.get("staged_output_dirs_sha256"),
     }
-    if "installed_dependencies" in report:
-        binding["installed_dependencies"] = report["installed_dependencies"]
+    for field in ("installed_dependencies", "native_receipt_required"):
+        if field in report:
+            binding[field] = report[field]
     with path.open("xb") as output:
         for case in report["selection"]:
             row = rows.get(case["id"], {})
@@ -1251,7 +1317,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              directory: Path, policy: str, limits: dict[str, Any],
              frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
              output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
-             output_roots: Sequence[str] = ()) -> dict[str, Any]:
+             output_roots: Sequence[str] = (), require_native_receipt: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
                               "case_sha256": digest(encoded(case))}
     directory.mkdir()
@@ -1283,7 +1349,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     if policy != "all":
         result.update(observe_candidate(case, binary, entry, directory, policy, limits,
                                         reference_verdict, frozen_module_symlinks, result["reference"],
-                                        output_files, output_dirs, output_roots))
+                                        output_files, output_dirs, output_roots, require_native_receipt))
     else:
         profiles = result["profiles"] = {}
         for profile in POLICIES:
@@ -1293,7 +1359,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
                 profiles[profile] = observe_candidate(
                     case, binary, entry, directory / profile, profile, limits,
                     reference_verdict, frozen_module_symlinks, result["reference"],
-                    output_files, output_dirs, output_roots)
+                    output_files, output_dirs, output_roots, require_native_receipt)
             except (OSError, ValueError) as error:
                 profiles[profile] = {"verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
         if limits["cancellation"].signum is not None:
@@ -1379,6 +1445,7 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 output_files=report.get("output_grants", {}).get(case_id, ()),
                 output_dirs=report.get("staged_output_dirs", {}).get(case_id, ()),
                 output_roots=report.get("output_roots", {}).get(case_id, ()),
+                require_native_receipt=report.get("native_receipt_required", False),
             )
         except (OSError, ValueError) as error:
             result = {"id": case_id, "category": case["category"],
@@ -1391,6 +1458,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                bun: Path | None = None, node_current: Path | None = None,
                policy: str = "balanced", selected: Sequence[str] = (),
                frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
+               require_native_receipt: bool = False,
                grant_outputs: Sequence[Sequence[str]] = (),
                stage_output_dirs: Sequence[Sequence[str]] = (),
                grant_output_roots: Sequence[Sequence[str]] = (),
@@ -1406,6 +1474,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                reference_change: str | None = None) -> dict[str, Any]:
     validate_corpus(corpus)
     reject_runtime_overrides()
+    if require_native_receipt and (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")):
+        raise ValueError("--require-native-receipt requires Unix file admission")
     revision = None
     if expected_source is not None:
         if (len(expected_source) != 2
@@ -1476,6 +1546,9 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     report.update(scope)
     if installation is not None:
         report["installed_dependencies"] = installation
+    if require_native_receipt:
+        report["native_receipt_required"] = True
+        report["claim_scope"] += "; checked native receipt consistency without signature verification"
     if "staged_output_dirs" in scope:
         report["claim_scope"] += "; extra empty directories staged on every leg"
     if "output_grants" in scope:
@@ -1605,6 +1678,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="require this digest of prepared directories, or 'none' for no extra directories")
     parser.add_argument("--expect-source", nargs=2, metavar=("PRODUCT_SHA", "ENGINE_SHA"),
                         help="require these full embedded commits before executing any project")
+    parser.add_argument("--require-native-receipt", action="store_true",
+                        help="require a fresh matching execution receipt for each native run")
     parser.add_argument("--baseline-report", type=Path, help="require unchanged reference hashes and versions")
     parser.add_argument("--reference-change", help="explicit reason for accepting reference drift from the baseline")
     parser.add_argument("--artifacts-dir", required=True, type=Path)
@@ -1648,6 +1723,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 node_current=executable(args.node_current) if args.node_current else None,
                 policy=args.policy, selected=args.selected, wall_time_ms=args.wall_time_ms,
                 frozen_module_symlinks=args.frozen_module_symlinks, compare_filesystem=args.compare_filesystem,
+                require_native_receipt=args.require_native_receipt,
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
                 grant_output_roots=args.grant_output_root,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,

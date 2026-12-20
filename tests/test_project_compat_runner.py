@@ -8,8 +8,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1424,6 +1425,124 @@ else:
         self.assertEqual(record["candidate"]["output_grant_receipt"], {"status": "missing"})
         self.assertEqual(record["phase"], "candidate_comparison")
 
+    def test_receipt_requirement_preserves_guest_and_reference_failures(self):
+        self.native.write_text(f"""#!{sys.executable}
+import pathlib, sys
+if sys.argv[1] == '--version':
+    print('no receipt adapter')
+elif sys.argv[1] == 'init':
+    pathlib.Path('.franken-node/state/execution-receipts').mkdir(parents=True)
+else:
+    print(0 if sys.argv[2] == './wrong.js' else 42)
+""")
+        bad_contract = case("bad-contract")
+        bad_contract["expected"]["stdout"] = "0\n"
+        manifest = self.root / "projects.json"
+        manifest.write_bytes(runner.encoded(corpus(case(), case("wrong", "wrong.js"), bad_contract)))
+        artifacts = self.root / "checked"
+        with patch("sys.stdout"):
+            status = runner.main(["--corpus", str(manifest), "--bin", str(self.native), "--node", str(self.node),
+                                  "--require-native-receipt", "--artifacts-dir", str(artifacts)])
+        self.assertEqual(status, 1)
+        report = json.loads((artifacts / "report.json").read_bytes())
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertTrue(report["native_receipt_required"])
+        rows = [json.loads(line) for line in (artifacts / "observations.jsonl").read_bytes().splitlines()]
+        self.assertEqual([(r["verdict"], r["phase"]) for r in rows], [
+            ("ERROR", "candidate_observation"), ("FAIL", "candidate_comparison"),
+            ("REFERENCE_FAILED", "reference_expectation")])
+        self.assertEqual(rows[0]["candidate"]["differences"], ["native_receipt"])
+        self.assertEqual(rows[1]["candidate"]["differences"], ["native_receipt", "stdout"])
+        for row in rows:
+            self.assertTrue(row["native_receipt_required"])
+            self.assertEqual(row["candidate"]["native_receipt"], {"status": "missing"})
+            self.assertNotIn("native_receipt", row["references"]["reference"])
+            self.assertNotIn("output_grant_receipt", row["candidate"])
+
+    def test_receipt_present_at_init_stops_before_execution(self):
+        self.native.write_text(f"""#!{sys.executable}
+import pathlib, sys
+if sys.argv[1] == '--version':
+    print('prepopulated receipt adapter')
+elif sys.argv[1] == 'init':
+    day = pathlib.Path('.franken-node/state/execution-receipts/2026-01-01')
+    day.mkdir(parents=True)
+    (day / '423307a6-96cf-8288-99bf-956b55cc9f2d.json').write_text('{{}}')
+else:
+    print(42)
+""")
+        result = self.run_cases(case(), require_native_receipt=True)["results"][0]
+        self.assertEqual(result["verdict"], "ERROR")
+        self.assertIn("empty receipt store", result["detail"])
+        self.assertNotIn("candidate", result)
+        self.assertFalse((self.root / "artifacts/answer/candidate/execution").exists())
+
+    def test_receipt_consistency_checks_invocation_not_just_a_valid_checksum(self):
+        # A synthetic v1 core isolates the reader's checks. The installer suite
+        # separately checks actual CLI receipts and digests for every profile.
+        identity = "423307a6-96cf-8288-99bf-956b55cc9f2d"
+        core = dict(receipt_id=identity, schema_version="franken-node/run-execution-receipt/v1",
+                    profile="balanced", policy_mode="balanced", runtime_used="franken_engine",
+                    app_path="./main.js", exit_code=0, start_time_utc="2026-01-01T23:59:59.999999999Z",
+                    end_time_utc="2026-01-02T00:00:00.000000001+00:00")
+        midnight = 1767312000 * 10**9
+        window = (midnight - 1, midnight + 1)
+        receipt = self.root / ".franken-node/state/execution-receipts/2026-01-02" / (identity + ".json")
+        receipt.parent.mkdir(parents=True)
+
+        def observe(**changes):
+            doc = {**core, **changes}
+            payload = json.dumps(doc, separators=(",", ":")).encode()
+            doc["receipt_hash"] = "sha256:" + hashlib.sha256(b"run_execution_receipt_v1:" + payload).hexdigest()
+            receipt.write_text(json.dumps(doc, indent=2))
+            return runner.observe_native_receipt(self.root, "./main.js", "balanced", 0, [], [], window)
+
+        matched = observe()
+        self.assertEqual(matched, {"status": "matched",
+                                   "sha256": "sha256:" + hashlib.sha256(receipt.read_bytes()).hexdigest()})
+        for change in (dict(runtime_used="node"), dict(app_path="./other.js"), dict(profile="strict"),
+                       dict(policy_mode="strict"), dict(receipt_id="wrong"), dict(exit_code=False),
+                       dict(start_time_utc="2026-01-01T23:59:59.999999998Z"),
+                       dict(end_time_utc="2026-01-02T00:00:00.000000002Z"),
+                       dict(end_time_utc=core["start_time_utc"]),
+                       dict(start_time_utc=core["end_time_utc"], end_time_utc="2026-01-02T00:00:00Z"),
+                       dict(filesystem_write_policy={"granted": True, "roots": ["out"]})):
+            with self.subTest(change=change):
+                self.assertEqual(observe(**change)["status"], "mismatch")
+        for stamp in ("2026-01-02T00:00:00", "2026-02-31T00:00:00Z", None, 123):
+            self.assertEqual(observe(end_time_utc=stamp)["status"], "invalid")
+        for field in ("execution_failure", "interruption_evidence"):
+            failed = observe(**{field: "guest details"})
+            self.assertTrue(failed["execution_failed"])
+            self.assertNotIn("guest details", json.dumps(failed))
+        observe()
+        receipt.write_bytes(receipt.read_bytes().replace(b"balanced", b"strict"))
+        self.assertEqual(runner.observe_native_receipt(self.root, "./main.js", "strict", 0, [], [],
+                                                       window)["status"], "invalid")
+
+    def test_receipt_search_is_bounded_to_physical_entry_ancestors(self):
+        relative = Path(".franken-node/state/execution-receipts")
+        filename = "2026-01-01/423307a6-96cf-8288-99bf-956b55cc9f2d.json"
+        (self.root / relative).mkdir(parents=True)
+        store = self.root / "packages/tool" / relative
+        receipt = store / filename
+        receipt.parent.mkdir(parents=True)
+        receipt.write_bytes(b"nested")
+        entry_dir = PurePosixPath("packages/tool/src")
+        (self.root / entry_dir).mkdir()
+        self.assertIsNone(runner.scoped_run_receipt(self.root, PurePosixPath("packages")))
+        self.assertEqual(runner.scoped_run_receipt(self.root, entry_dir)[2], b"nested")
+        with self.assertRaisesRegex(ValueError, "project-root"):
+            runner.scoped_run_receipt(self.root, entry_dir, root_only=True)
+        (self.root / "link").symlink_to("packages")
+        with self.assertRaises(OSError):
+            runner.scoped_run_receipt(self.root, PurePosixPath("link/tool"))
+        other = self.root / relative / filename
+        other.parent.mkdir()
+        other.write_bytes(b"root")
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            runner.scoped_run_receipt(self.root, entry_dir)
+
     @unittest.skipUnless(os.name == "posix", "Unix output admission")
     def test_output_config_does_not_follow_links_or_modify_shared_files(self):
         private = self.root / "franken_node.toml"
@@ -1532,7 +1651,7 @@ else:
         artifacts = self.root / "authorized"
         report = runner.run_corpus(corpus(project), binary, self.node, artifacts,
                                    stage_output_dirs=staged, grant_output_roots=staged,
-                                   policy="all", wall_time_ms=10000)
+                                   policy="all", require_native_receipt=True, wall_time_ms=10000)
         self.assertEqual(report["staged_output_dirs_sha256"], control["staged_output_dirs_sha256"])
         self.assertEqual(report["selection_sha256"], control["selection_sha256"])
         self.assertEqual(report["output_roots"], {"answer": ["out"]})
@@ -1552,6 +1671,7 @@ else:
             self.assertEqual(row["requested_output_count"], 0)
             self.assertEqual(row["output_grants_sha256"], report["output_grants_sha256"])
             self.assertEqual(row["candidate"]["output_grant_receipt"]["status"], "matched")
+            self.assertEqual(row["candidate"]["native_receipt"], row["candidate"]["output_grant_receipt"])
 
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN,
                          "set FRANKEN_NODE_BIN for real Unix output admission")
@@ -1589,10 +1709,11 @@ else:
                     raw = receipt.read_bytes()
                     self.assertEqual(record["candidate"]["output_grant_receipt"]["sha256"],
                                      "sha256:" + hashlib.sha256(raw).hexdigest())
+                    window = (0, time.time_ns())
                     for entry, policy, code, names in [
                             ("./other.js", "balanced", 0, paths), ("./main.js", "strict", 0, paths),
                             ("./main.js", "balanced", 7, paths), ("./main.js", "balanced", 0, ["other.txt"])]:
-                        observed = runner.observe_output_grant(project_root, entry, policy, code, names, [])
+                        observed = runner.observe_native_receipt(project_root, entry, policy, code, names, [], window)
                         self.assertEqual(observed["status"], "mismatch")
                     for kind in ("tamper", "symlink", "ambiguous", "duplicate-key"):
                         copy = self.root / kind
@@ -1609,7 +1730,7 @@ else:
                             dest.with_name("another.json").write_bytes(raw)
                         else:
                             dest.write_bytes(b'{"profile":"balanced",' + raw[1:])
-                        observed = runner.observe_output_grant(copy, "./main.js", "balanced", 0, paths, [])
+                        observed = runner.observe_native_receipt(copy, "./main.js", "balanced", 0, paths, [], window)
                         self.assertEqual(observed["status"], "invalid", kind)
                 else:
                     self.assertEqual(report["verdict"], "FAIL")

@@ -277,9 +277,10 @@ def test_native_installed_package_matches_node_across_policies(tmp_path, entry):
     captured = runner.capture_project(project, request, include_installed=True)
     report = runner.run_corpus(
         captured, runner.executable(os.environ["FRANKEN_NODE_BIN"]), runner.executable("node"),
-        tmp_path / "comparison", installed_project=(project, cache), policy="all",
+        tmp_path / "comparison", installed_project=(project, cache), policy="all", require_native_receipt=True,
     )
     assert report["installed_dependencies"]["tree_sha256"] == installed["tree_sha256"]
+    assert report["native_receipt_required"] is True
     assert len(report["results"]) == 1, report["provenance_errors"]
     result = report["results"][0]
     assert set(result["profiles"]) == {"strict", "balanced", "legacy-risky"}
@@ -291,6 +292,19 @@ def test_native_installed_package_matches_node_across_policies(tmp_path, entry):
         assert runner.read_manifest(execution / "watchdog.json")["runtime_exit_code"] == 0, (role, stderr)
         assert stderr == b"", role
         assert (execution / "stdout.log").read_bytes() == expected, role
+    records = [json.loads(line) for line in (tmp_path / "comparison/observations.jsonl").read_bytes().splitlines()]
+    assert [row["policy"] for row in records] == list(runner.POLICIES)
+    for row in records:
+        policy = row["policy"]
+        root = tmp_path / "comparison/installed-project" / policy / "candidate/project"
+        receipt, = (root / ".franken-node/state/execution-receipts").glob("*/*.json")
+        raw = receipt.read_bytes()
+        doc = json.loads(raw)
+        assert doc["app_path"] == "./" + entry
+        assert doc["runtime_used"] == "franken_engine" and doc["profile"] == doc["policy_mode"] == policy
+        observed = {"status": "matched", "sha256": "sha256:" + hashlib.sha256(raw).hexdigest()}
+        assert row["native_receipt_required"] is True
+        assert row["candidate"]["native_receipt"] == result["profiles"][policy]["candidate"]["native_receipt"] == observed
     assert report["verdict"] == "PASS", report["results"]
 
 
