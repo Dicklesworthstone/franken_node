@@ -665,6 +665,33 @@ def test_native_installed_offline_scan_preserves_graph_and_strict_refusal(tmp_pa
     assert graph["input_hash"] == review["input_hash"] and graph["execution_performed"] is False
     selected = "main.mjs" if entry == "main.mjs" else "main.cjs"
     assert "node_modules/@fixture/dual/" + selected in {m["id"]["path"] for m in graph["modules"]}
+    # Equal stdout can hide a different installation route. Ask Node for the
+    # complete fixture import set independently, including the private leaf.
+    resolve = """
+        import {createRequire} from 'node:module';
+        import {relative, resolve} from 'node:path';
+        import {fileURLToPath} from 'node:url';
+        const entry = process.argv[1];
+        const local = file => relative(process.cwd(), file);
+        const edges = [];
+        function visit(file, names) {
+            const loader = createRequire(resolve(file));
+            for (const name of names) edges.push([file, name, local(loader.resolve(name))]);
+        }
+        if (entry === 'main.mjs') {
+            edges.push([entry, '@fixture/dual', local(fileURLToPath(import.meta.resolve('@fixture/dual')))]);
+        } else {
+            visit(entry, ['@fixture/dual', 'leaf', 'extra']);
+            visit(edges[0][2], ['leaf', 'peer']);
+        }
+        console.log(JSON.stringify(edges));
+    """
+    node = runner.supervise([str(runner.executable("node")), "--no-global-search-paths",
+                             "--input-type=module", "--eval", resolve, entry],
+                            tmp_path / "node-resolution", cwd=project, wall_time_ms=10000)
+    assert node["outcome"] == "completed" and node["output_complete"], Path(node["stderr_path"]).read_text()
+    routes = [[edge["importer"]["path"], edge["specifier"], edge["target"]["path"]] for edge in graph["edges"]]
+    assert sorted(routes) == sorted(runner.read_manifest(Path(node["stdout_path"])))
     records = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
     assert [row["policy"] for row in records] == list(runner.POLICIES)
     for row in records:
