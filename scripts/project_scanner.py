@@ -361,7 +361,7 @@ def compute_readiness(risk_dist: dict) -> str:
     return "ready"
 
 
-def _verified_dependencies(project_dir, cache, *, omit_dev):
+def _verified_dependencies(project_dir, cache, *, omit_dev, no_bin_links):
     """Join the scanner's independent lock inventory to the on-disk byte check."""
     deadline = time.monotonic() + 120
 
@@ -372,7 +372,8 @@ def _verified_dependencies(project_dir, cache, *, omit_dev):
     try:
         before = locked.capture(project_dir)
         dependencies = scan_dependencies(project_dir)
-        observed = locked.install(project_dir, cache, [], checkpoint, verify_only=True, omit_dev=omit_dev)
+        observed = locked.install(project_dir, cache, [], checkpoint, verify_only=True, omit_dev=omit_dev,
+                                  no_bin_links=no_bin_links)
     except locked.Refusal as error:
         raise InventoryError(f"{error.code}: {error}") from error
     placements = [dep for dep in dependencies
@@ -385,20 +386,17 @@ def _verified_dependencies(project_dir, cache, *, omit_dev):
             or hashlib.sha256(before[1]).hexdigest() != observed["manifest_sha256"]
             or hashlib.sha256(before[2]).hexdigest() != observed["lock_sha256"]):
         raise InventoryError("installed package inventory disagrees with captured lock")
-    return dependencies, {
-        "status": "verified", "scope": "locked_archive_bytes_and_placements",
-        "package_count": len(actual),
-        **({"omit_dev": True, "omitted_dev_count": len(omitted)} if omit_dev else {}),
-        **{k: observed[k] for k in ("lock", "lockfile_version", "manifest_sha256", "lock_sha256",
-                                    "tree_sha256", "file_count")},
-    }
+    return dependencies, locked.verification_summary(observed, scope="locked_archive_bytes_and_placements")
 
 
 def scan_project(project_dir: Path, *, franken_node: Path | None = None,
-                 verify_installed_cache: Path | None = None, omit_dev: bool = False) -> dict:
+                 verify_installed_cache: Path | None = None, omit_dev: bool = False,
+                 no_bin_links: bool = False) -> dict:
     """Full project scan producing a report."""
     if omit_dev and verify_installed_cache is None:
         raise InventoryError("--omit-dev requires --verify-installed-cache")
+    if no_bin_links and verify_installed_cache is None:
+        raise InventoryError("--no-bin-links requires --verify-installed-cache")
     project_dir = Path(project_dir)
     registry = load_registry() if franken_node is None else None
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -410,7 +408,8 @@ def scan_project(project_dir: Path, *, franken_node: Path | None = None,
     if verify_installed_cache is None:
         dependencies = scan_dependencies(project_dir)
     else:
-        dependencies, installed = _verified_dependencies(project_dir, verify_installed_cache, omit_dev=omit_dev)
+        dependencies, installed = _verified_dependencies(project_dir, verify_installed_cache,
+                                                          omit_dev=omit_dev, no_bin_links=no_bin_links)
 
     # Compute risk distribution
     risk_dist = {"low": 0, "medium": 0, "high": 0, "critical": 0}
@@ -536,11 +535,14 @@ def main():
                         help="Require installed npm v2 or v3 packages to match offline SHA-512 archives")
     parser.add_argument("--omit-dev", action="store_true",
                         help="Verify an installation made with --omit-dev and retain all lockfile risk findings")
+    parser.add_argument("--no-bin-links", action="store_true",
+                        help="Verify a library-only installation made with --no-bin-links")
     args = parser.parse_args()
     project_dir = args.project_dir
     try:
         report = scan_project(project_dir, franken_node=args.franken_node,
-                              verify_installed_cache=args.verify_installed_cache, omit_dev=args.omit_dev)
+                              verify_installed_cache=args.verify_installed_cache, omit_dev=args.omit_dev,
+                              no_bin_links=args.no_bin_links)
     except (InventoryError, OSError) as error:
         if json_output:
             print(json.dumps({"project": str(project_dir), "status": "error", "error": str(error)}))
@@ -561,6 +563,9 @@ def main():
             if args.omit_dev:
                 count = checked["omitted_dev_count"]
                 print(f"Omitted {count} development-only placement{'s' if count != 1 else ''} from the installed tree")
+            if args.no_bin_links:
+                count = checked["omitted_bin_link_count"]
+                print(f"Verified library-only tree without bin links ({count} command{'s' if count != 1 else ''})")
         print(f"Unresolved sites: {s['unresolved_sites']}")
         print(f"APIs detected: {s['total_apis_detected']}")
         print(f"Risk: low={s['risk_distribution']['low']} medium={s['risk_distribution']['medium']} "

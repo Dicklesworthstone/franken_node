@@ -320,7 +320,25 @@ def check_v2_projection(lock, locations, requests, checkpoint):
     require(not remaining, "lock_conflict", f"missing npm v2 dependencies at {sorted(remaining)[:3]}")
 
 
-def plan(inputs, checkpoint, *, omit_dev=False):
+def bin_commands(record, name, where):
+    """Compare explicit package-relative targets without creating any command links."""
+    directories = record.get("directories", {})
+    require(not (isinstance(directories, dict) and "bin" in directories),
+            "unsupported_metadata", f"{where} uses directories.bin")
+    commands = record.get("bin", {})
+    if isinstance(commands, str):
+        # npm uses the unscoped package name, even for an aliased placement.
+        commands = {name.rsplit("/", 1)[-1]: commands}
+    require(isinstance(commands, dict), "invalid_metadata", f"invalid bin declaration at {where}")
+    result = {}
+    for command, path in commands.items():
+        require(re.fullmatch(r"[a-zA-Z0-9_~][a-zA-Z0-9._~-]{0,254}", command)
+                and isinstance(path, str), "invalid_metadata", f"invalid bin entry at {where}")
+        result[command] = inventory._path(path.removeprefix("./"))
+    return result
+
+
+def plan(inputs, checkpoint, *, omit_dev=False, no_bin_links=False):
     filename, manifest_raw, lock_raw = inputs
     manifest = inventory.parse_metadata_object(manifest_raw, "package.json")
     lock = inventory.parse_metadata_object(lock_raw, filename)
@@ -367,10 +385,19 @@ def plan(inputs, checkpoint, *, omit_dev=False):
         omitted = sorted(locations.keys() - runtime)
         locations = {path: package for path, package in locations.items() if path in runtime}
         routes = [route for route in routes if route["from"] in runtime and route["section"] != "devDependencies"]
-    # Only materialized packages need bin links. Check the archive separately
-    # below because a lock can omit bin metadata.
-    for path in locations:
-        require(not packages[path].get("bin"), "unsupported_metadata", f"{path} requires bin links")
+    # Commands on omitted development packages have no effect on the tree.
+    # Reconcile the remaining declarations with the archives in assemble().
+    command_count = 0
+    for path, target in locations.items():
+        if no_bin_links:
+            commands = bin_commands(packages[path], target["name"], path)
+            command_count += len(commands)
+            require(command_count <= MAX_FILES, "limit", "bin declaration budget exceeded")
+            if commands:
+                target["bin"] = commands
+        else:
+            require(not packages[path].get("bin"), "unsupported_metadata",
+                    f"{path} requires bin links (use --no-bin-links for a library-only installation)")
     return locations, lock, routes, omitted
 
 
@@ -488,7 +515,7 @@ def read_npm_archive(root, digest, limit, location):
         raise
 
 
-def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None):
+def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None, no_bin_links=False):
     expected = {value["sha512"] for value in locations.values()}
     supplied = {}
     remaining = MAX_INPUT
@@ -535,10 +562,17 @@ def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None
         require(metadata is not None and len(metadata) <= inventory.MAX_MANIFEST_BYTES,
                 "invalid_archive", f"{path} lacks bounded package.json")
         manifest = inventory.parse_metadata_object(metadata, path)
-        require(not manifest.get("bin"), "unsupported_metadata", f"{path} requires bin links")
+        if not no_bin_links:
+            require(not manifest.get("bin"), "unsupported_metadata", f"{path} requires bin links")
         require(manifest.get("name") == target["name"] and manifest.get("version") == target["version"]
                 and declarations(manifest, path) == declarations(packages[path], path),
                 "archive_drift", f"identity or dependency declarations differ from lock at {path}")
+        if no_bin_links:
+            commands = bin_commands(manifest, target["name"], path)
+            require(commands == target.get("bin", {}), "archive_drift",
+                    f"bin declarations differ from lock at {path}")
+            require(all(command_path in files for command_path in commands.values()),
+                    "invalid_archive", f"missing bin target at {path}")
         for name, data in files.items():
             full = path.removeprefix("node_modules/") + "/" + name
             installed -= len(data)
@@ -572,7 +606,7 @@ def tree_digest(tree):
     return digest.hexdigest()
 
 
-def verify_tree(root, tree, directories, checkpoint):
+def verify_tree(root, tree, directories, checkpoint, *, require_nonexecutable=False):
     """Require the exact tree on repeat, including absence of extra files and links."""
     remaining = set(tree) | directories
 
@@ -591,6 +625,7 @@ def verify_tree(root, tree, directories, checkpoint):
                     else:
                         item = entry.stat(follow_symlinks=False)
                         require(stat.S_ISREG(item.st_mode) and item.st_nlink == 1
+                                and not (require_nonexecutable and item.st_mode & 0o111)
                                 and item.st_size == len(tree[name])
                                 and read_file(Path(entry.name), item.st_size, dir_fd=fd) == tree[name],
                                 "tree_conflict", f"installed file differs at {name}")
@@ -636,7 +671,8 @@ def store_archives(cache, supplied, checkpoint):
     return imported, npm_imported
 
 
-def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cache=None, omit_dev=False):
+def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cache=None, omit_dev=False,
+            no_bin_links=False):
     require(os.name == "posix" and hasattr(os, "O_NOFOLLOW"), "unsupported_host",
             "requires a POSIX host with no-follow file opens")
     require(not project.is_symlink() and not cache.is_symlink(), "invalid_layout",
@@ -656,19 +692,20 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
                     "invalid_layout", "keep the npm cache separate from the project and installer cache")
     with locked_directory(project):
         inputs = capture(project)
-        locations, lock, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev)
+        locations, lock, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev,
+                                               no_bin_links=no_bin_links)
         if (archives or npm_cache is not None) and locations:
             cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         require(not locations or cache.is_dir(), "cache_miss", "offline cache directory missing")
         # A dependency-free lock needs no cache, even on a read-only verification.
         with locked_directory(cache) if locations else nullcontext():
             tree, directories, supplied = assemble(locations, lock["packages"], cache, archives, checkpoint,
-                                                   npm_cache=npm_cache)
+                                                   npm_cache=npm_cache, no_bin_links=no_bin_links)
             destination = project / "node_modules"
             present = os.path.lexists(destination)
             require(present or not verify_only, "missing_tree", "node_modules is absent")
             if present:
-                verify_tree(destination, tree, directories, checkpoint)
+                verify_tree(destination, tree, directories, checkpoint, require_nonexecutable=no_bin_links)
             imported, npm_imported = store_archives(cache, supplied, checkpoint)
             report = {
                 "lock": inputs[0], "lockfile_version": lock["lockfileVersion"],
@@ -681,6 +718,9 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
             }
             if omit_dev:
                 report["omitted_dev"] = omitted
+            if no_bin_links:
+                report["no_bin_links"] = True
+                report["omitted_bin_link_count"] = sum(len(pkg.get("bin", {})) for pkg in locations.values())
             if not present:
                 checkpoint()
                 stage_parent = cache if locations and cache.stat().st_dev == project.stat().st_dev else project
@@ -692,13 +732,25 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
                     checkpoint()
                     with (stage / name).open("xb") as stream:
                         stream.write(data)
-                verify_tree(stage, tree, directories, checkpoint)
+                verify_tree(stage, tree, directories, checkpoint, require_nonexecutable=no_bin_links)
             require(capture(project) == inputs, "input_changed", "project changed before publication")
             checkpoint()
             if not present:
                 require(not os.path.lexists(destination), "tree_conflict", "node_modules appeared")
                 os.rename(stage, destination)
             return report
+
+
+def verification_summary(report, *, scope):
+    """Keep verified selection and byte identities without exporting dependency paths."""
+    summary = {"status": "verified", "scope": scope, "package_count": len(report["packages"]),
+               **{key: report[key] for key in ("lock", "lockfile_version", "manifest_sha256",
+                                              "lock_sha256", "tree_sha256", "file_count")}}
+    if "omitted_dev" in report:
+        summary.update(omit_dev=True, omitted_dev_count=len(report["omitted_dev"]))
+    if report.get("no_bin_links"):
+        summary.update(no_bin_links=True, omitted_bin_link_count=report["omitted_bin_link_count"])
+    return summary
 
 
 def main():
@@ -713,6 +765,8 @@ def main():
     parser.add_argument("--verify-only", action="store_true", help="require an exact existing tree and cache")
     parser.add_argument("--omit-dev", action="store_true",
                         help="install or verify only placements reachable without root devDependencies")
+    parser.add_argument("--no-bin-links", action="store_true",
+                        help="verify declared command files as ordinary library data without creating .bin links")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     stopped = False
@@ -733,7 +787,8 @@ def main():
         require(math.isfinite(args.timeout) and args.timeout >= 0, "invalid_deadline",
                 "timeout must be finite and nonnegative")
         report.update(install(args.project, args.cache, args.archive, checkpoint,
-                              verify_only=args.verify_only, npm_cache=args.npm_cache, omit_dev=args.omit_dev))
+                              verify_only=args.verify_only, npm_cache=args.npm_cache, omit_dev=args.omit_dev,
+                              no_bin_links=args.no_bin_links))
         report["ok"] = True
     except Refusal as exc:
         report.update(code=exc.code, error=str(exc))
@@ -752,6 +807,9 @@ def main():
         if args.omit_dev:
             count = len(report["omitted_dev"])
             print(f"Omitted {count} development-only placement{'s' if count != 1 else ''}")
+        if args.no_bin_links:
+            count = report["omitted_bin_link_count"]
+            print(f"Library-only installation without bin links ({count} command{'s' if count != 1 else ''})")
     else:
         print(f"{report['code']} — {report['error']}", file=sys.stderr)
     return 0 if report["ok"] else 1

@@ -1445,6 +1445,29 @@ else:
                 self.assertNotIn("candidate", row)
                 self.assertFalse((artifacts / "answer/candidate/project/entered").exists())
 
+    def test_candidate_initialization_cannot_make_a_captured_command_executable(self):
+        project = case()
+        project["files"].update({"package.json": "{}", "package-lock.json": '{"lockfileVersion":3}',
+                                 "node_modules/example/bin/tool.js": "console.log(42)"})
+        project["node_modules_sha256"] = runner.locked.tree_digest(runner.captured_modules(project["files"]))
+        # A harness adapter changes only mode bits, leaving the content digest intact.
+        self.native.write_text(f"#!{sys.executable}\n" + """
+from pathlib import Path
+import sys
+if sys.argv[1] == "--version":
+    print("test adapter")
+elif sys.argv[1] == "init":
+    Path("node_modules/example/bin/tool.js").chmod(0o700)
+else:
+    Path("entered").touch()
+""")
+        report = self.run_cases(project)
+        row, = report["results"]
+        self.assertEqual(row["verdict"], "ERROR")
+        self.assertIn("changed installed dependencies", row["detail"])
+        self.assertNotIn("candidate", row)
+        self.assertFalse((self.root / "artifacts/answer/candidate/project/entered").exists())
+
     def test_project_capture_executes_installed_package_and_replays_without_source(self):
         package = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("npm-packages.corpus.json"))["cases"][0]
         project = self.root / "application"

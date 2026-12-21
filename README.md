@@ -4912,11 +4912,12 @@ paths and Bun's automatic package installation. The app can still run arbitrary
 code and access the network.
 
 `report.json` and `observations.jsonl` record the fresh check under
-`installed_dependencies`. If you installed with `--omit-dev`, also pass it
-alongside `--verify-installed-cache`. The report records `omit_dev` and
-`omitted_dev_count` for that check. Check the runtime verdict separately.
-For a replay use `--corpus` and `--expect-corpus-sha256` without either
-`--verify-installed-cache` or `--omit-dev`.
+`installed_dependencies`. Repeat the installer's `--omit-dev` and
+`--no-bin-links` selections alongside `--verify-installed-cache`. The report
+records `omit_dev` and `omitted_dev_count` for a runtime-only tree, and
+`no_bin_links` and `omitted_bin_link_count` for a library-only installation.
+Check the runtime verdict separately. For a replay use `--corpus` and
+`--expect-corpus-sha256` without the cache or installation options.
 The retained corpus preserves the package tree digest, including an empty
 installation. Replays check those frozen inputs without claiming a fresh
 observation of the original project or cache.
@@ -6800,6 +6801,30 @@ used exclusively by omitted packages and makes no claim about their bytes.
 The scanner still reports risks for the entire lock. Changing the selection
 never prunes or expands an existing tree in place.
 
+Some libraries also publish command-line tools. If your application imports
+the library and does not need the commands on its search path, use
+`--no-bin-links`. Repeat it when verifying the installation. You can combine
+it with `--omit-dev`.
+
+```bash
+cache="$HOME/.cache/franken-packages"
+python3 scripts/install_locked_packages.py ./app --cache "$cache" --npm-cache "$HOME/.npm" --no-bin-links --json
+python3 scripts/install_locked_packages.py ./app --cache "$cache" --no-bin-links --verify-only --json
+python3 scripts/project_scanner.py ./app --verify-installed-cache "$cache" --no-bin-links --json
+```
+
+By default a selected dependency with a `bin` declaration stops installation.
+With `--no-bin-links`, its lock entry and archive must agree on each command
+name and target. A string declaration uses the unscoped package name, even
+when the application imports it through an alias. The installer accepts a
+leading `./` on a package-relative path and requires the target to be an
+ordinary file in that archive. It refuses implicit `directories.bin` mappings.
+It preserves the file bytes, creates no `.bin` links and checks that no
+installed file has executable permission. This does not prevent an interpreter
+from loading a script by path. The installer reports the command map under
+each affected package's `bin` field. `omitted_bin_link_count` counts commands
+per installed placement, including multiple names for one file.
+
 - Use one `package-lock.json` or `npm-shrinkwrap.json` with
   `lockfileVersion` 2 or 3 and a root entry in `packages`. The installer
   reports the version in `lockfile_version` and uses `packages` to locate
@@ -6827,8 +6852,8 @@ never prunes or expands an existing tree in place.
 - Overrides, workspace links, bundled dependencies, platform filters,
   native addons and lifecycle work require separate handling. These
   declarations are checked across the lock even with `--omit-dev`. A tool
-  excluded from the installation can declare a `bin` command. Packages
-  selected for installation cannot require bin links.
+  excluded from the installation can declare a `bin` command without
+  requiring `--no-bin-links`.
 - Supply ordinary tar files and directories under `package/`. Links, special
   entries, extended headers and embedded `node_modules` are refused. Limits
   include 2,000 placements, 50,000 files, 16 MiB per compressed archive,

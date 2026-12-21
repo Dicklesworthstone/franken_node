@@ -16,8 +16,8 @@ installed packages from a local project. The saved corpus.json can be replayed
 without access to the original project.
 For a locked npm installation, add --verify-installed-cache DIR to include the
 root manifest, lock and entire node_modules tree. Match the installer's
---omit-dev choice when verifying the cache. The selected application and
-its packages must be trusted for execution, even after byte verification.
+--omit-dev and --no-bin-links choices when verifying the cache. The selected
+application and its packages must be trusted even after byte verification.
 Use --scan-installed to run init --scan offline in each fresh native project
 with a captured npm installation. This does not refresh revocation data.
 Use --require-native-receipt on capture and replay to check the native run
@@ -468,7 +468,8 @@ def capture_project(directory: Path, contract_path: Path, *,
 
 
 def verify_installed_capture(case: dict, directory: Path, cache: Path,
-                             cancellation: Cancellation, *, omit_dev: bool = False) -> dict:
+                             cancellation: Cancellation, *, omit_dev: bool = False,
+                             no_bin_links: bool = False) -> dict:
     """Bind the frozen bytes to a fresh read-only check, before any runtime probe."""
     deadline = time.monotonic() + 120
 
@@ -478,7 +479,8 @@ def verify_installed_capture(case: dict, directory: Path, cache: Path,
 
     files = case["files"]
     check_application_search_paths(directory, files)
-    checked = locked.install(directory, cache, [], checkpoint, verify_only=True, omit_dev=omit_dev)
+    checked = locked.install(directory, cache, [], checkpoint, verify_only=True, omit_dev=omit_dev,
+                             no_bin_links=no_bin_links)
     if set(files).intersection(locked.LOCK_NAMES) != {checked["lock"]}:
         raise ValueError("captured lock differs from the verified installation")
     for name, key in (("package.json", "manifest_sha256"), (checked["lock"], "lock_sha256")):
@@ -487,14 +489,7 @@ def verify_installed_capture(case: dict, directory: Path, cache: Path,
     if (case.get("package_links") or case.get("node_modules_sha256") != checked["tree_sha256"]
             or locked.tree_digest(captured_modules(files)) != checked["tree_sha256"]):
         raise ValueError("captured node_modules differs from the verified installation")
-    return {
-        "status": "verified",
-        "scope": "captured_npm_manifest_lock_and_installed_files",
-        "package_count": len(checked["packages"]),
-        **({"omit_dev": True, "omitted_dev_count": len(checked["omitted_dev"])} if omit_dev else {}),
-        **{key: checked[key] for key in ("lock", "lockfile_version", "manifest_sha256", "lock_sha256",
-                                        "tree_sha256", "file_count")},
-    }
+    return locked.verification_summary(checked, scope="captured_npm_manifest_lock_and_installed_files")
 
 
 def executable(name: str) -> Path:
@@ -1560,7 +1555,10 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         try:
             check_staging_ancestors(workspace)
             check_application_search_paths(workspace, case["files"])
-            locked.verify_tree(workspace / "node_modules", tree, directories, checkpoint)
+            # stage() recreates only data files. Initialization may not turn
+            # any of them into an executable, including on a corpus replay.
+            locked.verify_tree(workspace / "node_modules", tree, directories, checkpoint,
+                               require_nonexecutable=True)
         except (locked.Refusal, OSError, ValueError) as error:
             result["detail"] = f"candidate initialization changed installed dependencies: {error}"
             return result
@@ -1971,7 +1969,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                wall_time_ms: int = 10000, max_output_bytes: int = 1024 * 1024,
                cancellation: Cancellation | None = None,
                installed_project: tuple[Path, Path] | None = None,
-               omit_dev: bool = False,
+               omit_dev: bool = False, no_bin_links: bool = False,
                expected_corpus_sha256: str | None = None,
                expected_selection_sha256: str | None = None,
                expected_output_grants_sha256: str | None = None,
@@ -2012,11 +2010,14 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     installation = None
     if omit_dev and installed_project is None:
         raise ValueError("--omit-dev requires --verify-installed-cache")
+    if no_bin_links and installed_project is None:
+        raise ValueError("--no-bin-links requires --verify-installed-cache")
     if installed_project is not None:
         if len(corpus["cases"]) != 1:
             raise ValueError("installed dependency verification requires one captured project")
         project, cache = installed_project
-        installation = verify_installed_capture(cases[0], project, cache, cancellation, omit_dev=omit_dev)
+        installation = verify_installed_capture(cases[0], project, cache, cancellation, omit_dev=omit_dev,
+                                                no_bin_links=no_bin_links)
     scope = output_scope(cases, grant_outputs, stage_output_dirs, grant_output_roots,
                          expected_output_grants_sha256, expected_staged_output_dirs_sha256)
     compare_filesystem = compare_filesystem or bool(scope)
@@ -2203,6 +2204,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="include the full installed npm tree and verify its bytes against this offline cache before execution")
     parser.add_argument("--omit-dev", action="store_true",
                         help="verify the complete tree produced by the installer's --omit-dev mode")
+    parser.add_argument("--no-bin-links", action="store_true",
+                        help="verify a library-only tree produced by the installer's --no-bin-links mode")
     parser.add_argument("--scan-installed", action="store_true",
                         help="run offline init --scan for each native policy on captured npm installations")
     parser.add_argument("--bin", default=os.environ.get(
@@ -2258,6 +2261,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("--project-dir and --project-contract must be supplied together")
         if args.omit_dev and args.verify_installed_cache is None:
             raise ValueError("--omit-dev requires --verify-installed-cache")
+        if args.no_bin_links and args.verify_installed_cache is None:
+            raise ValueError("--no-bin-links requires --verify-installed-cache")
         installed_project = None
         if args.verify_installed_cache is not None:
             if args.project_dir is None:
@@ -2285,7 +2290,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
                 grant_output_roots=args.grant_output_root,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
-                installed_project=installed_project, omit_dev=args.omit_dev,
+                installed_project=installed_project, omit_dev=args.omit_dev, no_bin_links=args.no_bin_links,
                 expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
                 expected_selection_sha256=args.expect_selection_sha256,
                 expected_output_grants_sha256=args.expect_output_grants_sha256,

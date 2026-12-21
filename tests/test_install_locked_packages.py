@@ -410,6 +410,186 @@ def project_request(tmp_path, entry="main.js", sources=None):
     return path
 
 
+def command_fixture(base, *, version=3, lock_bin="bin/run.js", manifest_bin="./bin/run.js",
+                    extra_manifest=None, additional_files=()):
+    """A scoped package imported through an alias, with an unused CLI."""
+    project, cache, archives = v2_fixture(base) if version == 2 else fixture(base, development=True)
+    lock = project / "package-lock.json"
+    doc = json.loads(lock.read_bytes())
+    packages = doc["packages"]
+    packages[""]["dependencies"]["print-alias"] = "npm:@fixture/printer@1"
+    manifest = {"name": "@fixture/printer", "version": "1.0.0", "bin": manifest_bin,
+                **(extra_manifest or {})}
+    raw = archive([("package.json", json.dumps(manifest)),
+                   ("index.js", "module.exports = (a, b, c) => [a, b, c].join(':');"),
+                   ("bin/run.js", "#!/usr/bin/env node\nthrow Error('unexpected command execution');\n"),
+                   *additional_files])
+    command = base / "printer.tgz"
+    command.write_bytes(raw)
+    archives.insert(5, command)
+    package = packages["node_modules/print-alias"] = {
+        "name": manifest["name"], "version": manifest["version"], "integrity": sri(raw)}
+    if lock_bin is not None:
+        package["bin"] = {"printer": lock_bin} if isinstance(lock_bin, str) else lock_bin
+    if version == 2:
+        doc["dependencies"]["print-alias"] = {"version": "npm:@fixture/printer@1.0.0", "integrity": sri(raw)}
+    (project / "print.cjs").write_text(
+        'const format = require("print-alias");\n'
+        'console.log(format(require("@fixture/dual"), require("leaf"), require("extra")));\n')
+    (project / "package.json").write_text(json.dumps(packages[""]))
+    lock.write_text(json.dumps(doc))
+    return project, cache, archives
+
+
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("omit_dev", [False, True])
+def test_no_bin_links_installs_a_real_library_preserving_command_bytes(tmp_path, version, omit_dev):
+    project, cache, archives = command_fixture(tmp_path, version=version)
+    options = ["--omit-dev"] if omit_dev else []
+    selected = archives[:6] if omit_dev else archives
+    invoke(project, cache, selected, *options, error="unsupported_metadata")
+    assert not cache.exists() and not (project / "node_modules").exists()
+    options.append("--no-bin-links")
+    result = invoke(project, cache, selected, *options)
+    assert result["no_bin_links"] is True and result["omitted_bin_link_count"] == 1
+    placed, = [pkg for pkg in result["packages"] if "bin" in pkg]
+    assert placed["name"] == "@fixture/printer" and placed["path"] == "node_modules/print-alias"
+    assert placed["bin"] == {"printer": "bin/run.js"}
+    assert ("omitted_dev" in result) == omit_dev
+    modules = project / "node_modules"
+    assert not list(modules.rglob(".bin")) and not any(p.is_symlink() for p in modules.rglob("*"))
+    command = modules / "print-alias/bin/run.js"
+    with tarfile.open(selected[5]) as source:
+        assert command.read_bytes() == source.extractfile("package/bin/run.js").read()
+    assert command.stat().st_mode & 0o111 == 0
+    run = subprocess.run(["node", "--no-global-search-paths", "print.cjs"], cwd=project, check=True,
+                         capture_output=True, timeout=10, env={"PATH": os.environ["PATH"]})
+    assert (run.stdout, run.stderr) == (b"require:inner:peer:outer:optional\n", b"")
+    verified = invoke(project, cache, (), *options, "--verify-only")
+    assert verified["outcome"] == "verified_existing" and verified["tree_sha256"] == result["tree_sha256"]
+    assert invoke(project, cache, (), *options)["cache_imports"] == 0
+    command.chmod(0o700)
+    invoke(project, cache, (), *options, "--verify-only", error="tree_conflict")
+    assert command.stat().st_mode & 0o100
+
+
+@pytest.mark.parametrize("changes,error", [
+    ({"lock_bin": None}, "archive_drift"),
+    ({"manifest_bin": {}}, "archive_drift"),
+    ({"lock_bin": "index.js"}, "archive_drift"),
+    ({"lock_bin": "absent", "manifest_bin": "./absent"}, "invalid_archive"),
+    ({"manifest_bin": ["bin/run.js"]}, "invalid_metadata"),
+    ({"lock_bin": {"../printer": "bin/run.js"}}, "invalid_metadata"),
+    ({"lock_bin": {"printer": False}}, "invalid_metadata"),
+    ({"lock_bin": "../run.js"}, "invalid_metadata"),
+    ({"manifest_bin": "/bin/run.js"}, "invalid_metadata"),
+    ({"manifest_bin": "bin\\run.js"}, "invalid_metadata"),
+    ({"extra_manifest": {"directories": {"bin": "bin"}}}, "unsupported_metadata"),
+    ({"extra_manifest": {"scripts": {"prepare": "exit 1"}}}, "lifecycle_denied"),
+    ({"additional_files": [("addon.node", "native")]}, "native_denied"),
+    ({"additional_files": [("linked", None)]}, "unsupported_member"),
+])
+def test_no_bin_links_refuses_drift_and_unsupported_packages_before_publication(tmp_path, changes, error):
+    project, cache, archives = command_fixture(tmp_path, **changes)
+    invoke(project, cache, archives, "--no-bin-links", error=error)
+    assert not (project / "node_modules").exists()
+    assert not cache.exists() or not list(cache.iterdir())
+
+
+def test_no_bin_links_cancellation_and_retry_do_not_publish_partial_commands(tmp_path):
+    project, cache, archives = command_fixture(tmp_path)
+
+    def interrupt():
+        if next(cache.glob(".franken-install-*/print-alias/bin/run.js"), None):
+            raise installer.Refusal("cancelled", "interrupt after writing command")
+
+    with pytest.raises(installer.Refusal, match="interrupt after writing command"):
+        installer.install(project, cache, archives, interrupt, no_bin_links=True)
+    assert not (project / "node_modules").exists()
+    assert invoke(project, cache, (), "--no-bin-links")["cache_imports"] == 0
+    (project / "node_modules/.bin").mkdir()
+    (project / "node_modules/.bin/printer").symlink_to("../print-alias/bin/run.js")
+    invoke(project, cache, (), "--verify-only", "--no-bin-links", error="tree_conflict")
+
+
+def test_no_bin_links_scanner_and_capture_require_fresh_selection_and_complete_bytes(tmp_path):
+    commands = {"print": "bin/run.js", "preview": "bin/run.js"}
+    project, cache, archives = command_fixture(tmp_path, version=2, lock_bin=commands, manifest_bin=commands)
+    selected = ["--omit-dev", "--no-bin-links"]
+    installed = invoke(project, cache, archives[:6], *selected)
+    assert installed["omitted_bin_link_count"] == 2
+    scanner = [sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project)]
+    verify = ["--verify-installed-cache", str(cache), *selected]
+    original = json.loads(subprocess.check_output([*scanner, "--json"], timeout=15))
+    result = json.loads(subprocess.check_output([*scanner, *verify, "--json"], timeout=15))
+    assert original["dependencies"] == result["dependencies"]
+    assert original["summary"] == result["summary"]
+    scan_text = subprocess.check_output([*scanner, *verify], text=True, timeout=15)
+    assert "Verified library-only tree without bin links (2 commands)" in scan_text
+    install_text = subprocess.check_output(
+        [sys.executable, str(installer.__file__), str(project), "--cache", str(cache), "--verify-only", *selected],
+        text=True, timeout=15)
+    assert "Library-only installation without bin links (2 commands)" in install_text
+    request = project_request(tmp_path, "print.cjs")
+    captured, = runner.capture_project(project, request, include_installed=True)["cases"]
+    checked = runner.verify_installed_capture(captured, project, cache, runner.Cancellation(),
+                                              omit_dev=True, no_bin_links=True)
+    for info in (result["installed_dependencies"], checked):
+        assert info["tree_sha256"] == installed["tree_sha256"]
+        assert info["omit_dev"] and info["omitted_dev_count"] == 2
+        assert info["no_bin_links"] and info["omitted_bin_link_count"] == 2
+        assert "bin/run.js" not in json.dumps(info)
+    output = tmp_path / "runs"
+    compare = [sys.executable, str(runner.__file__), "--project-dir", str(project), "--project-contract",
+               str(request), "--artifacts-dir", str(output), "--bin", sys.executable, "--node", "node"]
+
+    def refuse(options, reason):
+        for cmd in (scanner + ["--json"], compare):
+            rejected = subprocess.run([*cmd, *options], capture_output=True, timeout=15, text=True, check=False)
+            assert rejected.returncode == 2 and reason in rejected.stdout
+            assert not output.exists()
+
+    refuse(["--no-bin-links"], "--verify-installed-cache")
+    refuse(["--verify-installed-cache", str(cache), "--omit-dev"], "unsupported_metadata")
+    (project / "node_modules/print-alias/bin/run.js").write_bytes(b"changed")
+    refuse(verify, "tree_conflict")
+
+
+@pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for real npm execution")
+def test_native_installed_no_bin_links_pins_the_library_and_replays_without_cache_claim(tmp_path, capsys):
+    project, cache, archives = command_fixture(tmp_path)
+    report = invoke(project, cache, archives, "--no-bin-links")
+    request = project_request(tmp_path, "print.cjs")
+    dest = tmp_path / "verified"
+    binary = runner.executable(os.environ["FRANKEN_NODE_BIN"])
+    status = runner.main(["--project-dir", str(project), "--project-contract", str(request),
+                          "--verify-installed-cache", str(cache), "--no-bin-links", "--verify-native-graph",
+                          "--bin", str(binary), "--artifacts-dir", str(dest)])
+    checked = json.loads(capsys.readouterr().out)
+    assert status == 0 and checked["verdict"] == "PASS", checked["results"]
+    row = json.loads((dest / "observations.jsonl").read_bytes())
+    info = row["installed_dependencies"]
+    assert info == checked["installed_dependencies"]
+    assert info["no_bin_links"] and info["omitted_bin_link_count"] == 1
+    assert info["tree_sha256"] == report["tree_sha256"]
+    assert row["candidate"]["worker_audit"]["capsule_matched"] is True
+    path = dest / "installed-project"
+    graph = runner.read_manifest(path / "graph-review/replay/execution/stdout.log")
+    loaded = {m["id"]["path"] for m in graph["modules"]}
+    assert "node_modules/print-alias/index.js" in loaded
+    assert "node_modules/print-alias/bin/run.js" not in loaded
+    for role in ("candidate", "reference"):
+        assert (path / role / "execution/stdout.log").read_bytes() == b"require:inner:peer:outer:optional\n"
+        assert read_tree(path / role / "project") == read_tree(project)
+    replay = runner.run_corpus(runner.load_corpus(dest / "corpus.json"), binary, runner.executable("node"),
+                               tmp_path / "replay", verify_native_graph=True,
+                               expected_corpus_sha256=checked["corpus_sha256"],
+                               frozen_module_graph_hash=graph["input_hash"])
+    assert replay["verdict"] == "PASS", replay["results"]
+    assert "installed_dependencies" not in replay
+    assert "installed_dependencies" not in json.loads((tmp_path / "replay/observations.jsonl").read_bytes())
+
+
 def test_omit_dev_keeps_shared_and_peer_routes_without_reading_tool_archives(tmp_path):
     project, cache, archives = fixture(tmp_path, development=True)
     source = tmp_path / "source"
