@@ -642,6 +642,76 @@ else:
             self.run_cases(case(), scan_installed=True)
         self.assertFalse((self.root / "artifacts").exists())
 
+    def test_worker_audit_never_passes_on_output_alone(self):
+        self.write_no_receipt_adapter()
+        report = self.run_cases(case(), audit_native_worker=True)
+        row = json.loads((self.root / "artifacts/observations.jsonl").read_bytes())
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual((row["verdict"], row["phase"]), ("ERROR", "candidate_observation"))
+        self.assertTrue(row["audit_native_worker"] and row["native_receipt_required"])
+        self.assertEqual(row["candidate"]["differences"], ["native_receipt", "worker_audit"])
+        self.assertEqual(row["candidate"]["worker_audit"]["status"], "invalid")
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real worker audits")
+    def test_native_worker_audit_matches_supervisor_and_real_local_provider_calls(self):
+        project = case()
+        project["files"]["main.js"] = (
+            "require('node:fs').writeFileSync('report.txt','done'); console.log(42);")
+        project["expected"]["files"] = {"report.txt": "done"}
+        dest = self.root / "observed"
+        report = runner.run_corpus(corpus(project), runner.executable(NATIVE_BIN), self.node, dest,
+                                   grant_outputs=[("answer", "report.txt")], audit_native_worker=True)
+        self.assertEqual(report["verdict"], "PASS", report["results"])
+        base = dest / "answer/candidate"
+        self.assertEqual((base / "project/report.txt").read_bytes(), b"done")
+        pid = runner.read_manifest(base / "execution/watchdog.json")["runtime_pid"]
+        row = json.loads((dest / "observations.jsonl").read_bytes())
+        audit = row["candidate"]["worker_audit"]
+        self.assertEqual(audit["status"], "matched")
+        self.assertGreater(audit["returned_provider_calls"], 0)
+        self.assertNotIn("runtime_pid", row["candidate"])
+        observations = {}
+        for name, summary in audit["observations"].items():
+            path = base / "worker-audit" / name / "stdout.log"
+            observations[name] = runner.read_manifest(path)
+            self.assertEqual(summary["stdout_sha256"], runner.digest(path.read_bytes()))
+        session, = observations.pop("inventory")["records"]
+        admission, outcome = session["admission"], session["outcome"]
+        self.assertEqual(audit["session_sha256"], runner.digest(admission["session_nonce"].encode()))
+        self.assertNotIn(admission["session_nonce"], json.dumps(row))
+        self.assertEqual(set(observations), {"supervision-audit", "region-quiescence-audit"})
+        for view in observations.values():
+            self.assertEqual(view["session_nonce"], admission["session_nonce"])
+            self.assertEqual(view["worker_lifecycle"]["supervisor_pid"], pid)
+            self.assertEqual(view["provider_journal"]["returned_provider_calls"], audit["returned_provider_calls"])
+            self.assertFalse(view["quiescence_certified"])
+            self.assertEqual(view["external_outcomes"], "not_established")
+        self.assertFalse(runner.worker_views_match(observations, admission, outcome, pid + 1))
+        for key, value in (("session_nonce", "unrelated"), ("source", "synthetic_self_test_fixture"),
+                           ("historical_completeness", True), ("incomplete_reasons", ["missing_signed_outcome"])):
+            with self.subTest(field=key), patch.dict(observations["region-quiescence-audit"], {key: value}):
+                self.assertFalse(runner.worker_views_match(observations, admission, outcome, pid))
+        for view in observations.values():
+            view["provider_journal"]["indeterminate_provider_calls"] = 1
+        self.assertFalse(runner.worker_views_match(observations, admission, outcome, pid))
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real worker audits")
+    def test_native_worker_audit_of_denied_write_does_not_pass_the_guest(self):
+        project = case()
+        project["files"]["main.js"] = (
+            "require('node:fs').writeFileSync('report.txt','done'); console.log(42);")
+        dest = self.root / "denied"
+        report = runner.run_corpus(corpus(project), runner.executable(NATIVE_BIN), self.node, dest,
+                                   audit_native_worker=True)
+        row, = report["results"]
+        self.assertEqual(row["reference"]["differences"], [])
+        self.assertEqual(row["verdict"], "FAIL", row)
+        self.assertFalse((dest / "answer/candidate/project/report.txt").exists())
+        audit = row["candidate"]["worker_audit"]
+        self.assertEqual((audit["status"], audit["outcome_kind"]), ("matched", "execution_failed"))
+        self.assertIn("native_execution_failure", row["candidate"]["differences"])
+        self.assertNotIn("worker_audit", row["candidate"]["differences"])
+
     def test_inconsistent_offline_scan_stops_native_setup(self):
         project = case()
         project["files"].update({"package.json": "{}", "package-lock.json": '{"lockfileVersion":3,"packages":{"":{}}}'})

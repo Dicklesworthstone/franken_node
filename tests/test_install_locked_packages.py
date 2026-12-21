@@ -653,7 +653,7 @@ def test_native_installed_offline_scan_preserves_graph_and_strict_refusal(tmp_pa
     dest = tmp_path / "verified"
     status = runner.main(["--project-dir", str(project), "--project-contract", str(contract),
                           "--verify-installed-cache", str(cache), "--omit-dev", "--scan-installed",
-                          "--verify-module-graph", "--policy", "all", "--bin", str(binary),
+                          "--verify-module-graph", "--audit-native-worker", "--policy", "all", "--bin", str(binary),
                           "--artifacts-dir", str(dest)])
     report = json.loads(capsys.readouterr().out)
     assert status == 1 and report["verdict"] == "FAIL", report
@@ -680,16 +680,22 @@ def test_native_installed_offline_scan_preserves_graph_and_strict_refusal(tmp_pa
         assert "project_root" not in summary and "registry_path" not in summary
         assert row["scan_installed"] and row["verify_module_graph"] and row["native_receipt_required"]
         assert row["module_graph_review"]["input_hash"] == graph["input_hash"]
+        assert row["audit_native_worker"]
+        worker = row["candidate"]["worker_audit"]
         if policy == "strict":
             # Enrollment alone cannot create a fresh revocation frontier.
             assert row["verdict"] == "FAIL" and row["candidate"]["exit_code"] != 0
             assert (base / "candidate/execution/stdout.log").read_bytes() == b""
             assert b"revocation freshness" in (base / "candidate/execution/stderr.log").read_bytes()
             assert row["candidate"]["native_receipt"]["status"] == "missing"
+            assert worker["status"] == "missing"
+            assert set(worker["observations"]) == {"inventory"}
         else:
             assert row["verdict"] == "PASS", row
             assert row["candidate"]["native_module_graph"]["graph_input_hash"] == graph["input_hash"]
             assert row["candidate"]["native_receipt"]["status"] == "matched"
+            assert worker["status"] == "matched"
+            assert set(worker["observations"]) == {"inventory", "supervision-audit", "region-quiescence-audit"}
 
     replay = runner.run_corpus(runner.load_corpus(dest / "corpus.json"), binary, runner.executable("node"),
                                tmp_path / "replay", expected_corpus_sha256=report["corpus_sha256"],

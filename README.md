@@ -4939,6 +4939,24 @@ local consistency. It cannot authenticate the writer or establish which
 source revision produced the executable. Use `--expect-source` to check
 the embedded product and engine revisions separately.
 
+#### Check what happened to the native worker
+
+Add `--audit-native-worker` to require the execution receipt and the two
+runtime audits for the same guest invocation. The runner reads
+`fleet sessions --project` in the candidate's isolated state directory.
+It requires one admission for that project, checks the time window and
+supervisor PID against the launch, and asks both `runtime supervision-audit`
+and `runtime region-quiescence-audit` about that session. For frozen runs it
+also checks the retained source capsule's graph hash against the receipt.
+
+Look under `candidate.worker_audit` in the report or transcript. A
+`matched` result accounts for the direct worker and local provider calls.
+An execution failure still fails the comparison. A policy denial before
+launch can leave the inventory empty, recorded as `missing`. Inspect the
+raw observations under `candidate/worker-audit/` for incomplete results.
+The two audits read the same retained history. They cannot establish
+external outcomes, restart behavior or full region quiescence.
+
 #### Require the reviewed native module graph
 
 Use `--verify-module-graph` to inspect and pin each selected application
@@ -4950,6 +4968,7 @@ saved=/tmp/answer-locked-comparison
 python3 scripts/project_compat_runner.py --corpus "$saved/corpus.json" \
   --expect-corpus-sha256 "$(jq -er .corpus_sha256 "$saved/report.json")" \
   --baseline-report "$saved/report.json" --verify-module-graph --scan-installed \
+  --audit-native-worker \
   --bin ./target/release/franken-node --node node --bun bun --policy all \
   --artifacts-dir /tmp/answer-scanned-comparison
 ```
