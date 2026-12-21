@@ -640,6 +640,10 @@ else:
     def test_native_graph_never_replaces_static_review_or_runs_after_cancellation(self):
         with self.assertRaisesRegex(ValueError, "mutually exclusive"):
             self.run_cases(case(), verify_module_graph=True, verify_native_graph=True)
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            runner.run_case(case(), self.native, {"reference": self.node}, self.root / "artifacts",
+                            "balanced", {"cancellation": runner.Cancellation()},
+                            verify_module_graph=True, verify_native_graph=True)
         self.assertFalse((self.root / "artifacts").exists())
         cancellation = runner.Cancellation()
         cancellation.request(15)
@@ -833,13 +837,24 @@ else:
     def test_native_graph_refuses_replay_substitution_and_wrong_exit_before_references(self):
         supervise = runner.supervise
         binary = runner.executable(NATIVE_BIN)
-        for fault, status in (("substitute", "replay_mismatch"), ("exit", "replay_failed"),
+        for fault, status in (("digest", "capsule_mismatch"), ("closure", "invalid_export"),
+                              ("substitute", "replay_mismatch"), ("exit", "replay_failed"),
                               ("cancel", "replay_failed")):
             with self.subTest(fault=fault):
                 dest = self.root / fault
                 cancellation = runner.Cancellation()
 
                 def interrupt_replay(command, *args, **kwargs):
+                    if "--write-source-capsule" in command and fault in ("digest", "closure"):
+                        receipt = supervise(command, *args, **kwargs)
+                        exported = runner.read_manifest(Path(receipt["stdout_path"]))
+                        if fault == "digest":
+                            exported["capsule_digest"] = "sha256:" + "0" * 64
+                        else:
+                            exported["capsule_closure_verified"] = 1
+                        altered = dest / "altered.json"
+                        altered.write_text(json.dumps(exported))
+                        return {**receipt, "stdout_path": str(altered)}
                     if "--replay-source-capsule" not in command:
                         return supervise(command, *args, **kwargs)
                     if fault == "cancel":
@@ -861,6 +876,7 @@ else:
                                           {"cancellation": cancellation}, verify_native_graph=True)
                 self.assertEqual(row["verdict"], "CANCELLED" if fault == "cancel" else "ERROR")
                 self.assertEqual(row["module_graph_review"]["status"], status)
+                self.assertEqual("replay" in row["module_graph_review"], fault not in ("digest", "closure"))
                 self.assertNotIn("reference", row)
                 self.assertNotIn("candidate", row)
 

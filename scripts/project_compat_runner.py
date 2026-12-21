@@ -1784,6 +1784,11 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
             "rows": len(report["selection"]) * len(policies), "phase_counts": counts}
 
 
+def validate_graph_review_options(verify_module_graph: bool, verify_native_graph: bool) -> None:
+    if verify_module_graph and verify_native_graph:
+        raise ValueError("--verify-module-graph and --verify-native-graph are mutually exclusive")
+
+
 def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              directory: Path, policy: str, limits: dict[str, Any],
              frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
@@ -1792,6 +1797,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
              verify_module_graph: bool = False, scan_installed: bool = False,
              audit_native_worker: bool = False, verify_native_graph: bool = False) -> dict[str, Any]:
+    validate_graph_review_options(verify_module_graph, verify_native_graph)
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
                               "case_sha256": digest(encoded(case))}
     directory.mkdir()
@@ -1975,8 +1981,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                reference_change: str | None = None) -> dict[str, Any]:
     validate_corpus(corpus)
     reject_runtime_overrides()
-    if verify_module_graph and verify_native_graph:
-        raise ValueError("--verify-module-graph and --verify-native-graph are mutually exclusive")
+    validate_graph_review_options(verify_module_graph, verify_native_graph)
     audit_native_worker = audit_native_worker or verify_native_graph
     frozen_modules = frozen_modules or verify_module_graph or verify_native_graph
     if frozen_module_graph_hash is not None:
