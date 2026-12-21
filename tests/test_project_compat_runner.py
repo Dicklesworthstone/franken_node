@@ -596,6 +596,140 @@ else:
             self.run_cases(case(), case("other"), frozen_module_graph_hash="sha256:" + "d" * 64)
         self.assertFalse((self.root / "artifacts").exists())
 
+    def test_graph_review_failure_stops_all_guests_including_references(self):
+        for name, output, status in (
+                ("duplicate", '{"value":1,"value":2}', "invalid"),
+                ("empty", '{}', "invalid"),
+                ("truncated", 'x' * 8192, "execution_incomplete")):
+            with self.subTest(name=name):
+                self.native.write_text(f"""#!{sys.executable}
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("review adapter 1")
+else:
+    assert sys.argv[1:] == ["verify", "source-graph", "--json", "--", ".", "main.js"]
+    print({output!r})
+""")
+                artifacts = self.root / name
+                report = runner.run_corpus(corpus(), self.native, self.node, artifacts,
+                                           policy="all", bun=self.bun, max_output_bytes=1024,
+                                           verify_module_graph=True)
+                self.assertEqual(report["verdict"], "FAIL")
+                self.assertEqual(report["results"][0]["module_graph_review"]["status"], status)
+                self.assertTrue(all(s["failing_cases"] == 1 for s in report["policy_summaries"].values()))
+                self.assertEqual({p.name for p in (artifacts / "answer").iterdir()}, {"case.json", "graph-review"})
+                rows = [json.loads(line) for line in (artifacts / "observations.jsonl").read_bytes().splitlines()]
+                self.assertEqual([r["policy"] for r in rows], list(runner.POLICIES))
+                for row in rows:
+                    self.assertEqual((row["verdict"], row["phase"]), ("ERROR", "module_graph_review"))
+                    self.assertEqual(row["references"], {})
+                    self.assertNotIn("candidate", row)
+                    self.assertNotIn("receipt_path", row["module_graph_review"]["observation"])
+                    self.assertNotIn(str(self.root), json.dumps(row))
+
+    def test_graph_review_cancellation_retains_the_watchdog_observation(self):
+        cancellation = runner.Cancellation()
+        cancellation.request(15)
+        row = runner.run_case(case(), self.native, {"reference": self.node}, self.root / "review",
+                              "all", {"cancellation": cancellation}, verify_module_graph=True)
+        self.assertEqual(row["verdict"], "CANCELLED")
+        self.assertEqual(row["module_graph_review"]["observation"]["outcome"], "cancelled")
+        self.assertNotIn("reference", row)
+        self.assertFalse((self.root / "review/balanced").exists())
+
+    def test_scan_requires_a_complete_installed_capture(self):
+        with self.assertRaisesRegex(ValueError, "--scan-installed"):
+            self.run_cases(case(), scan_installed=True)
+        self.assertFalse((self.root / "artifacts").exists())
+
+    def test_inconsistent_offline_scan_stops_native_setup(self):
+        project = case()
+        project["files"].update({"package.json": "{}", "package-lock.json": '{"lockfileVersion":3,"packages":{"":{}}}'})
+        project["node_modules_sha256"] = runner.locked.tree_digest({})
+        # A zero exit cannot stand in for the selected policy's offline scan.
+        self.native.write_text(f"#!{sys.executable}\n" + """
+import json, os, sys
+if sys.argv[1:] == ["--version"]:
+    print("scan adapter 1")
+else:
+    assert sys.argv[1:] == ["init", "--profile", "balanced", "--out-dir", ".", "--scan", "--json"]
+    print(json.dumps({"schema_version":"franken-node/init-cli/v1", "command":"init", "selected_profile":"balanced",
+                      "trust_scan":{"schema_version":"franken-node/trust-scan-cli/v1", "command":"trust_scan",
+                                    "project_root":os.getcwd(), "deep":False, "audit":False, "refresh":False,
+                                    "scanned_dependencies":1, "created_cards":1, "refreshed_cards":0,
+                                    "skipped_existing":0, "lockfile_entries":0, "items":[], "warnings":[]}}))
+""")
+        report = self.run_cases(project, scan_installed=True)
+        self.assertTrue(report["native_receipt_required"])
+        self.assertEqual(report["verdict"], "FAIL")
+        row = json.loads((self.root / "artifacts/observations.jsonl").read_bytes())
+        self.assertEqual((row["verdict"], row["phase"]), ("ERROR", "setup"))
+        self.assertEqual(row["setup"]["trust_scan"]["status"], "invalid")
+        self.assertNotIn("candidate", row)
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real graph review")
+    def test_native_graph_review_tracks_each_package_root_and_condition_set(self):
+        nested = case("nested", "packages/demo/src/main.js")
+        nested["files"] = {"packages/demo/package.json": '{"type":"commonjs"}',
+                           "packages/demo/src/main.js": "console.log(require('../answer'))",
+                           "packages/demo/answer.js": "module.exports = 42"}
+        cases = [nested]
+        for name in ("directory-entry", "workspace-links", "package-conditions"):
+            cases.extend(runner.load_corpus(runner.DEFAULT_CORPUS.with_name(name + ".corpus.json"))["cases"])
+        manifest = self.root / "projects.json"
+        manifest.write_bytes(runner.encoded(corpus(*cases)))
+        artifacts = self.root / "graphs"
+        with patch("sys.stdout"):
+            status = runner.main(["--corpus", str(manifest), "--bin", NATIVE_BIN, "--node", str(self.node),
+                                  "--verify-module-graph", "--frozen-module-symlinks",
+                                  "--artifacts-dir", str(artifacts)])
+        report = runner.read_manifest(artifacts / "report.json")
+        self.assertEqual(status, 0, report["results"])
+        self.assertEqual(report["passing_cases"], len(cases))
+        hashes = set()
+        for fixture, row in zip(cases, report["results"], strict=True):
+            folder = artifacts / fixture["id"]
+            review = row["module_graph_review"]
+            graph = runner.read_manifest(folder / "graph-review/execution/stdout.log")
+            self.assertEqual(review["status"], "matched")
+            self.assertFalse(graph["execution_performed"])
+            self.assertEqual(graph["options"].get("additional_conditions", []), sorted(fixture.get("conditions", [])))
+            self.assertEqual(review["contained_symlinks"], bool(fixture.get("package_links")))
+            self.assertEqual(review["input_hash"], graph["input_hash"])
+            hashes.add(review["input_hash"])
+            command = runner.read_manifest(folder / "candidate/execution/watchdog.json")["command"]
+            self.assertEqual(command[command.index("--frozen-module-graph-hash") + 1], graph["input_hash"])
+            self.assertEqual(row["candidate"]["native_module_graph"]["graph_input_hash"], graph["input_hash"])
+            self.assertEqual(row["candidate"]["native_receipt"]["status"], "matched")
+        self.assertEqual(len(hashes), len(cases))
+        review = report["results"][0]["module_graph_review"]
+        self.assertEqual((review["project_root"], review["entry"]), ("packages/demo", "src/main.js"))
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real graph review")
+    def test_native_graph_review_refuses_unresolved_imports_and_stale_operator_pins(self):
+        missing = case("missing")
+        missing["files"].pop("answer.js")
+        stale = "sha256:" + "0" * 64
+        original = case()
+        for fixture, pin, reason in ((missing, None, "unresolved"), (original, stale, "pin_mismatch")):
+            artifacts = self.root / reason
+            report = runner.run_corpus(corpus(fixture), runner.executable(NATIVE_BIN), self.node, artifacts,
+                                       verify_module_graph=True, frozen_module_graph_hash=pin)
+            self.assertEqual(report["verdict"], "FAIL", report["results"])
+            row = json.loads((artifacts / "observations.jsonl").read_bytes())
+            self.assertEqual(row["module_graph_review"]["status"], reason)
+            if reason == "unresolved":
+                self.assertEqual(row["module_graph_review"]["incomplete_requests"], {"unresolved": 1})
+            self.assertNotEqual(row["module_graph_review"]["input_hash"], pin)
+            self.assertEqual(row.get("frozen_module_graph_hash"), pin)
+            self.assertFalse((artifacts / fixture["id"] / "reference").exists())
+            self.assertFalse((artifacts / fixture["id"] / "candidate").exists())
+        graph = runner.read_manifest(self.root / "pin_mismatch/answer/graph-review/execution/stdout.log")
+        original["files"]["answer.js"] += "// changed\n"
+        self.assertEqual(runner.check_source_graph(graph, original, False, None)["status"], "input_mismatch")
+        graph["input_hash"] = stale
+        self.assertEqual(runner.check_source_graph(graph, case(), False, stale)["status"], "invalid")
+
     def test_graph_pin_only_reaches_native_command_and_requires_evidence(self):
         self.write_no_receipt_adapter()
         fixture = case()

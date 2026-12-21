@@ -1082,10 +1082,15 @@ def graph_operands(case: dict) -> tuple[PurePosixPath, str]:
     raise ValueError("entry has no project root")
 
 
-def graph_inputs_match(graph: dict, case: dict, root: PurePosixPath) -> bool:
+def graph_inputs_match(graph: dict, case: dict, root: PurePosixPath, output_dirs: Sequence[str]) -> bool:
     """Bind loaded sources and consulted files (including manifests) to the capture."""
     files = case["files"]
     links = case.get("package_links", {})
+    directories = set(output_dirs)
+    if "node_modules_sha256" in case:
+        directories.add("node_modules")
+    directories.update(str(parent) for name in (*files, *links, *output_dirs)
+                       for parent in PurePosixPath(name).parents)
     observed = {}
     for probe in graph["probes"]:
         path, kind = probe["path"], probe["kind"]
@@ -1100,7 +1105,8 @@ def graph_inputs_match(graph: dict, case: dict, root: PurePosixPath) -> bool:
                 return False
             data = target.encode()
         elif kind in ("missing", "directory", "file_metadata"):
-            if (name in files) != (kind == "file_metadata") or name in links:
+            if ((name in files) != (kind == "file_metadata") or name in links
+                    or (name in directories) != (kind == "directory")):
                 return False
             observed[path] = None
             continue
@@ -1118,7 +1124,8 @@ def graph_inputs_match(graph: dict, case: dict, root: PurePosixPath) -> bool:
     return any(module["id"] == graph["resolved_entrypoint"] for module in graph["modules"])
 
 
-def check_source_graph(graph: dict, case: dict, contained: bool, pin: str | None) -> dict:
+def check_source_graph(graph: dict, case: dict, contained: bool, pin: str | None,
+                       output_dirs: Sequence[str] = ()) -> dict:
     """Check the v3 commitment independently of the subsequent run receipt."""
     root, entry = graph_operands(case)
     options = {"symlink_policy": "contained" if contained else "reject", "conditions": None}
@@ -1139,16 +1146,26 @@ def check_source_graph(graph: dict, case: dict, contained: bool, pin: str | None
     core = json.dumps({**graph, "input_hash": ""}, ensure_ascii=False,
                       separators=(",", ":"), allow_nan=False).encode()
     actual = digest(b"franken-node/module-source-graph/v3\0" + core)
-    if graph.get("input_hash") != actual:
+    advertised = graph.get("input_hash")
+    if not isinstance(advertised, str) or not hmac.compare_digest(advertised.encode(), actual.encode()):
         return invalid
     summary = {"input_hash": actual, "modules": len(graph["modules"]), "edges": len(graph["edges"]),
                "diagnostics": len(graph["diagnostics"]), "contained_symlinks": contained}
-    if (not graph["fully_resolved"] or graph["diagnostics"]
-            or any(edge["state"] not in ("resolved", "type_only") for edge in graph["edges"])):
-        return {**summary, "status": "unresolved"}
-    if not graph_inputs_match(graph, case, root):
+    states = {}
+    for edge in graph["edges"]:
+        state = edge["state"]
+        if state in ("resolved", "type_only"):
+            continue
+        if state not in ("non_literal", "unresolved", "runtime_required"):
+            return invalid
+        states[state] = states.get(state, 0) + 1
+    if not graph["fully_resolved"] or graph["diagnostics"] or states:
+        return {**summary, "status": "unresolved", "incomplete_requests": states}
+    if not graph_inputs_match(graph, case, root, output_dirs):
         return {**summary, "status": "input_mismatch"}
-    return {**summary, "status": "matched" if pin is None or pin == actual else "pin_mismatch"}
+    if pin is not None and not hmac.compare_digest(pin, actual):
+        return {**summary, "status": "pin_mismatch"}
+    return {**summary, "status": "matched"}
 
 
 def review_module_graph(case: dict, binary: Path, directory: Path, limits: dict,
@@ -1167,11 +1184,15 @@ def review_module_graph(case: dict, binary: Path, directory: Path, limits: dict,
             or not receipt["output_complete"] or not receipt["stdin_delivery_complete"]):
         return {**result, "status": "execution_incomplete"}
     try:
-        graph = read_manifest(Path(receipt["stdout_path"]))
-        result.update(check_source_graph(graph, case, contained, pin))
+        # A graph with many resolver probes can exceed the corpus size limit.
+        # The watchdog has already enforced the per-stream byte limit.
+        graph = json.loads(Path(receipt["stdout_path"]).read_text(encoding="utf-8"),
+                           object_pairs_hook=unique_pairs)
+        result.update(check_source_graph(graph, case, contained, pin, output_dirs))
     except (KeyError, OSError, TypeError, ValueError, RecursionError):
         result["status"] = "invalid"
-    if (receipt["outcome"] != "completed" or receipt["runtime_exit_code"] != 0) and result["status"] != "unresolved":
+    if (result["status"] != "unresolved"
+            and (receipt["outcome"] != "completed" or receipt["runtime_exit_code"] != 0)):
         result["status"] = "command_failed"
     return result
 
@@ -1274,7 +1295,7 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                       frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
                       scan_installed: bool = False) -> dict[str, Any]:
     frozen_modules = frozen_modules or frozen_module_graph_hash is not None
-    require_native_receipt = require_native_receipt or frozen_modules
+    require_native_receipt = require_native_receipt or frozen_modules or scan_installed
     candidate = directory / "candidate"
     workspace = candidate / "project"
     stage(case, workspace, output_dirs)
@@ -1703,7 +1724,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         if not isinstance(frozen_module_graph_hash, str) or not GRAPH_PIN.fullmatch(frozen_module_graph_hash):
             raise ValueError("--frozen-module-graph-hash requires sha256: and 64 lowercase hex digits")
         frozen_modules = True
-    require_native_receipt = require_native_receipt or frozen_modules
+    require_native_receipt = require_native_receipt or frozen_modules or scan_installed
     if require_native_receipt and (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")):
         raise ValueError("--require-native-receipt requires Unix file admission")
     revision = None

@@ -643,6 +643,64 @@ def test_native_installed_package_matches_node_across_policies(tmp_path, entry, 
     assert report["verdict"] == "PASS", report["results"]
 
 
+@pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for real offline scans")
+@pytest.mark.parametrize("entry", ["main.js", "main.mjs"])
+def test_native_installed_offline_scan_preserves_graph_and_strict_refusal(tmp_path, entry, capsys):
+    binary = runner.executable(os.environ["FRANKEN_NODE_BIN"])
+    project, cache, archives = fixture(tmp_path, development=True)
+    installed = invoke(project, cache, archives[:5], "--omit-dev")
+    contract = project_request(tmp_path, entry)
+    dest = tmp_path / "verified"
+    status = runner.main(["--project-dir", str(project), "--project-contract", str(contract),
+                          "--verify-installed-cache", str(cache), "--omit-dev", "--scan-installed",
+                          "--verify-module-graph", "--policy", "all", "--bin", str(binary),
+                          "--artifacts-dir", str(dest)])
+    report = json.loads(capsys.readouterr().out)
+    assert status == 1 and report["verdict"] == "FAIL", report
+    assert report["installed_dependencies"]["tree_sha256"] == installed["tree_sha256"]
+    result, = report["results"]
+    review = result["module_graph_review"]
+    assert review["status"] == "matched" and not result["reference"]["differences"]
+    graph = runner.read_manifest(dest / "installed-project/graph-review/execution/stdout.log")
+    assert graph["input_hash"] == review["input_hash"] and graph["execution_performed"] is False
+    selected = "main.mjs" if entry == "main.mjs" else "main.cjs"
+    assert "node_modules/@fixture/dual/" + selected in {m["id"]["path"] for m in graph["modules"]}
+    records = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
+    assert [row["policy"] for row in records] == list(runner.POLICIES)
+    for row in records:
+        policy = row["policy"]
+        base = dest / "installed-project" / policy
+        setup = runner.read_manifest(base / "setup/stdout.log")["trust_scan"]
+        assert setup["deep"] is setup["audit"] is setup["refresh"] is False
+        assert setup["created_cards"] == len(setup["items"]) > 0
+        summary = row["setup"]["trust_scan"]
+        assert summary == result["profiles"][policy]["setup"]["trust_scan"]
+        assert summary["created_cards"] == setup["created_cards"]
+        assert summary["warning_count"] == len(setup["warnings"])
+        assert "project_root" not in summary and "registry_path" not in summary
+        assert row["scan_installed"] and row["verify_module_graph"] and row["native_receipt_required"]
+        assert row["module_graph_review"]["input_hash"] == graph["input_hash"]
+        if policy == "strict":
+            # Enrollment alone cannot create a fresh revocation frontier.
+            assert row["verdict"] == "FAIL" and row["candidate"]["exit_code"] != 0
+            assert (base / "candidate/execution/stdout.log").read_bytes() == b""
+            assert b"revocation freshness" in (base / "candidate/execution/stderr.log").read_bytes()
+            assert row["candidate"]["native_receipt"]["status"] == "missing"
+        else:
+            assert row["verdict"] == "PASS", row
+            assert row["candidate"]["native_module_graph"]["graph_input_hash"] == graph["input_hash"]
+            assert row["candidate"]["native_receipt"]["status"] == "matched"
+
+    replay = runner.run_corpus(runner.load_corpus(dest / "corpus.json"), binary, runner.executable("node"),
+                               tmp_path / "replay", expected_corpus_sha256=report["corpus_sha256"],
+                               verify_module_graph=True, frozen_module_graph_hash=graph["input_hash"],
+                               scan_installed=True)
+    assert replay["verdict"] == "PASS", replay["results"]
+    assert "installed_dependencies" not in replay
+    assert replay["results"][0]["setup"]["trust_scan"] == result["profiles"]["balanced"]["setup"]["trust_scan"]
+    assert not (project / ".franken-node").exists()
+
+
 @pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for native graph admission")
 @pytest.mark.parametrize("entry", ["main.js", "main.mjs"])
 def test_native_installed_graph_pin_binds_the_selected_export_before_execution(tmp_path, entry):

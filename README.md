@@ -4890,6 +4890,15 @@ even when the installed bytes match the lock. Check the strict candidate's
 `execution/stderr.log` and the [dependency policy](#check-dependency-policy).
 The runner never imports your trust database or refreshes revocations.
 
+Add `--scan-installed` to run `init --scan` offline in each fresh native
+project. This works with `--verify-installed-cache` or a replay containing
+the full captured npm tree. The runner checks the scan's project, profile
+and item counts, then requires a native execution receipt. Inspect
+`setup.trust_scan` in each observation for card, lockfile and warning counts.
+The scan covers manifest and lockfile metadata, which can include development
+dependencies even when you installed with `--omit-dev`. A successful scan
+leaves strict mode free to deny execution if revocation data is stale or absent.
+
 Only run trusted applications and packages. The runner verifies the installation
 against the offline archives before launching any runtime, then compares the
 captured bytes with the verified manifest, lock and tree digests. It checks
@@ -4931,6 +4940,34 @@ source revision produced the executable. Use `--expect-source` to check
 the embedded product and engine revisions separately.
 
 #### Require the reviewed native module graph
+
+Use `--verify-module-graph` to inspect and pin each selected application
+before its first guest runs. For example, replay the saved installation with
+offline trust scanning and a separate graph check.
+
+```bash
+saved=/tmp/answer-locked-comparison
+python3 scripts/project_compat_runner.py --corpus "$saved/corpus.json" \
+  --expect-corpus-sha256 "$(jq -er .corpus_sha256 "$saved/report.json")" \
+  --baseline-report "$saved/report.json" --verify-module-graph --scan-installed \
+  --bin ./target/release/franken-node --node node --bun bun --policy all \
+  --artifacts-dir /tmp/answer-scanned-comparison
+```
+
+The runner stages a separate copy for `verify source-graph`, uses the
+native package root, conditions and link policy, recomputes the v3 hash
+and checks the reported source and package bytes against the capture.
+Each native policy must execute with that pin and return a matching receipt.
+Both reports keep the shared `module_graph_review` even if a policy blocks
+execution. An incomplete review stops that case before Node, Bun or the native
+guest starts. Check `incomplete_requests` for unresolved, nonliteral or
+runtime-required requests such as builtins. The full graph or command error
+is in `<case-id>/graph-review/execution/stdout.log`.
+
+The automatic pin checks consistency within a run. It cannot establish
+publisher identity or prior approval. To require an independently retained
+pin too, combine this option with `--frozen-module-graph-hash` for one case.
+A mismatch stops the comparison before any guest executes.
 
 Pass `--frozen-modules` to the comparison runner to request captured module
 execution for every native case, including installations without package
