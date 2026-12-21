@@ -637,6 +637,35 @@ else:
         self.assertNotIn("reference", row)
         self.assertFalse((self.root / "review/balanced").exists())
 
+    def test_native_graph_never_replaces_static_review_or_runs_after_cancellation(self):
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            self.run_cases(case(), verify_module_graph=True, verify_native_graph=True)
+        self.assertFalse((self.root / "artifacts").exists())
+        cancellation = runner.Cancellation()
+        cancellation.request(15)
+        row = runner.run_case(case(), self.native, {"reference": self.node}, self.root / "review",
+                              "all", {"cancellation": cancellation}, verify_native_graph=True)
+        self.assertEqual(row["verdict"], "CANCELLED")
+        self.assertEqual(row["module_graph_review"]["observation"]["outcome"], "cancelled")
+        self.assertNotIn("replay", row["module_graph_review"])
+        self.assertNotIn("reference", row)
+
+    @unittest.skipUnless(os.name == "posix", "private capsule files require Unix")
+    def test_native_graph_requires_one_private_regular_capsule(self):
+        capsule = self.root / "source.capsule"
+        capsule.write_bytes(b"FNSGCAP1\x02\0\0\0{}")
+        capsule.chmod(0o644)
+        with self.assertRaises(ValueError):
+            runner.capsule_commitment(capsule)
+        capsule.chmod(0o600)
+        link = self.root / "symlink"
+        link.symlink_to(capsule)
+        with self.assertRaises(OSError):
+            runner.capsule_commitment(link)
+        os.link(capsule, self.root / "hardlink")
+        with self.assertRaises(ValueError):
+            runner.capsule_commitment(capsule)
+
     def test_scan_requires_a_complete_installed_capture(self):
         with self.assertRaisesRegex(ValueError, "--scan-installed"):
             self.run_cases(case(), scan_installed=True)
@@ -738,6 +767,151 @@ else:
         self.assertNotIn("candidate", row)
 
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real graph review")
+    def test_native_graph_compares_builtin_and_sealed_denial_without_claiming_static_resolution(self):
+        states = {"builtin-through-dependency": "runtime_required",
+                  "package-exports-encapsulation": "unresolved"}
+        binary = runner.executable(NATIVE_BIN)
+        static = runner.run_corpus(runner.load_corpus(runner.DEFAULT_CORPUS), binary, self.node,
+                                   self.root / "static", selected=list(states), verify_module_graph=True)
+        for result in static["results"]:
+            self.assertEqual(result["module_graph_review"]["status"], "unresolved")
+            self.assertNotIn("reference", result)
+        dest = self.root / "native"
+        with patch("sys.stdout"):
+            status = runner.main(["--bin", NATIVE_BIN, "--node", str(self.node), "--verify-native-graph",
+                                  "--artifacts-dir", str(dest), "--case", "builtin-through-dependency",
+                                  "--case", "package-exports-encapsulation"])
+        report = runner.read_manifest(dest / "report.json")
+        self.assertEqual(status, 0, report["results"])
+        self.assertEqual(report["selection_sha256"], static["selection_sha256"])
+        self.assertEqual(report["passing_cases"], 2)
+        for line in (dest / "observations.jsonl").read_bytes().splitlines():
+            row = json.loads(line)
+            self.assertNotIn(str(self.root), line.decode())
+            self.assertTrue(row["verify_native_graph"] and row["audit_native_worker"])
+            self.assertNotIn("verify_module_graph", row)
+            review = row["module_graph_review"]
+            folder = dest / row["id"]
+            graph = runner.read_manifest(folder / "graph-review/replay/execution/stdout.log")
+            self.assertFalse(graph["execution_performed"])
+            self.assertIs(review["fully_resolved"], False)
+            self.assertEqual(review["incomplete_requests"], {states[row["id"]]: 1})
+            self.assertEqual((review["observation"]["exit_code"], review["replay"]["exit_code"]), (0, 1))
+            self.assertEqual(review["input_hash"], graph["input_hash"])
+            self.assertIs(review["capsule_closure_verified"], True)
+            raw = (folder / "graph-review/source.capsule").read_bytes()
+            body = b"franken-node/module-source-capsule/v1\0" + len(raw).to_bytes(8, "little") + raw
+            inventory = runner.read_manifest(folder / "candidate/worker-audit/inventory/stdout.log")
+            self.assertEqual(review["capsule"], {"capsule_digest": "sha256:" + hashlib.sha256(body).hexdigest(),
+                                                 "capsule_bytes": len(raw), "graph_input_hash": graph["input_hash"]})
+            self.assertEqual(inventory["records"][0]["admission"]["source_capsule"], review["capsule"])
+            self.assertIs(row["candidate"]["worker_audit"]["capsule_matched"], True)
+            self.assertEqual(row["candidate"]["native_module_graph"]["graph_input_hash"], graph["input_hash"])
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real graph review")
+    def test_native_graph_rejections_stop_before_any_guest(self):
+        for name, source, pin in (
+                ("static", "import './absent.mjs'", None),
+                ("computed", "const request = process.argv[2]; require(request)", None),
+                ("unsupported", "require('node:nonexistent-fixture-builtin')", None),
+                ("stale", "require('node:path')", "sha256:" + "0" * 64)):
+            with self.subTest(name=name):
+                entry = "main.mjs" if name == "static" else "main.cjs"
+                fixture = case(name, entry)
+                fixture["files"][entry] = source
+                dest = self.root / name
+                report = runner.run_corpus(corpus(fixture), runner.executable(NATIVE_BIN), self.node, dest,
+                                           policy="all", bun=self.bun, verify_native_graph=True,
+                                           frozen_module_graph_hash=pin)
+                result, = report["results"]
+                self.assertEqual(result["verdict"], "ERROR", result)
+                self.assertEqual(result["module_graph_review"]["status"],
+                                 "pin_mismatch" if pin else "export_failed")
+                self.assertEqual({p.name for p in (dest / name).iterdir()}, {"case.json", "graph-review"})
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real graph review")
+    def test_native_graph_refuses_replay_substitution_and_wrong_exit_before_references(self):
+        supervise = runner.supervise
+        binary = runner.executable(NATIVE_BIN)
+        for fault, status in (("substitute", "replay_mismatch"), ("exit", "replay_failed"),
+                              ("cancel", "replay_failed")):
+            with self.subTest(fault=fault):
+                dest = self.root / fault
+                cancellation = runner.Cancellation()
+
+                def interrupt_replay(command, *args, **kwargs):
+                    if "--replay-source-capsule" not in command:
+                        return supervise(command, *args, **kwargs)
+                    if fault == "cancel":
+                        cancellation.request(15)
+                    receipt = supervise(command, *args, **kwargs)
+                    if fault == "substitute":
+                        graph = runner.read_manifest(Path(receipt["stdout_path"]))
+                        # JSON number zero compares equal to False in Python.
+                        graph["execution_performed"] = 0
+                        altered = dest / "altered.json"
+                        altered.write_text(json.dumps(graph))
+                        return {**receipt, "stdout_path": str(altered)}
+                    if fault == "exit":
+                        return {**receipt, "runtime_exit_code": 1, "outcome": "runtime_failed"}
+                    return receipt
+
+                with patch.object(runner, "supervise", interrupt_replay):
+                    row = runner.run_case(case(), binary, {"reference": self.node}, dest, "balanced",
+                                          {"cancellation": cancellation}, verify_native_graph=True)
+                self.assertEqual(row["verdict"], "CANCELLED" if fault == "cancel" else "ERROR")
+                self.assertEqual(row["module_graph_review"]["status"], status)
+                self.assertNotIn("reference", row)
+                self.assertNotIn("candidate", row)
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real graph review")
+    def test_native_graph_keeps_both_audits_when_the_worker_fails_or_effects_are_incomplete(self):
+        dest = self.root / "writes"
+        copy = "directory-discovery-copy-build"
+        denied = "filesystem-json-roundtrip"
+        report = runner.run_corpus(runner.load_corpus(runner.DEFAULT_CORPUS), runner.executable(NATIVE_BIN),
+                                   self.node, dest, selected=[copy, denied], verify_native_graph=True,
+                                   stage_output_dirs=[(copy, "generated")], grant_output_roots=[(copy, "generated")])
+        rows = {r["id"]: r for r in report["results"]}
+        self.assertEqual(rows[denied]["verdict"], "FAIL", rows[denied])
+        self.assertIn("native_execution_failure", rows[denied]["candidate"]["differences"])
+        for name in (copy, denied):
+            audit = rows[name]["candidate"]["worker_audit"]
+            self.assertTrue(audit["capsule_matched"])
+            self.assertEqual(set(audit["observations"]), {"inventory", "supervision-audit", "region-quiescence-audit"})
+        # A provider may eventually avoid its failed probes. Until then an
+        # exact filesystem match must still leave the case unverified.
+        for name in ("supervision-audit", "region-quiescence-audit"):
+            path = dest / copy / "candidate/worker-audit" / name / "stdout.log"
+            view = runner.read_manifest(path)
+            audit = rows[copy]["candidate"]["worker_audit"]
+            if view["failed_effect_count"]:
+                self.assertEqual(rows[copy]["verdict"], "ERROR")
+                self.assertEqual(audit["status"], "incomplete")
+                self.assertEqual(audit["observations"][name]["failed_effect_count"], view["failed_effect_count"])
+            else:
+                self.assertEqual(rows[copy]["verdict"], "PASS")
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real graph review")
+    def test_native_graph_rejects_substituted_admission_even_when_output_and_graph_match(self):
+        read = runner.read_manifest
+
+        def altered_inventory(path):
+            document = read(path)
+            if path.parent.name == "inventory":
+                document["records"][0]["admission"]["source_capsule"]["capsule_digest"] = "sha256:" + "f" * 64
+            return document
+
+        with patch.object(runner, "read_manifest", altered_inventory):
+            report = runner.run_corpus(corpus(), runner.executable(NATIVE_BIN), self.node,
+                                       self.root / "altered", verify_native_graph=True)
+        result, = report["results"]
+        self.assertEqual(result["verdict"], "ERROR", result)
+        self.assertEqual(result["candidate"]["native_module_graph"]["status"], "matched")
+        self.assertEqual(result["candidate"]["differences"], ["worker_audit"])
+        self.assertEqual(result["candidate"]["worker_audit"]["status"], "capsule_mismatch")
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real graph review")
     def test_native_graph_review_tracks_each_package_root_and_condition_set(self):
         nested = case("nested", "packages/demo/src/main.js")
         nested["files"] = {"packages/demo/package.json": '{"type":"commonjs"}',
@@ -774,6 +948,13 @@ else:
         self.assertEqual(len(hashes), len(cases))
         review = report["results"][0]["module_graph_review"]
         self.assertEqual((review["project_root"], review["entry"]), ("packages/demo", "src/main.js"))
+        native = runner.run_corpus(corpus(*cases), runner.executable(NATIVE_BIN), self.node,
+                                   self.root / "native", verify_native_graph=True, frozen_module_symlinks=True)
+        self.assertEqual(native["passing_cases"], len(cases), native["results"])
+        for static, observed in zip(report["results"], native["results"], strict=True):
+            self.assertEqual(static["module_graph_review"]["input_hash"],
+                             observed["module_graph_review"]["input_hash"])
+            self.assertTrue(observed["candidate"]["worker_audit"]["capsule_matched"])
 
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real graph review")
     def test_native_graph_review_refuses_unresolved_imports_and_stale_operator_pins(self):

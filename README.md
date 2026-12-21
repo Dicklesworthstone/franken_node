@@ -1353,7 +1353,7 @@ remain in force.
 | Command | Purpose |
 |---|---|
 | `franken-node verify module <id>` | Verify a franken_node crate-src module contract (`api`, `cli`, …). Not guest JS conformance. The module id is handler-required so `--json` failures emit `verifier-cli-contract-v1` instead of a human clap error. Flags: `--json`. |
-| `franken-node verify source-graph [<project> <entrypoint>]` | Capture the bounded static module graph without executing guest code, or reconstruct it offline with `--replay-source-capsule PATH --expected-capsule-hash sha256:HEX`. Emits a content commitment without publisher or execution authority. Flags: `--json` (`franken-node/module-source-graph/v3`), `--allow-contained-symlinks`, repeatable `--conditions`, `--write-source-capsule NEW_PATH`. Replay retains the original capture options and rejects live-capture arguments. Exit 0 means the declared static scope is complete; incomplete replay/capture or errors exit 1. Missing/unsafe input errors use `franken-node/verify-source-graph-error-cli/v1`. Unix only. |
+| `franken-node verify source-graph [<project> <entrypoint>]` | Capture the bounded static module graph without executing guest code, or reconstruct it offline with `--replay-source-capsule PATH --expected-capsule-hash sha256:HEX`. Emits a content commitment without publisher or execution authority. Supports `--json` (`franken-node/module-source-graph/v3`), `--allow-contained-symlinks`, repeatable `--conditions` and `--write-source-capsule NEW_PATH`. Replay retains the original capture options and rejects live-capture arguments. Plain capture and replay exit 1 on an incomplete static graph. Explicit capsule export can exit 0 with `fully_resolved: false` when the engine validates all remaining requests as builtins or sealed lookup outcomes. Missing/unsafe input errors use `franken-node/verify-source-graph-error-cli/v1`. Unix only. |
 | `franken-node verify migration <id>` | Check a local migration record and its post-conditions. On Linux, supply an exact transaction ID, `--journal-sha256 <digest>` and `--attestation <report>` together to verify a signed, installed rewrite. The handler requires the ID so `--json` can report a missing ID as `verifier-cli-contract-v1`. Both modes report `live_rewrite=false` and `source=local_evidence_record`. |
 | `franken-node verify compatibility <target>` | Probe a concrete runtime (`node`, `bun`, `franken-node`). Profile names (`strict`, `balanced`, `legacy-risky`) fail closed and do not auto-PASS. The target is handler-required so `--json` failures emit `verifier-cli-contract-v1` instead of a human clap error. `node`/`bun` smoke is `console.log`; `franken-node` smoke is fixture JS through the embedded engine (`run --console-only`), not `--version` alone. Flags: `--json`. |
 | `franken-node verify corpus <path>` | Verify corpus schema and coverage. The corpus path is handler-required so `--json` failures emit `verifier-cli-contract-v1` instead of a human clap error. Flags: `--json`. |
@@ -4983,9 +4983,37 @@ guest starts. Check `incomplete_requests` for unresolved, nonliteral or
 runtime-required requests such as builtins. The full graph or command error
 is in `<case-id>/graph-review/execution/stdout.log`.
 
+For applications that use native builtins or catch package lookup errors,
+choose `--verify-native-graph`. The two review options are mutually exclusive.
+
+```bash
+python3 scripts/project_compat_runner.py --verify-native-graph \
+  --case builtin-through-dependency --case package-exports-encapsulation \
+  --bin ./target/release/franken-node --node node \
+  --artifacts-dir /tmp/native-graph-comparison
+```
+
+Before any guest runs, the engine must accept every literal request and
+export a new private `<case-id>/graph-review/source.capsule`. This file
+contains source bytes. Keep the artifact directory private. The runner
+recomputes the capsule digest, replays it from an empty directory and
+compares the entire graph against the export and the captured inputs.
+Unsupported builtins, nonliteral requests, missing static imports and
+pin mismatches stop the case before execution.
+
+Check `module_graph_review.fully_resolved` and `incomplete_requests` for
+requests that remain outside static resolution. For those graphs the export
+must succeed with `capsule_closure_verified` and source-only replay must
+return the same graph with exit 1. The runner pins the graph for each
+policy and enables `--audit-native-worker`. It checks the graph receipt
+and compares the admitted capsule digest, byte count and graph hash with
+the reviewed capsule. A matching capsule grants no write access. Failed
+worker audits still block a pass, even when output files match. Check
+`candidate.worker_audit.observations` for reported failed effect counts.
+
 The automatic pin checks consistency within a run. It cannot establish
 publisher identity or prior approval. To require an independently retained
-pin too, combine this option with `--frozen-module-graph-hash` for one case.
+pin too, combine either option with `--frozen-module-graph-hash` for one case.
 A mismatch stops the comparison before any guest executes.
 
 Pass `--frozen-modules` to the comparison runner to request captured module

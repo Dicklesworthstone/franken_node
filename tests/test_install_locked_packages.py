@@ -731,6 +731,17 @@ def test_native_installed_offline_scan_preserves_graph_and_strict_refusal(tmp_pa
     assert replay["verdict"] == "PASS", replay["results"]
     assert "installed_dependencies" not in replay
     assert replay["results"][0]["setup"]["trust_scan"] == result["profiles"]["balanced"]["setup"]["trust_scan"]
+    native = runner.run_corpus(runner.load_corpus(dest / "corpus.json"), binary, runner.executable("node"),
+                               tmp_path / "capsule", expected_corpus_sha256=report["corpus_sha256"],
+                               verify_native_graph=True, frozen_module_graph_hash=graph["input_hash"],
+                               scan_installed=True)
+    assert native["verdict"] == "PASS", native["results"]
+    observed, = native["results"]
+    assert observed["module_graph_review"]["fully_resolved"] is True
+    assert observed["module_graph_review"]["replay"]["exit_code"] == 0
+    assert observed["module_graph_review"]["input_hash"] == graph["input_hash"]
+    assert observed["candidate"]["worker_audit"]["capsule_matched"] is True
+    assert observed["setup"]["trust_scan"] == replay["results"][0]["setup"]["trust_scan"]
     assert not (project / ".franken-node").exists()
 
 

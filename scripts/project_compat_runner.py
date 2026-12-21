@@ -27,8 +27,11 @@ supervised process and its local provider calls in the isolated state store.
 Use --frozen-modules to run the native resolver on a captured source graph.
 Use --verify-module-graph to review each case before any guest executes,
 then require that exact graph for every selected native policy.
+Alternatively, --verify-native-graph exports and replays a private source
+capsule before guest execution. It accepts engine-validated builtin and
+sealed error routes and checks the capsule against each worker admission.
 For a single selected project, --frozen-module-graph-hash also pins that graph
-before execution. All three modes require a matching native receipt.
+before execution. All graph modes require a matching native receipt.
 For npm workspaces and pnpm installs, select each package link and the
 physical package it names, including transitive virtual-store packages. Pass
 --frozen-module-symlinks to exercise native contained-link resolution for
@@ -1128,8 +1131,26 @@ def graph_inputs_match(graph: dict, case: dict, root: PurePosixPath, output_dirs
     return any(module["id"] == graph["resolved_entrypoint"] for module in graph["modules"])
 
 
+def native_terminal_request(edge: dict) -> bool:
+    """Only the native exporter can decide which builtins the engine provides."""
+    if edge["target"] is not None or not isinstance(edge["specifier"], str):
+        return False
+    code = edge["error"]["code"]
+    if edge["state"] == "runtime_required":
+        return code == "ERR_RUNTIME_MODULE_REQUIRED"
+    if edge["state"] != "unresolved":
+        return False
+    if edge["kind"] in ("require", "require_resolve"):
+        missing = "MODULE_NOT_FOUND"
+    elif edge["kind"] in ("dynamic_import", "import_meta_resolve"):
+        missing = "ERR_MODULE_NOT_FOUND"
+    else:
+        return False
+    return code in (missing, "ERR_PACKAGE_PATH_NOT_EXPORTED", "ERR_PACKAGE_IMPORT_NOT_DEFINED")
+
+
 def check_source_graph(graph: dict, case: dict, contained: bool, pin: str | None,
-                       output_dirs: Sequence[str] = ()) -> dict:
+                       output_dirs: Sequence[str] = (), *, native_closure: bool = False) -> dict:
     """Check the v3 commitment independently of the subsequent run receipt."""
     root, entry = graph_operands(case)
     options = {"symlink_policy": "contained" if contained else "reject", "conditions": None}
@@ -1163,7 +1184,13 @@ def check_source_graph(graph: dict, case: dict, contained: bool, pin: str | None
         if state not in ("non_literal", "unresolved", "runtime_required"):
             return invalid
         states[state] = states.get(state, 0) + 1
-    if not graph["fully_resolved"] or graph["diagnostics"] or states:
+    if native_closure:
+        summary.update(fully_resolved=graph["fully_resolved"], incomplete_requests=states)
+        if (graph["diagnostics"] or graph["fully_resolved"] != (not states)
+                or any(not native_terminal_request(edge) for edge in graph["edges"]
+                       if edge["state"] in states)):
+            return {**summary, "status": "unresolved"}
+    elif not graph["fully_resolved"] or graph["diagnostics"] or states:
         return {**summary, "status": "unresolved", "incomplete_requests": states}
     if not graph_inputs_match(graph, case, root, output_dirs):
         return {**summary, "status": "input_mismatch"}
@@ -1172,12 +1199,67 @@ def check_source_graph(graph: dict, case: dict, contained: bool, pin: str | None
     return {**summary, "status": "matched"}
 
 
+def capsule_commitment(path: Path) -> tuple[str, int]:
+    """Recompute module_graph_capsule::digest over the private v1 file."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as source:
+        info = os.fstat(source.fileno())
+        size = info.st_size
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077
+                or not 12 < size <= 12 + (8 + 32) * 1024 * 1024):
+            raise ValueError("expected one private, bounded source capsule")
+        raw = source.read(size + 1)
+    if (len(raw) != size or raw[:8] != b"FNSGCAP1"
+            or not 0 < int.from_bytes(raw[8:12], "little") <= min(size - 12, 8 * 1024 * 1024)):
+        raise ValueError("invalid source capsule framing")
+    return digest(b"franken-node/module-source-capsule/v1\0" + size.to_bytes(8, "little") + raw), size
+
+
+def replay_native_graph(graph: dict, binary: Path, capsule: Path, limits: dict) -> dict:
+    """Remove export metadata and require exact offline reconstruction before any guest."""
+    if (graph.pop("capsule_closure_verified") is not True or graph.pop("capsule_path") != str(capsule)
+            or not isinstance(graph.get("input_hash"), str) or not GRAPH_PIN.fullmatch(graph["input_hash"])
+            or type(graph.get("fully_resolved")) is not bool):
+        return {"status": "invalid_export"}
+    commitment, size = capsule_commitment(capsule)
+    if not hmac.compare_digest(graph.pop("capsule_digest"), commitment):
+        return {"status": "capsule_mismatch"}
+    directory = capsule.parent / "replay"
+    workspace = directory / "empty"
+    workspace.mkdir(parents=True)
+    command = [str(binary), "verify", "source-graph", "--json",
+               "--replay-source-capsule", str(capsule), "--expected-capsule-hash", commitment]
+    receipt = supervise(command, directory / "execution", cwd=workspace, **limits)
+    result = {"replay": observation(receipt), "status": "replay_failed"}
+    # Replay is a source-only inspection. Exit 1 is expected precisely when
+    # native export succeeded with routes the static inspector cannot resolve.
+    expected = ("completed", 0) if graph["fully_resolved"] else ("runtime_failed", 1)
+    if ((receipt["outcome"], receipt["runtime_exit_code"]) != expected
+            or not receipt["output_complete"] or not receipt["stdin_delivery_complete"]):
+        return result
+    try:
+        replayed = json.loads(Path(receipt["stdout_path"]).read_text(encoding="utf-8"),
+                              object_pairs_hook=unique_pairs)
+        if (json.dumps(graph, allow_nan=False) != json.dumps(replayed, allow_nan=False)
+                or capsule_commitment(capsule) != (commitment, size)):
+            return {**result, "status": "replay_mismatch"}
+    except (OSError, ValueError, RecursionError):
+        return result
+    return {"replay": result["replay"], "capsule_closure_verified": True,
+            "capsule": {"capsule_digest": commitment, "capsule_bytes": size,
+                        "graph_input_hash": graph["input_hash"]}}
+
+
 def review_module_graph(case: dict, binary: Path, directory: Path, limits: dict,
-                        output_dirs: Sequence[str], contained: bool, pin: str | None) -> dict:
+                        output_dirs: Sequence[str], contained: bool, pin: str | None,
+                        *, native: bool = False) -> dict:
     workspace = directory / "project"
     stage(case, workspace, output_dirs)
     root, entry = graph_operands(case)
     command = [str(binary), "verify", "source-graph", "--json"]
+    capsule = directory.absolute() / "source.capsule"
+    if native:
+        command.extend(["--write-source-capsule", str(capsule)])
     if contained:
         command.append("--allow-contained-symlinks")
     command.extend(f"--conditions={name}" for name in case.get("conditions", []))
@@ -1187,12 +1269,20 @@ def review_module_graph(case: dict, binary: Path, directory: Path, limits: dict,
     if (receipt["outcome"] not in ("completed", "runtime_failed")
             or not receipt["output_complete"] or not receipt["stdin_delivery_complete"]):
         return {**result, "status": "execution_incomplete"}
+    if native and (receipt["outcome"] != "completed" or receipt["runtime_exit_code"] != 0):
+        return {**result, "status": "export_failed"}
     try:
         # A graph with many resolver probes can exceed the corpus size limit.
         # The watchdog has already enforced the per-stream byte limit.
         graph = json.loads(Path(receipt["stdout_path"]).read_text(encoding="utf-8"),
                            object_pairs_hook=unique_pairs)
-        result.update(check_source_graph(graph, case, contained, pin, output_dirs))
+        if native:
+            if not isinstance(graph, dict):
+                return {**result, "status": "invalid_export"}
+            result.update(replay_native_graph(graph, binary, capsule, limits))
+            if "status" in result:
+                return result
+        result.update(check_source_graph(graph, case, contained, pin, output_dirs, native_closure=native))
     except (KeyError, OSError, TypeError, ValueError, RecursionError):
         result["status"] = "invalid"
     if (result["status"] != "unresolved"
@@ -1340,8 +1430,26 @@ def worker_views_match(views: dict, admission: dict, outcome: dict, pid: int) ->
             == worker["reconciled_provider_calls"])
 
 
+def failed_worker_effects(path: Path, name: str, session: str) -> dict:
+    """Keep the CLI's failed effect count without exporting free-form error text."""
+    try:
+        view = read_manifest(path)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if (isinstance(view, dict) and view.get("ok") is False
+            and view.get("schema_version") == "franken-node/runtime-worker-audit-cli/v1"
+            and view.get("command") == "runtime." + name
+            and view.get("source") == "authenticated_native_session"
+            and view.get("session_nonce") == session
+            and isinstance(view.get("incomplete_reasons"), list)
+            and "terminal_effects_unproven" in view["incomplete_reasons"]
+            and type(view.get("failed_effect_count")) is int and view["failed_effect_count"] > 0):
+        return {"failed_effect_count": view["failed_effect_count"]}
+    return {}
+
+
 def audit_worker(case: dict, binary: Path, candidate: Path, env: dict, limits: dict,
-                 window_ns: tuple[int, int], leg: dict) -> dict:
+                 window_ns: tuple[int, int], leg: dict, reviewed_capsule: dict | None = None) -> dict:
     """Correlate the fresh local inventory with the PID captured by the launch watchdog."""
     workspace = candidate / "project"
     root, entry = graph_operands(case)
@@ -1349,12 +1457,17 @@ def audit_worker(case: dict, binary: Path, candidate: Path, env: dict, limits: d
     observations = {}
     result = {"status": "invalid", "observations": observations}
 
-    def probe(name: str, *args: str) -> dict | None:
+    def probe(name: str, *args: str, session: str | None = None) -> dict | None:
+        if session is not None:
+            args = (*args, "--session", session)
         receipt = supervise([str(binary), *args, "--json"], candidate / "worker-audit" / name,
                             cwd=workspace, env=env, **limits)
         observations[name] = transcript_leg(observation(receipt))
-        if (receipt["outcome"] != "completed" or receipt["runtime_exit_code"] != 0
-                or not receipt["output_complete"] or not receipt["stdin_delivery_complete"]):
+        if not receipt["output_complete"] or not receipt["stdin_delivery_complete"]:
+            return None
+        if receipt["outcome"] != "completed" or receipt["runtime_exit_code"] != 0:
+            if session and receipt["outcome"] == "runtime_failed" and receipt["runtime_exit_code"] == 1:
+                observations[name].update(failed_worker_effects(Path(receipt["stdout_path"]), name, session))
             return None
         return read_manifest(Path(receipt["stdout_path"]))
 
@@ -1375,14 +1488,22 @@ def audit_worker(case: dict, binary: Path, candidate: Path, env: dict, limits: d
                 or (entry != "." and admission["entrypoint"] != str(project / entry))
                 or not window_ns[0] <= receipt_time_ns(admission["admitted_at"]) <= window_ns[1]):
             return {**result, "status": "mismatch"}
-        if graph := leg.get("native_module_graph"):
-            if (graph["status"] != "matched"
+        graph = leg.get("native_module_graph")
+        if reviewed_capsule is not None:
+            admitted = admission.get("source_capsule")
+            if (not isinstance(admitted, dict)
+                    or type(admitted.get("capsule_bytes")) is not int
+                    or any(admitted.get(k) != v for k, v in reviewed_capsule.items())):
+                return {**result, "status": "capsule_mismatch"}
+            result["capsule_matched"] = True
+        # A failed run can omit the receipt graph. Keep both observations even
+        # when this prevents the admission from matching the receipt.
+        views = {name: probe(name, "runtime", name, session=nonce)
+                 for name in ("supervision-audit", "region-quiescence-audit")}
+        if graph is not None or reviewed_capsule is not None:
+            if (not graph or graph["status"] != "matched"
                     or admission["source_capsule"]["graph_input_hash"] != graph["graph_input_hash"]):
                 return {**result, "status": "mismatch"}
-        # A nonzero supervision result is still evidence. Retain the region
-        # report alongside it, even for an interrupted or unfinished worker.
-        views = {name: probe(name, "runtime", name, "--session", nonce)
-                 for name in ("supervision-audit", "region-quiescence-audit")}
         if outcome is None or None in views.values():
             return {**result, "status": "incomplete"}
         if (not receipt_time_ns(admission["admitted_at"]) <= receipt_time_ns(outcome["observed_at"]) <= window_ns[1]
@@ -1402,7 +1523,8 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                       output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
                       output_roots: Sequence[str] = (), require_native_receipt: bool = False,
                       frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
-                      scan_installed: bool = False, audit_native_worker: bool = False) -> dict[str, Any]:
+                      scan_installed: bool = False, audit_native_worker: bool = False,
+                      reviewed_capsule: dict | None = None) -> dict[str, Any]:
     frozen_modules = frozen_modules or frozen_module_graph_hash is not None
     require_native_receipt = require_native_receipt or frozen_modules or scan_installed or audit_native_worker
     candidate = directory / "candidate"
@@ -1503,7 +1625,8 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         if receipt.get("execution_failed"):
             leg["differences"].append("native_execution_failure")
     if audit_native_worker:
-        audit = leg["worker_audit"] = audit_worker(case, binary, candidate, env, limits, (started_ns, ended_ns), leg)
+        audit = leg["worker_audit"] = audit_worker(
+            case, binary, candidate, env, limits, (started_ns, ended_ns), leg, reviewed_capsule)
         if audit["status"] != "matched":
             leg["differences"].append("worker_audit")
         elif audit["outcome_kind"] != "completed" and "native_execution_failure" not in leg["differences"]:
@@ -1615,7 +1738,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
         "staged_output_dirs_sha256": report.get("staged_output_dirs_sha256"),
     }
     for field in ("installed_dependencies", "native_receipt_required", "frozen_modules_requested",
-                  "frozen_module_graph_hash", "verify_module_graph", "scan_installed", "audit_native_worker"):
+                  "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph",
+                  "scan_installed", "audit_native_worker"):
         if field in report:
             binding[field] = report[field]
     with path.open("xb") as output:
@@ -1641,9 +1765,12 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
                 if "module_graph_review" in row:
                     review = row["module_graph_review"]
                     record["module_graph_review"] = {
-                        **{k: v for k, v in review.items() if k not in ("project_root", "entry", "observation")},
+                        **{k: v for k, v in review.items()
+                           if k not in ("project_root", "entry", "observation", "replay")},
                         "observation": transcript_leg(review["observation"]),
                     }
+                    if "replay" in review:
+                        record["module_graph_review"]["replay"] = transcript_leg(review["replay"])
                 for role in ("setup", "candidate"):
                     if role in native:
                         record[role] = transcript_leg(native[role])
@@ -1664,20 +1791,25 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              output_roots: Sequence[str] = (), require_native_receipt: bool = False,
              frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
              verify_module_graph: bool = False, scan_installed: bool = False,
-             audit_native_worker: bool = False) -> dict[str, Any]:
+             audit_native_worker: bool = False, verify_native_graph: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
                               "case_sha256": digest(encoded(case))}
     directory.mkdir()
     (directory / "case.json").write_bytes(encoded(case))
-    if verify_module_graph:
+    reviewed_capsule = None
+    if verify_module_graph or verify_native_graph:
         review = result["module_graph_review"] = review_module_graph(
             case, binary, directory / "graph-review", limits, output_dirs,
-            frozen_module_symlinks and bool(case.get("package_links")), frozen_module_graph_hash)
+            frozen_module_symlinks and bool(case.get("package_links")), frozen_module_graph_hash,
+            native=verify_native_graph)
         if review["status"] != "matched" or limits["cancellation"].signum is not None:
             # Like staging failures, this shared failure applies to every policy.
             result["verdict"] = "CANCELLED" if limits["cancellation"].signum is not None else "ERROR"
             return result
         frozen_module_graph_hash = review["input_hash"]
+        if verify_native_graph:
+            reviewed_capsule = review["capsule"]
+            audit_native_worker = True
     entry = "." if case["entry"] == "." else "./" + case["entry"]
     reference_verdict = "PASS"
     for role, executable in references.items():
@@ -1708,7 +1840,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             result["reference"], output_files, output_dirs, output_roots,
             require_native_receipt=require_native_receipt, frozen_modules=frozen_modules,
             frozen_module_graph_hash=frozen_module_graph_hash, scan_installed=scan_installed,
-            audit_native_worker=audit_native_worker)
+            audit_native_worker=audit_native_worker, reviewed_capsule=reviewed_capsule)
 
     if policy != "all":
         result.update(run_profile(policy, directory))
@@ -1808,6 +1940,7 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 frozen_modules=report.get("frozen_modules_requested", False),
                 frozen_module_graph_hash=report.get("frozen_module_graph_hash"),
                 verify_module_graph=report.get("verify_module_graph", False),
+                verify_native_graph=report.get("verify_native_graph", False),
                 scan_installed=report.get("scan_installed", False),
                 audit_native_worker=report.get("audit_native_worker", False),
             )
@@ -1825,7 +1958,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                require_native_receipt: bool = False,
                frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
                verify_module_graph: bool = False, scan_installed: bool = False,
-               audit_native_worker: bool = False,
+               audit_native_worker: bool = False, verify_native_graph: bool = False,
                grant_outputs: Sequence[Sequence[str]] = (),
                stage_output_dirs: Sequence[Sequence[str]] = (),
                grant_output_roots: Sequence[Sequence[str]] = (),
@@ -1842,7 +1975,10 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                reference_change: str | None = None) -> dict[str, Any]:
     validate_corpus(corpus)
     reject_runtime_overrides()
-    frozen_modules = frozen_modules or verify_module_graph
+    if verify_module_graph and verify_native_graph:
+        raise ValueError("--verify-module-graph and --verify-native-graph are mutually exclusive")
+    audit_native_worker = audit_native_worker or verify_native_graph
+    frozen_modules = frozen_modules or verify_module_graph or verify_native_graph
     if frozen_module_graph_hash is not None:
         if not isinstance(frozen_module_graph_hash, str) or not GRAPH_PIN.fullmatch(frozen_module_graph_hash):
             raise ValueError("--frozen-module-graph-hash requires sha256: and 64 lowercase hex digits")
@@ -1936,6 +2072,9 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         report["frozen_modules_requested"] = True
     if verify_module_graph:
         report["verify_module_graph"] = True
+    if verify_native_graph:
+        report["verify_native_graph"] = True
+        report["claim_scope"] += "; source capsule replay and native admission comparison"
     if audit_native_worker:
         report["audit_native_worker"] = True
         report["claim_scope"] += "; direct worker and local provider calls only"
@@ -2093,8 +2232,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                              "Every captured file inside must have an expected file assertion.")
     parser.add_argument("--frozen-modules", action="store_true",
                         help="run native cases from captured modules and require a receipted module graph")
-    parser.add_argument("--verify-module-graph", action="store_true",
-                        help="verify each case before guest execution and pin its hash for every native policy")
+    review = parser.add_mutually_exclusive_group()
+    review.add_argument("--verify-module-graph", action="store_true",
+                        help="require a fully resolved static graph and pin its hash for every native policy")
+    review.add_argument("--verify-native-graph", action="store_true",
+                        help="export and replay a private source capsule before guest execution, pin its graph "
+                             "and check every worker admission. Implies --audit-native-worker.")
     parser.add_argument("--audit-native-worker", action="store_true",
                         help="require a fresh receipt and both runtime audits for the observed native worker")
     parser.add_argument("--frozen-module-graph-hash", metavar="SHA256",
@@ -2131,7 +2274,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 frozen_module_symlinks=args.frozen_module_symlinks, compare_filesystem=args.compare_filesystem,
                 require_native_receipt=args.require_native_receipt,
                 frozen_modules=args.frozen_modules, frozen_module_graph_hash=args.frozen_module_graph_hash,
-                verify_module_graph=args.verify_module_graph, scan_installed=args.scan_installed,
+                verify_module_graph=args.verify_module_graph, verify_native_graph=args.verify_native_graph,
+                scan_installed=args.scan_installed,
                 audit_native_worker=args.audit_native_worker,
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
                 grant_output_roots=args.grant_output_root,
