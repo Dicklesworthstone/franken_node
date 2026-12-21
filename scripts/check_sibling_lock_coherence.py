@@ -7,6 +7,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -944,11 +945,34 @@ def check_locked_offline(cargo_lock: Path, expected_digest: str | None) -> dict[
     manifest = root / "Cargo.toml"
     if not manifest.is_file():
         return {**check, "detail": "missing Cargo.toml beside the selected Cargo.lock"}
+    # --cargo-lock can point outside this checkout. Entering that directory
+    # would otherwise select its rustup default (or an ambient override).
     try:
+        with (ROOT / "rust-toolchain.toml").open("rb") as source:
+            channel = tomllib.load(source)["toolchain"]["channel"]
+        if not isinstance(channel, str) or not re.fullmatch(r"nightly-\d{4}-\d{2}-\d{2}", channel):
+            raise ValueError("expected a dated nightly channel")
+        datetime.date.fromisoformat(channel.removeprefix("nightly-"))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return {**check, "detail": f"invalid repository rust-toolchain.toml: {error}"}
+    check["toolchain"] = channel
+    env = {**os.environ, "RUSTUP_TOOLCHAIN": channel, "RUSTUP_AUTO_INSTALL": "0",
+           "CARGO_NET_OFFLINE": "true", "RUSTC": "rustc"}
+    try:
+        for tool in ("cargo", "rustc"):
+            version = subprocess.run(
+                [tool, f"+{channel}", "--version"], env=env, cwd=root,
+                capture_output=True, timeout=15, check=False,
+            )
+            text = version.stdout.decode("utf-8", errors="replace").strip()
+            if version.returncode or not text.startswith(f"{tool} ") or "-nightly" not in text:
+                reason = version.stderr.decode("utf-8", errors="replace").strip() or text
+                return {**check, "detail": f"cannot verify {tool} +{channel}: {reason[-2048:]}"}
+            check[f"{tool}_version"] = text
         proc = subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--locked", "--offline",
+            ["cargo", f"+{channel}", "metadata", "--format-version", "1", "--locked", "--offline",
              "--manifest-path", str(manifest)],
-            cwd=root, capture_output=True, timeout=120, check=False,
+            env=env, cwd=root, capture_output=True, timeout=120, check=False,
         )
         if proc.returncode:
             diagnostic = proc.stderr.decode("utf-8", errors="replace").strip()[-2048:]
@@ -1056,7 +1080,7 @@ def main() -> int:
     parser.add_argument("--no-local-git", action="store_true")
     parser.add_argument(
         "--locked-offline", action="store_true",
-        help="Also run cargo metadata --locked --offline in the selected Cargo.lock workspace",
+        help="Run cargo metadata --locked --offline with the repository's pinned nightly in the selected workspace",
     )
     parser.add_argument(
         "--strict-single-gen",
@@ -1118,6 +1142,9 @@ def main() -> int:
             f"locked metadata {report['locked_metadata_status']}"
         )
         for check in report["checks"]:
+            if "toolchain" in check:
+                tools = ("toolchain", "cargo_version", "rustc_version")
+                print("  " + "  ".join(check[key] for key in tools if key in check))
             if not check["pass"]:
                 print(f"  [FAIL] {check['check']}: {check['detail']}")
     return 0 if report["overall_pass"] else 1

@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -54,9 +56,13 @@ class TestCheckSiblingLockCoherence(unittest.TestCase):
                            capture_output=True, check=True, timeout=30)
             lock = root / "Cargo.lock"
             original = lock.read_bytes()
+            # Neither the caller's override nor an alternate workspace pin
+            # should select a different resolver for the same lock.
+            (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "stable"\n', encoding="utf-8")
+            env = dict(os.environ, RUSTUP_TOOLCHAIN="stable", RUSTUP_AUTO_INSTALL="0")
             command = [sys.executable, str(SCRIPT), "--cargo-lock", str(lock),
                        "--no-local-git", "--locked-offline", "--json", "--structured-logs-jsonl"]
-            clean = subprocess.run(command, capture_output=True, timeout=30, check=False)
+            clean = subprocess.run(command, env=env, capture_output=True, timeout=30, check=False)
             self.assertEqual(clean.returncode, 0, (clean.stdout, clean.stderr))
             report = json.loads(clean.stdout)
             self.assertEqual(report["locked_metadata_status"], "coherent")
@@ -65,21 +71,56 @@ class TestCheckSiblingLockCoherence(unittest.TestCase):
             self.assertEqual(check["lock_sha256"], hashlib.sha256(original).hexdigest())
             self.assertEqual(check["resolved_packages"], 8)
             self.assertEqual(check["workspace_members"], 1)
+            channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+            self.assertEqual(check["toolchain"], channel)
+            event = json.loads(clean.stderr.splitlines()[-2])
+            self.assertEqual(event, {"event_code": "SIBLING_LOCK_CHECK", **check})
+            # Resolve the reference commands from the real project directory
+            # without a command-line or environment toolchain override.
+            reference = env.copy()
+            reference.pop("RUSTUP_TOOLCHAIN")
+            for tool in ("cargo", "rustc"):
+                version = subprocess.check_output([tool, "--version"], env=reference,
+                                                  cwd=ROOT, timeout=15, text=True).strip()
+                self.assertEqual(check[f"{tool}_version"], version)
+                self.assertIn("-nightly", version)
+            human = subprocess.check_output(command[:-2], env=env, timeout=30, text=True)
+            for key in ("toolchain", "cargo_version", "rustc_version"):
+                self.assertIn(check[key], human)
+            self.assertEqual(lock.read_bytes(), original)
             mismatch = mod.check_locked_offline(lock, hashlib.sha256(original + b"\n").hexdigest())
             self.assertFalse(mismatch["pass"])
             self.assertIn("changed during verification", mismatch["detail"])
 
             changed = base / "fastapi-http/Cargo.toml"
             changed.write_text(changed.read_text().replace("0.7.0", "0.7.1"))
-            drift = subprocess.run(command, capture_output=True, timeout=30, check=False)
+            drift = subprocess.run(command, env=env, capture_output=True, timeout=30, check=False)
             self.assertEqual(drift.returncode, 1, (drift.stdout, drift.stderr))
             failed = json.loads(drift.stdout)
             self.assertEqual(failed["checks"][:-1], report["checks"][:-1])
             self.assertEqual(failed["locked_metadata_status"], "failed")
             self.assertEqual(failed["failure_code"], "ERR_SIBLING_LOCK_COHERENCE:cargo_metadata:locked_offline")
             self.assertIn("--locked", failed["checks"][-1]["detail"])
+            self.assertEqual(failed["checks"][-1]["toolchain"], channel)
             self.assertEqual(json.loads(drift.stderr.splitlines()[-1])["failure_code"], failed["failure_code"])
             self.assertEqual(lock.read_bytes(), original)
+
+    def test_locked_offline_requires_a_dated_repository_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / "Cargo.lock"
+            lock.write_bytes(b"version = 4\n")
+            (root / "Cargo.toml").write_text("[workspace]\n")
+            digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+            for pin in (None, b"[", b"[toolchain]", b'[toolchain]\nchannel = "nightly"',
+                        b'[toolchain]\nchannel = "nightly-2026-02-31"', b"[toolchain]\nchannel = 1"):
+                with self.subTest(pin=pin), mock.patch.object(mod, "ROOT", root):
+                    if pin is not None:
+                        (root / "rust-toolchain.toml").write_bytes(pin)
+                    result = mod.check_locked_offline(lock, digest)
+                    self.assertFalse(result["pass"])
+                    self.assertIn("rust-toolchain.toml", result["detail"])
+                    self.assertEqual(lock.read_bytes(), b"version = 4\n")
 
     def test_locked_offline_never_falls_back_to_the_callers_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -44,9 +44,15 @@ python3 scripts/check_sibling_lock_coherence.py --locked-offline --json
 The default check inspects pins, lock entries and static workflow references.
 On a static pass, `locked_metadata_status` is `not_run`. Adding
 `--locked-offline` runs `cargo metadata --locked --offline` against the
-workspace beside the selected `Cargo.lock`. The report records its lock digest
-and resolved package count on success. A stale lock or missing cached crate
-fails the check. Inspect the Cargo diagnostic and the bootstrap receipt before
+workspace beside the selected `Cargo.lock`. It selects the dated nightly in
+this repository's `rust-toolchain.toml`, even when `--cargo-lock` points
+at a workspace with a different default. Install that nightly in advance.
+Automatic toolchain installation is disabled during the check.
+
+The `cargo_metadata:locked_offline` check reports the channel and the Cargo
+and rustc versions. A successful resolution also records the lock digest
+and resolved package count. A stale lock or missing cached crate fails
+the check. Inspect the Cargo diagnostic and the bootstrap receipt before
 changing any pins. A successful resolution still needs the source receipt to
 identify the sibling revisions and a separate build to prove compilation.
 
