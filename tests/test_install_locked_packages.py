@@ -590,6 +590,186 @@ def test_native_installed_no_bin_links_pins_the_library_and_replays_without_cach
     assert "installed_dependencies" not in json.loads((tmp_path / "replay/observations.jsonl").read_bytes())
 
 
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("omit_dev", [False, True])
+def test_omit_optional_keeps_required_peers_and_dev_optional_until_both_selections(tmp_path, version, omit_dev):
+    project, cache, archives = v2_fixture(tmp_path) if version == 2 else fixture(tmp_path, development=True)
+    options = ["--omit-optional"]
+    if omit_dev:
+        options.append("--omit-dev")
+    # The tool needs extra even though the application's own edge is optional.
+    # Its optional cyclic child never needs an archive for this selection.
+    retained = archives[:4] if omit_dev else archives[:6]
+    result = invoke(project, cache, retained, *options)
+    tool = "node_modules/@tools/build"
+    child = tool + "/node_modules/node-addon-api"
+    extra = "node_modules/extra"
+    assert result["lockfile_version"] == version
+    assert result["cache_imports"] == len(retained)
+    assert result["omitted_optional"] == ([extra] if omit_dev else [child])
+    assert result.get("omitted_dev", []) == ([tool, child] if omit_dev else [])
+    packages = {pkg["path"] for pkg in result["packages"]}
+    assert len(packages) == len(retained) + (version == 2)
+    assert (tool in packages) == (extra in packages) == (not omit_dev)
+    assert child not in packages
+    targets = {(edge["from"], edge["name"]): edge["to"] for edge in result["routes"]}
+    assert targets["node_modules/@fixture/dual", "peer"] == "node_modules/peer"
+    assert targets["", "extra"] == (None if omit_dev else extra)
+    if not omit_dev:
+        assert targets[tool, "extra"] == extra
+        assert targets[tool, "node-addon-api"] is None
+    assert all(src in packages | {""} and (dst is None or dst in packages)
+               for (src, _), dst in targets.items())
+    verified = invoke(project, cache, (), "--verify-only", *options)
+    assert verified["tree_sha256"] == result["tree_sha256"] and verified["cache_imports"] == 0
+    assert verified["routes"] == result["routes"]
+    scan = [sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project)]
+    verify = ["--verify-installed-cache", str(cache), *options]
+    baseline = json.loads(subprocess.check_output([*scan, "--json"], timeout=15))
+    observed = json.loads(subprocess.check_output([*scan, *verify, "--json"], timeout=15))
+    assert baseline["dependencies"] == observed["dependencies"]
+    assert baseline["summary"] == observed["summary"]
+    assert any(dep["package_path"] == child and dep["risk_level"] == "critical"
+               for dep in observed["dependencies"])
+    info = observed["installed_dependencies"]
+    assert info["omit_optional"] and info["omitted_optional_count"] == 1
+    assert info["package_count"] == len(packages) and info["tree_sha256"] == result["tree_sha256"]
+    assert "Omitted 1 optional placement from" in subprocess.check_output([*scan, *verify], text=True, timeout=15)
+
+
+@pytest.mark.parametrize("constraint", ["*", "^1"])
+def test_omit_optional_rechecks_hoisted_fallback_before_reading_any_archive(tmp_path, constraint):
+    project, cache, archives = fixture(tmp_path)
+    lock = project / "package-lock.json"
+    doc = json.loads(lock.read_bytes())
+    dual = "node_modules/@fixture/dual"
+    nested = dual + "/node_modules/leaf"
+    doc["packages"][nested]["optional"] = True
+    record = doc["packages"][dual]
+    del record["dependencies"]
+    record["optionalDependencies"] = {"leaf": constraint}
+    manifest = {"name": "@fixture/dual", "version": "1.1.0", "optionalDependencies": {"leaf": constraint},
+                "peerDependencies": record["peerDependencies"], "peerDependenciesMeta": record["peerDependenciesMeta"]}
+    raw = archive([("package.json", json.dumps(manifest)), ("index.js", 'module.exports = require("leaf");')])
+    record["integrity"] = sri(raw)
+    lock.write_text(json.dumps(doc))
+    if constraint == "^1":
+        invoke(project, cache, (), "--omit-optional", error="version_conflict")
+        assert not cache.exists() and not (project / "node_modules").exists()
+        return
+    replacement = tmp_path / "dual.tgz"
+    replacement.write_bytes(raw)
+    installed = invoke(project, cache, [replacement, archives[2], archives[3]], "--omit-optional")
+    assert installed["omitted_optional"] == [nested, "node_modules/extra"]
+    assert {"from": dual, "section": "optionalDependencies", "name": "leaf",
+            "to": "node_modules/leaf"} in installed["routes"]
+    assert subprocess.check_output(["node", "--no-global-search-paths", "-p", "require('@fixture/dual')"],
+                                   cwd=project, timeout=10) == b"outer\n"
+
+
+def test_omit_optional_excludes_optional_peers_and_their_required_children_without_cache(tmp_path):
+    root = {"peerDependencies": {"plugin": "^1"}, "peerDependenciesMeta": {"plugin": {"optional": True}}}
+    plugin = {"version": "1.0.0", "integrity": sri(b"plugin"), "optional": True,
+              "dependencies": {"helper": "1"}}
+    helper = {"version": "1.0.0", "integrity": sri(b"helper"), "optional": True}
+    project = tmp_path / "app"
+    project.mkdir()
+    (project / "package.json").write_text(json.dumps(root))
+    (project / "package-lock.json").write_text(json.dumps({
+        "lockfileVersion": 3, "packages": {"": root, "node_modules/plugin": plugin, "node_modules/helper": helper}}))
+    cache = tmp_path / "cache"
+    invoke(project, cache, error="cache_miss")
+    result = invoke(project, cache, (), "--omit-optional")
+    assert result["packages"] == []
+    assert result["omitted_optional"] == ["node_modules/helper", "node_modules/plugin"]
+    assert result["routes"] == [{"from": "", "section": "peerDependencies", "name": "plugin", "to": None}]
+    assert not cache.exists() and (project / "node_modules").is_dir() and not read_tree(project)
+    assert invoke(project, cache, (), "--verify-only", "--omit-optional")["file_count"] == 0
+
+
+@pytest.mark.parametrize("change,error", [
+    ({"optional": False}, "dev_conflict"),
+    ({"devOptional": True}, "dev_conflict"),
+    ({"integrity": "sha512-invalid"}, "unsupported_integrity"),
+    ({"hasInstallScript": True}, "lifecycle_denied"),
+    ({"gypfile": True}, "native_denied"),
+    ({"cpu": ["arm64"]}, "unsupported_metadata"),
+    ({"dependencies": {"missing": "1"}}, "missing_dependency"),
+])
+def test_omit_optional_rejects_bad_metadata_even_on_omitted_placements(tmp_path, change, error):
+    project, cache, archives = fixture(tmp_path)
+    lock = project / "package-lock.json"
+    doc = json.loads(lock.read_bytes())
+    doc["packages"]["node_modules/extra"].update(change)
+    lock.write_text(json.dumps(doc))
+    invoke(project, cache, archives[:4], "--omit-optional", error=error)
+    assert not cache.exists() and not (project / "node_modules").exists()
+
+
+def test_omit_optional_checks_tree_and_requires_explicit_cache_verification(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives[:4], error="cache_miss")
+    assert not (project / "node_modules").exists()
+    invoke(project, cache, archives, "--omit-optional", error="unexpected_archive")
+    invoke(project, cache, archives)
+    full = read_tree(project)
+    invoke(project, cache, (), "--omit-optional", error="tree_conflict")
+    assert full == read_tree(project)
+    output = tmp_path / "runs"
+    scanner = [sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project), "--json"]
+    compare = [sys.executable, str(runner.__file__), "--project-dir", str(project), "--project-contract",
+               str(project_request(tmp_path)), "--artifacts-dir", str(output), "--bin", sys.executable]
+    for cmd in (scanner, compare):
+        for options, reason in [([], "--verify-installed-cache"),
+                                (["--verify-installed-cache", str(cache)], "tree_conflict")]:
+            result = subprocess.run([*cmd, "--omit-optional", *options], capture_output=True,
+                                    timeout=15, text=True, check=False)
+            assert result.returncode == 2 and reason in result.stdout, (result.stdout, result.stderr)
+            assert not output.exists()
+
+
+@pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for real npm execution")
+def test_native_installed_omit_optional_observes_missing_route_and_executes_fallback(tmp_path, capsys):
+    project, cache, archives = fixture(tmp_path, development=True)
+    options = ["--omit-dev", "--omit-optional"]
+    installed = invoke(project, cache, archives[:4], *options)
+    (project / "app.cjs").write_text("""
+let extra;
+try {
+    extra = require("extra");
+} catch (error) {
+    if (error.code !== "MODULE_NOT_FOUND") throw error;
+    extra = "fallback";
+}
+console.log(require("@fixture/dual") + ":" + extra);
+""")
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({
+        "schema_version": runner.CAPTURE_SCHEMA, "id": "fallback", "category": "npm",
+        "entry": "app.cjs", "sources": ["app.cjs"],
+        "expected": {"stdout": "require:inner:peer:fallback\n", "stderr": "", "exit_code": 0},
+    }))
+    dest = tmp_path / "verified"
+    status = runner.main(["--project-dir", str(project), "--project-contract", str(request),
+                          "--verify-installed-cache", str(cache), *options, "--verify-native-graph",
+                          "--bin", os.environ["FRANKEN_NODE_BIN"], "--artifacts-dir", str(dest)])
+    checked = json.loads(capsys.readouterr().out)
+    assert status == 0 and checked["verdict"] == "PASS", checked["results"]
+    row = json.loads((dest / "observations.jsonl").read_bytes())
+    info = row["installed_dependencies"]
+    assert info == checked["installed_dependencies"] and info["tree_sha256"] == installed["tree_sha256"]
+    assert info["omit_optional"] and info["omitted_optional_count"] == 1
+    assert info["omit_dev"] and info["omitted_dev_count"] == 2
+    assert row["candidate"]["worker_audit"]["capsule_matched"] is True
+    path = dest / "fallback"
+    graph = runner.read_manifest(path / "graph-review/replay/execution/stdout.log")
+    edge, = [e for e in graph["edges"] if e["specifier"] == "extra"]
+    assert edge["target"] is None and edge["error"]["code"] == "MODULE_NOT_FOUND"
+    for role in ("candidate", "reference"):
+        assert (path / role / "execution/stdout.log").read_bytes() == b"require:inner:peer:fallback\n"
+        assert read_tree(path / role / "project") == read_tree(project)
+
+
 def test_omit_dev_keeps_shared_and_peer_routes_without_reading_tool_archives(tmp_path):
     project, cache, archives = fixture(tmp_path, development=True)
     source = tmp_path / "source"

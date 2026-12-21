@@ -244,8 +244,8 @@ def reachable(outgoing, checkpoint):
     return reached
 
 
-def runtime_placements(packages, requests, routes, checkpoint):
-    """Derive development-only placements from the validated routes, never from flags alone."""
+def placement_sets(packages, requests, routes, checkpoint):
+    """Derive all three reduced trees from the validated routes, never from flags alone."""
     runtime_edges = {}
     required_edges = {}
     required_runtime_edges = {}
@@ -274,7 +274,7 @@ def runtime_placements(packages, requests, routes, checkpoint):
                                ("devOptional", dev_optional)):
             require(record.get(flag, False) == expected,
                     "dev_conflict", f"{path} {flag} flag disagrees with the locked routes")
-    return runtime
+    return runtime, required, required_runtime
 
 
 def check_v2_projection(lock, locations, requests, checkpoint):
@@ -338,7 +338,7 @@ def bin_commands(record, name, where):
     return result
 
 
-def plan(inputs, checkpoint, *, omit_dev=False, no_bin_links=False):
+def plan(inputs, checkpoint, *, omit_dev=False, omit_optional=False, no_bin_links=False):
     filename, manifest_raw, lock_raw = inputs
     manifest = inventory.parse_metadata_object(manifest_raw, "package.json")
     lock = inventory.parse_metadata_object(lock_raw, filename)
@@ -379,13 +379,22 @@ def plan(inputs, checkpoint, *, omit_dev=False, no_bin_links=False):
     routes = resolve_routes(locations, requests, checkpoint)
     if lock["lockfileVersion"] == 2:
         check_v2_projection(lock, locations, requests, checkpoint)
-    omitted = []
-    if omit_dev:
-        runtime = runtime_placements(packages, requests, routes, checkpoint)
-        omitted = sorted(locations.keys() - runtime)
-        locations = {path: package for path, package in locations.items() if path in runtime}
-        routes = [route for route in routes if route["from"] in runtime and route["section"] != "devDependencies"]
-    # Commands on omitted development packages have no effect on the tree.
+    omitted = {}
+    if omit_dev or omit_optional:
+        runtime, required, required_runtime = placement_sets(packages, requests, routes, checkpoint)
+        if omit_dev:
+            omitted["omitted_dev"] = sorted(locations.keys() - runtime)
+            locations = {path: package for path, package in locations.items() if path in runtime}
+        if omit_optional:
+            # A devOptional package survives either selection by itself. Only
+            # paths with neither kind of edge survive the combined selection.
+            keep = required_runtime if omit_dev else required
+            omitted["omitted_optional"] = sorted(locations.keys() - keep)
+            locations = {path: package for path, package in locations.items() if path in keep}
+        # Removing a nested optional placement can expose a hoisted version.
+        # Recheck the version and identity of the actual nearest package.
+        routes = resolve_routes(locations, requests, checkpoint, omit_dev=omit_dev)
+    # Commands on omitted packages have no effect on the tree.
     # Reconcile the remaining declarations with the archives in assemble().
     command_count = 0
     for path, target in locations.items():
@@ -401,7 +410,7 @@ def plan(inputs, checkpoint, *, omit_dev=False, no_bin_links=False):
     return locations, lock, routes, omitted
 
 
-def resolve_routes(locations, requests, checkpoint):
+def resolve_routes(locations, requests, checkpoint, *, omit_dev=False):
     # Follow the same nearest placement search used by the migration scanner.
     # Peers must come from the parent environment, never a private shadow.
     pending = [""]
@@ -412,6 +421,8 @@ def resolve_routes(locations, requests, checkpoint):
         path = pending.pop()
         spec = requests[path]
         for section in inventory.SECTIONS:
+            if omit_dev and section == "devDependencies":
+                continue
             for name, request in sorted(spec.get(section, {}).items()):
                 if section == "dependencies" and name in spec["optionalDependencies"]:
                     continue
@@ -672,7 +683,7 @@ def store_archives(cache, supplied, checkpoint):
 
 
 def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cache=None, omit_dev=False,
-            no_bin_links=False):
+            omit_optional=False, no_bin_links=False):
     require(os.name == "posix" and hasattr(os, "O_NOFOLLOW"), "unsupported_host",
             "requires a POSIX host with no-follow file opens")
     require(not project.is_symlink() and not cache.is_symlink(), "invalid_layout",
@@ -692,7 +703,7 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
                     "invalid_layout", "keep the npm cache separate from the project and installer cache")
     with locked_directory(project):
         inputs = capture(project)
-        locations, lock, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev,
+        locations, lock, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev, omit_optional=omit_optional,
                                                no_bin_links=no_bin_links)
         if (archives or npm_cache is not None) and locations:
             cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -715,9 +726,8 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
                 "file_count": len(tree), "cache_imports": imported,
                 "npm_cache_imports": npm_imported,
                 "outcome": "verified_existing" if present else "installed",
+                **omitted,
             }
-            if omit_dev:
-                report["omitted_dev"] = omitted
             if no_bin_links:
                 report["no_bin_links"] = True
                 report["omitted_bin_link_count"] = sum(len(pkg.get("bin", {})) for pkg in locations.values())
@@ -748,6 +758,8 @@ def verification_summary(report, *, scope):
                                               "lock_sha256", "tree_sha256", "file_count")}}
     if "omitted_dev" in report:
         summary.update(omit_dev=True, omitted_dev_count=len(report["omitted_dev"]))
+    if "omitted_optional" in report:
+        summary.update(omit_optional=True, omitted_optional_count=len(report["omitted_optional"]))
     if report.get("no_bin_links"):
         summary.update(no_bin_links=True, omitted_bin_link_count=report["omitted_bin_link_count"])
     return summary
@@ -765,6 +777,8 @@ def main():
     parser.add_argument("--verify-only", action="store_true", help="require an exact existing tree and cache")
     parser.add_argument("--omit-dev", action="store_true",
                         help="install or verify only placements reachable without root devDependencies")
+    parser.add_argument("--omit-optional", action="store_true",
+                        help="install or verify only placements reachable without optional dependencies or optional peers")
     parser.add_argument("--no-bin-links", action="store_true",
                         help="verify declared command files as ordinary library data without creating .bin links")
     parser.add_argument("--json", action="store_true")
@@ -788,7 +802,7 @@ def main():
                 "timeout must be finite and nonnegative")
         report.update(install(args.project, args.cache, args.archive, checkpoint,
                               verify_only=args.verify_only, npm_cache=args.npm_cache, omit_dev=args.omit_dev,
-                              no_bin_links=args.no_bin_links))
+                              omit_optional=args.omit_optional, no_bin_links=args.no_bin_links))
         report["ok"] = True
     except Refusal as exc:
         report.update(code=exc.code, error=str(exc))
@@ -807,6 +821,9 @@ def main():
         if args.omit_dev:
             count = len(report["omitted_dev"])
             print(f"Omitted {count} development-only placement{'s' if count != 1 else ''}")
+        if args.omit_optional:
+            count = len(report["omitted_optional"])
+            print(f"Omitted {count} optional placement{'s' if count != 1 else ''}")
         if args.no_bin_links:
             count = report["omitted_bin_link_count"]
             print(f"Library-only installation without bin links ({count} command{'s' if count != 1 else ''})")

@@ -4895,8 +4895,8 @@ project. This works with `--verify-installed-cache` or a replay containing
 the full captured npm tree. The runner checks the scan's project, profile
 and item counts, then requires a native execution receipt. Inspect
 `setup.trust_scan` in each observation for card, lockfile and warning counts.
-The scan covers manifest and lockfile metadata, which can include development
-dependencies even when you installed with `--omit-dev`. A successful scan
+The scan covers manifest and lockfile metadata, including development and
+optional dependencies omitted from the installed tree. A successful scan
 leaves strict mode free to deny execution if revocation data is stale or absent.
 
 Only run trusted applications and packages. The runner verifies the installation
@@ -4912,10 +4912,10 @@ paths and Bun's automatic package installation. The app can still run arbitrary
 code and access the network.
 
 `report.json` and `observations.jsonl` record the fresh check under
-`installed_dependencies`. Repeat the installer's `--omit-dev` and
-`--no-bin-links` selections alongside `--verify-installed-cache`. The report
-records `omit_dev` and `omitted_dev_count` for a runtime-only tree, and
-`no_bin_links` and `omitted_bin_link_count` for a library-only installation.
+`installed_dependencies`. Repeat the installer's `--omit-dev`, `--omit-optional`
+and `--no-bin-links` selections alongside `--verify-installed-cache`. The
+report records the selected flags and their respective counts in
+`omitted_dev_count`, `omitted_optional_count` and `omitted_bin_link_count`.
 Check the runtime verdict separately. For a replay use `--corpus` and
 `--expect-corpus-sha256` without the cache or installation options.
 The retained corpus preserves the package tree digest, including an empty
@@ -6796,6 +6796,26 @@ or peer requests stay installed, even when a development tool also uses them.
 The installer checks the full lock and rejects conflicting `dev`, `optional`
 or `devOptional` flags before opening the cache. Its `omitted_dev` array
 lists the excluded paths.
+
+If the application can run without optional packages, use `--omit-optional`
+to skip their archives. This excludes paths reachable only through
+`optionalDependencies` or optional peers. A package that a development
+tool requires and the application uses optionally stays installed with
+either flag alone. Use both flags to omit it.
+
+```bash
+python3 scripts/install_locked_packages.py ./deploy --cache "$cache" --omit-dev --omit-optional --json
+python3 scripts/install_locked_packages.py ./deploy --cache "$cache" --omit-dev --omit-optional --verify-only
+python3 scripts/project_scanner.py ./deploy --verify-installed-cache "$cache" --omit-dev --omit-optional --json
+```
+
+With both flags, the installer lists development-only paths in `omitted_dev`
+first and any additional exclusions in `omitted_optional`. The `routes`
+array describes the installed tree. A missing optional target appears as
+`null`. If removing a nested copy exposes a package higher in the tree,
+its identity and version must satisfy the request. The application still
+needs to handle a missing import itself.
+
 Only supply archives for retained packages. The installer skips archives
 used exclusively by omitted packages and makes no claim about their bytes.
 The scanner still reports risks for the entire lock. Changing the selection
@@ -6804,7 +6824,7 @@ never prunes or expands an existing tree in place.
 Some libraries also publish command-line tools. If your application imports
 the library and does not need the commands on its search path, use
 `--no-bin-links`. Repeat it when verifying the installation. You can combine
-it with `--omit-dev`.
+it with either or both omission flags.
 
 ```bash
 cache="$HOME/.cache/franken-packages"
@@ -6834,7 +6854,7 @@ per installed placement, including multiple names for one file.
   package present in the lock.
 - For v2, the installer also requires `"requires": true` and checks the
   nested `dependencies` tree against every placement before opening the
-  cache, even with `--omit-dev`. Names, versions, archive locations,
+  cache, even for omitted packages. Names, versions, archive locations,
   integrity values, flags and ordinary and optional requests must agree.
   Peer requests come from `packages`. The nested tree adds no packages
   to the install. A dependency-free v2 lock can omit that tree.
@@ -6851,7 +6871,7 @@ per installed placement, including multiple names for one file.
   the archive manifest and creates no dependency route.
 - Overrides, workspace links, bundled dependencies, platform filters,
   native addons and lifecycle work require separate handling. These
-  declarations are checked across the lock even with `--omit-dev`. A tool
+  declarations are checked across the lock even for omitted packages. A tool
   excluded from the installation can declare a `bin` command without
   requiring `--no-bin-links`.
 - Supply ordinary tar files and directories under `package/`. Links, special
