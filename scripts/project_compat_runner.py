@@ -18,11 +18,15 @@ For a locked npm installation, add --verify-installed-cache DIR to include the
 root manifest, lock and entire node_modules tree. Match the installer's
 --omit-dev choice when verifying the cache. The selected application and
 its packages must be trusted for execution, even after byte verification.
+Use --scan-installed to run init --scan offline in each fresh native project
+with a captured npm installation. This does not refresh revocation data.
 Use --require-native-receipt on capture and replay to check the native run
 against a fresh execution receipt in the initialized project's state store.
 Use --frozen-modules to run the native resolver on a captured source graph.
+Use --verify-module-graph to review each case before any guest executes,
+then require that exact graph for every selected native policy.
 For a single selected project, --frozen-module-graph-hash also pins that graph
-before execution. Both modes require a matching native receipt.
+before execution. All three modes require a matching native receipt.
 For npm workspaces and pnpm installs, select each package link and the
 physical package it names, including transitive virtual-store packages. Pass
 --frozen-module-symlinks to exercise native contained-link resolution for
@@ -1065,6 +1069,113 @@ def receipt_scope_matches(doc: dict, files: Sequence[str], roots: Sequence[str])
     return scope == expected and scope["granted"] is True
 
 
+def graph_operands(case: dict) -> tuple[PurePosixPath, str]:
+    """Mirror RunProjectPaths for relative entries after init creates the root config."""
+    files = case["files"]
+    entry = PurePosixPath(captured_entry_path(case["entry"], case.get("package_links", {})))
+    if str(entry) not in files:
+        return entry, "."
+    for parent in entry.parents:
+        if parent == PurePosixPath(".") or any(
+                str(parent / marker) in files for marker in ("package.json", "franken_node.toml")):
+            return parent, str(entry.relative_to(parent))
+    raise ValueError("entry has no project root")
+
+
+def graph_inputs_match(graph: dict, case: dict, root: PurePosixPath) -> bool:
+    """Bind loaded sources and consulted files (including manifests) to the capture."""
+    files = case["files"]
+    links = case.get("package_links", {})
+    observed = {}
+    for probe in graph["probes"]:
+        path, kind = probe["path"], probe["kind"]
+        if not isinstance(path, str) or path in observed:
+            return False
+        name = str(root / path)
+        if kind == "file":
+            data = content_bytes(files[name], name)
+        elif kind == "symlink":
+            target = package_link_text(name, links[name])
+            if probe["link_target"] != target:
+                return False
+            data = target.encode()
+        elif kind in ("missing", "directory", "file_metadata"):
+            if (name in files) != (kind == "file_metadata") or name in links:
+                return False
+            observed[path] = None
+            continue
+        else:
+            return False
+        if (type(probe["bytes"]) is not int or probe["bytes"] != len(data)
+                or probe["sha256"] != hashlib.sha256(data).hexdigest()):
+            return False
+        observed[path] = (probe["bytes"], probe["sha256"])
+    for module in graph["modules"] + graph.get("resolution_targets", []):
+        path = module["id"]["path"]
+        if (str(root / path) not in files or type(module["content_bytes"]) is not int
+                or observed.get(path) != (module["content_bytes"], module["content_sha256"])):
+            return False
+    return any(module["id"] == graph["resolved_entrypoint"] for module in graph["modules"])
+
+
+def check_source_graph(graph: dict, case: dict, contained: bool, pin: str | None) -> dict:
+    """Check the v3 commitment independently of the subsequent run receipt."""
+    root, entry = graph_operands(case)
+    options = {"symlink_policy": "contained" if contained else "reject", "conditions": None}
+    if case.get("conditions"):
+        options["additional_conditions"] = sorted(set(case["conditions"]))
+    invalid = {"status": "invalid"}
+    if (not isinstance(graph, dict)
+            or graph.get("schema_version") != "franken-node/module-source-graph/v3"
+            or graph.get("scope") != "static-and-literal-module-requests"
+            or graph.get("entrypoint") != entry or graph.get("options") != options
+            or any(graph.get(k) is not False for k in ("execution_performed", "runtime_completeness",
+                                                       "type_resolution_performed", "release_certification"))
+            or any(not isinstance(graph.get(k), list) for k in ("modules", "edges", "diagnostics", "probes"))
+            or type(graph.get("fully_resolved")) is not bool):
+        return invalid
+    # module_source_graph::compute_input_hash hashes the ordered JSON with
+    # input_hash still empty. Sorting keys as for a corpus would change it.
+    core = json.dumps({**graph, "input_hash": ""}, ensure_ascii=False,
+                      separators=(",", ":"), allow_nan=False).encode()
+    actual = digest(b"franken-node/module-source-graph/v3\0" + core)
+    if graph.get("input_hash") != actual:
+        return invalid
+    summary = {"input_hash": actual, "modules": len(graph["modules"]), "edges": len(graph["edges"]),
+               "diagnostics": len(graph["diagnostics"]), "contained_symlinks": contained}
+    if (not graph["fully_resolved"] or graph["diagnostics"]
+            or any(edge["state"] not in ("resolved", "type_only") for edge in graph["edges"])):
+        return {**summary, "status": "unresolved"}
+    if not graph_inputs_match(graph, case, root):
+        return {**summary, "status": "input_mismatch"}
+    return {**summary, "status": "matched" if pin is None or pin == actual else "pin_mismatch"}
+
+
+def review_module_graph(case: dict, binary: Path, directory: Path, limits: dict,
+                        output_dirs: Sequence[str], contained: bool, pin: str | None) -> dict:
+    workspace = directory / "project"
+    stage(case, workspace, output_dirs)
+    root, entry = graph_operands(case)
+    command = [str(binary), "verify", "source-graph", "--json"]
+    if contained:
+        command.append("--allow-contained-symlinks")
+    command.extend(f"--conditions={name}" for name in case.get("conditions", []))
+    command.extend(["--", str(root), entry])
+    receipt = supervise(command, directory / "execution", cwd=workspace, **limits)
+    result = {"observation": observation(receipt), "project_root": str(root), "entry": entry}
+    if (receipt["outcome"] not in ("completed", "runtime_failed")
+            or not receipt["output_complete"] or not receipt["stdin_delivery_complete"]):
+        return {**result, "status": "execution_incomplete"}
+    try:
+        graph = read_manifest(Path(receipt["stdout_path"]))
+        result.update(check_source_graph(graph, case, contained, pin))
+    except (KeyError, OSError, TypeError, ValueError, RecursionError):
+        result["status"] = "invalid"
+    if (receipt["outcome"] != "completed" or receipt["runtime_exit_code"] != 0) and result["status"] != "unresolved":
+        result["status"] = "command_failed"
+    return result
+
+
 def receipt_module_graph(graph: Any, expected_hash: str | None, contained_symlinks: bool) -> dict:
     """Keep only the identity and counts from a matching execution receipt."""
     if graph is None:
@@ -1128,12 +1239,40 @@ def observe_native_receipt(workspace: Path, entry: str, policy: str, exit_code: 
         return {"status": "invalid"}
 
 
+def offline_scan_summary(setup: dict, workspace: Path, policy: str) -> dict:
+    """Check the init report from a fresh project without exporting registry paths."""
+    invalid = {"status": "invalid"}
+    if not setup["output_complete"] or not setup["stdin_delivery_complete"] or setup["runtime_exit_code"] != 0:
+        return invalid
+    try:
+        doc = read_manifest(Path(setup["stdout_path"]))
+    except (OSError, ValueError, RecursionError):
+        return invalid
+    if (not isinstance(doc, dict) or doc.get("schema_version") != "franken-node/init-cli/v1"
+            or doc.get("command") != "init" or doc.get("selected_profile") != policy):
+        return invalid
+    scan = doc.get("trust_scan")
+    counts = ("scanned_dependencies", "created_cards", "refreshed_cards", "skipped_existing", "lockfile_entries")
+    if (not isinstance(scan, dict) or scan.get("schema_version") != "franken-node/trust-scan-cli/v1"
+            or scan.get("command") != "trust_scan" or scan.get("project_root") != str(workspace.resolve())
+            or any(scan.get(key) is not False for key in ("deep", "audit", "refresh"))
+            or any(type(scan.get(key)) is not int or scan[key] < 0 for key in counts)
+            or scan["skipped_existing"] or scan["refreshed_cards"]
+            or scan["lockfile_entries"] > scan["scanned_dependencies"]
+            or not isinstance(scan.get("warnings"), list) or not isinstance(scan.get("items"), list)
+            or not (scan["scanned_dependencies"] == scan["created_cards"] == len(scan["items"]))
+            or any(not isinstance(item, dict) or item.get("status") != "created" for item in scan["items"])):
+        return invalid
+    return {"status": "completed", **{key: scan[key] for key in counts}, "warning_count": len(scan["warnings"])}
+
+
 def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory: Path,
                       policy: str, limits: dict[str, Any], reference_verdict: str,
                       frozen_module_symlinks: bool, reference: dict,
                       output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
                       output_roots: Sequence[str] = (), require_native_receipt: bool = False,
-                      frozen_modules: bool = False, frozen_module_graph_hash: str | None = None) -> dict[str, Any]:
+                      frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
+                      scan_installed: bool = False) -> dict[str, Any]:
     frozen_modules = frozen_modules or frozen_module_graph_hash is not None
     require_native_receipt = require_native_receipt or frozen_modules
     candidate = directory / "candidate"
@@ -1142,12 +1281,19 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
     state_home = (candidate / "state").resolve()
     state_home.mkdir(mode=0o700)
     env = {**os.environ, "XDG_STATE_HOME": str(state_home)}
-    setup = supervise([str(binary), "init", "--profile", policy, "--out-dir", "."],
-                      directory / "setup", cwd=workspace, env=env, **limits)
+    init = [str(binary), "init", "--profile", policy, "--out-dir", "."]
+    if scan_installed:
+        init.extend(["--scan", "--json"])
+    setup = supervise(init, directory / "setup", cwd=workspace, env=env, **limits)
     result = {"verdict": "ERROR", "setup": observation(setup)}
     if setup["outcome"] != "completed":
         result["detail"] = "candidate initialization failed"
         return result
+    if scan_installed:
+        scan = result["setup"]["trust_scan"] = offline_scan_summary(setup, workspace, policy)
+        if scan["status"] != "completed":
+            result["detail"] = "missing or inconsistent offline init scan"
+            return result
     if "node_modules_sha256" in case:
         # Checking just the listed files would miss a new private dependency
         # that changes resolution without changing any captured file.
@@ -1258,7 +1404,7 @@ def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
         "stdout_sha256", "stdout_bytes", "stderr_sha256", "stderr_bytes",
     )}
     result["differences"] = sorted({item.split(":", 1)[0] for item in leg.get("differences", [])})
-    for field in ("output_grant_receipt", "native_receipt", "native_module_graph"):
+    for field in ("output_grant_receipt", "native_receipt", "native_module_graph", "trust_scan"):
         if field in leg:
             result[field] = leg[field]
     if "files" in leg:
@@ -1285,6 +1431,8 @@ def comparison_phase(row: dict, native: dict, references: dict) -> str:
     """Explain a runner verdict. Never infer engine internals from a stderr substring."""
     if not native:
         return "not_run"
+    if "module_graph_review" in row and row["module_graph_review"]["status"] != "matched":
+        return "module_graph_review"
     if not references:
         return "staging"
     if "candidate" not in native:
@@ -1327,7 +1475,7 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
         "staged_output_dirs_sha256": report.get("staged_output_dirs_sha256"),
     }
     for field in ("installed_dependencies", "native_receipt_required", "frozen_modules_requested",
-                  "frozen_module_graph_hash"):
+                  "frozen_module_graph_hash", "verify_module_graph", "scan_installed"):
         if field in report:
             binding[field] = report[field]
     with path.open("xb") as output:
@@ -1350,6 +1498,12 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
                     "frozen_module_symlinks_override":
                         native.get("candidate", {}).get("frozen_module_symlinks_override"),
                 }
+                if "module_graph_review" in row:
+                    review = row["module_graph_review"]
+                    record["module_graph_review"] = {
+                        **{k: v for k, v in review.items() if k not in ("project_root", "entry", "observation")},
+                        "observation": transcript_leg(review["observation"]),
+                    }
                 for role in ("setup", "candidate"):
                     if role in native:
                         record[role] = transcript_leg(native[role])
@@ -1368,11 +1522,21 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
              output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
              output_roots: Sequence[str] = (), require_native_receipt: bool = False,
-             frozen_modules: bool = False, frozen_module_graph_hash: str | None = None) -> dict[str, Any]:
+             frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
+             verify_module_graph: bool = False, scan_installed: bool = False) -> dict[str, Any]:
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
                               "case_sha256": digest(encoded(case))}
     directory.mkdir()
     (directory / "case.json").write_bytes(encoded(case))
+    if verify_module_graph:
+        review = result["module_graph_review"] = review_module_graph(
+            case, binary, directory / "graph-review", limits, output_dirs,
+            frozen_module_symlinks and bool(case.get("package_links")), frozen_module_graph_hash)
+        if review["status"] != "matched" or limits["cancellation"].signum is not None:
+            # Like staging failures, this shared failure applies to every policy.
+            result["verdict"] = "CANCELLED" if limits["cancellation"].signum is not None else "ERROR"
+            return result
+        frozen_module_graph_hash = review["input_hash"]
     entry = "." if case["entry"] == "." else "./" + case["entry"]
     reference_verdict = "PASS"
     for role, executable in references.items():
@@ -1401,7 +1565,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
         result.update(observe_candidate(case, binary, entry, directory, policy, limits,
                                         reference_verdict, frozen_module_symlinks, result["reference"],
                                         output_files, output_dirs, output_roots, require_native_receipt,
-                                        frozen_modules, frozen_module_graph_hash))
+                                        frozen_modules, frozen_module_graph_hash, scan_installed))
     else:
         profiles = result["profiles"] = {}
         for profile in POLICIES:
@@ -1412,7 +1576,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
                     case, binary, entry, directory / profile, profile, limits,
                     reference_verdict, frozen_module_symlinks, result["reference"],
                     output_files, output_dirs, output_roots, require_native_receipt,
-                    frozen_modules, frozen_module_graph_hash)
+                    frozen_modules, frozen_module_graph_hash, scan_installed)
             except (OSError, ValueError) as error:
                 profiles[profile] = {"verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
         if limits["cancellation"].signum is not None:
@@ -1501,6 +1665,8 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 require_native_receipt=report.get("native_receipt_required", False),
                 frozen_modules=report.get("frozen_modules_requested", False),
                 frozen_module_graph_hash=report.get("frozen_module_graph_hash"),
+                verify_module_graph=report.get("verify_module_graph", False),
+                scan_installed=report.get("scan_installed", False),
             )
         except (OSError, ValueError) as error:
             result = {"id": case_id, "category": case["category"],
@@ -1515,6 +1681,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
                require_native_receipt: bool = False,
                frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
+               verify_module_graph: bool = False, scan_installed: bool = False,
                grant_outputs: Sequence[Sequence[str]] = (),
                stage_output_dirs: Sequence[Sequence[str]] = (),
                grant_output_roots: Sequence[Sequence[str]] = (),
@@ -1531,6 +1698,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                reference_change: str | None = None) -> dict[str, Any]:
     validate_corpus(corpus)
     reject_runtime_overrides()
+    frozen_modules = frozen_modules or verify_module_graph
     if frozen_module_graph_hash is not None:
         if not isinstance(frozen_module_graph_hash, str) or not GRAPH_PIN.fullmatch(frozen_module_graph_hash):
             raise ValueError("--frozen-module-graph-hash requires sha256: and 64 lowercase hex digits")
@@ -1551,6 +1719,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
         raise ValueError("corpus digest does not match --expect-corpus-sha256")
     cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
+    if scan_installed and any("node_modules_sha256" not in case for case in cases):
+        raise ValueError("--scan-installed requires a captured npm installation for every selected case")
     if frozen_module_graph_hash is not None and len(cases) != 1:
         raise ValueError("--frozen-module-graph-hash requires one selected case")
     cancellation = cancellation or Cancellation()
@@ -1612,11 +1782,16 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     report.update(scope)
     if installation is not None:
         report["installed_dependencies"] = installation
+    if scan_installed:
+        report["scan_installed"] = True
+        report["claim_scope"] += "; offline init scan of package metadata without revocation refresh"
     if require_native_receipt:
         report["native_receipt_required"] = True
         report["claim_scope"] += "; checked native receipt consistency without signature verification"
     if frozen_modules:
         report["frozen_modules_requested"] = True
+    if verify_module_graph:
+        report["verify_module_graph"] = True
     if frozen_module_graph_hash is not None:
         report["frozen_module_graph_hash"] = frozen_module_graph_hash
     if "staged_output_dirs" in scope:
@@ -1737,6 +1912,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="include the full installed npm tree and verify its bytes against this offline cache before execution")
     parser.add_argument("--omit-dev", action="store_true",
                         help="verify the complete tree produced by the installer's --omit-dev mode")
+    parser.add_argument("--scan-installed", action="store_true",
+                        help="run offline init --scan for each native policy on captured npm installations")
     parser.add_argument("--bin", default=os.environ.get(
         "FRANKEN_NODE_BIN", str(ROOT / "target/release/franken-node")))
     parser.add_argument("--node", default="node")
@@ -1769,6 +1946,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                              "Every captured file inside must have an expected file assertion.")
     parser.add_argument("--frozen-modules", action="store_true",
                         help="run native cases from captured modules and require a receipted module graph")
+    parser.add_argument("--verify-module-graph", action="store_true",
+                        help="verify each case before guest execution and pin its hash for every native policy")
     parser.add_argument("--frozen-module-graph-hash", metavar="SHA256",
                         help="pin the native graph before execution for one selected case. Implies --frozen-modules.")
     parser.add_argument("--frozen-module-symlinks", action="store_true",
@@ -1803,6 +1982,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 frozen_module_symlinks=args.frozen_module_symlinks, compare_filesystem=args.compare_filesystem,
                 require_native_receipt=args.require_native_receipt,
                 frozen_modules=args.frozen_modules, frozen_module_graph_hash=args.frozen_module_graph_hash,
+                verify_module_graph=args.verify_module_graph, scan_installed=args.scan_installed,
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
                 grant_output_roots=args.grant_output_root,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
