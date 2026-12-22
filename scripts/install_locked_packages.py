@@ -843,26 +843,37 @@ def verification_summary(report, *, scope):
     return summary
 
 
+class StoreOnce(argparse.Action):
+    """Keep the first value so each CLI can reject ambiguity in its own output format."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        seen = vars(namespace).setdefault("_seen_options", set())
+        if self.dest in seen:
+            namespace.duplicate_option = option_string
+            return
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+def reject_duplicate_options(args):
+    if hasattr(args, "duplicate_option"):
+        raise Refusal("invalid_option", f"supply {args.duplicate_option} only once")
+
+
 def add_install_pin(parser):
-    parser.add_argument("--expect-install-sha256", action="append", metavar="HEX",
+    parser.add_argument("--expect-install-sha256", action=StoreOnce, metavar="HEX",
                         help="require the reviewed npm manifest, lock, selection flags and tree digest")
-
-
-def install_pin(args):
-    values = args.expect_install_sha256
-    require(not values or len(values) == 1, "invalid_option", "supply --expect-install-sha256 only once")
-    return values[0] if values else None
 
 
 def add_cache_options(parser):
     """Keep offline source selection identical in the scanner and project runner."""
     add_install_pin(parser)
     cache = parser.add_mutually_exclusive_group()
-    cache.add_argument("--verify-installed-cache", type=Path, metavar="DIR",
+    cache.add_argument("--verify-installed-cache", action=StoreOnce, type=Path, metavar="DIR",
                        help="verify the complete installed npm tree against the installer archive cache")
-    cache.add_argument("--from-locked-cache", type=Path, metavar="DIR",
+    cache.add_argument("--from-locked-cache", action=StoreOnce, type=Path, metavar="DIR",
                        help="read locked packages from the installer archive cache, ignoring local node_modules")
-    cache.add_argument("--from-npm-cache", type=Path, metavar="DIR",
+    cache.add_argument("--from-npm-cache", action=StoreOnce, type=Path, metavar="DIR",
                        help="read locked packages from npm's content-v2 cache, ignoring local node_modules")
     parser.add_argument("--omit-dev", action="store_true",
                         help="use the installer's production dependency selection")
@@ -891,12 +902,12 @@ def check_uncached_options(omit_dev, omit_optional, no_bin_links):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("project", type=Path)
-    parser.add_argument("--cache", required=True, type=Path, help="external offline SHA-512 archive cache")
+    parser.add_argument("--cache", action=StoreOnce, required=True, type=Path, help="external offline SHA-512 archive cache")
     parser.add_argument("--archive", type=Path, action="append", default=[],
                         help="local .tgz matching one lock integrity value, repeatable")
-    parser.add_argument("--npm-cache", type=Path, metavar="DIR",
+    parser.add_argument("--npm-cache", action=StoreOnce, type=Path, metavar="DIR",
                         help="read missing SHA-512 archives from DIR/_cacache (content-v2), offline")
-    parser.add_argument("--timeout", type=float, default=120, help="time budget in seconds")
+    parser.add_argument("--timeout", action=StoreOnce, type=float, default=120, help="time budget in seconds")
     parser.add_argument("--verify-only", action="store_true", help="require an exact existing tree and cache")
     parser.add_argument("--cache-only", action="store_true",
                         help="validate and populate the installer cache without inspecting or publishing node_modules")
@@ -924,11 +935,12 @@ def main():
     deadline = time.monotonic() + args.timeout
     report = {"schema_version": SCHEMA, "policy": POLICY, "ok": False}
     try:
+        reject_duplicate_options(args)
         require(math.isfinite(args.timeout) and args.timeout >= 0, "invalid_deadline",
                 "timeout must be finite and nonnegative")
         report.update(install(args.project, args.cache, args.archive, checkpoint,
                               verify_only=args.verify_only, cache_only=args.cache_only, npm_cache=args.npm_cache,
-                              expected_install_sha256=install_pin(args), omit_dev=args.omit_dev,
+                              expected_install_sha256=args.expect_install_sha256, omit_dev=args.omit_dev,
                               omit_optional=args.omit_optional, no_bin_links=args.no_bin_links))
         report["ok"] = True
     except Refusal as exc:

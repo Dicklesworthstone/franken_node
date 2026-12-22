@@ -101,6 +101,7 @@ from typing import Any, NamedTuple
 try:
     from scripts import install_locked_packages as locked
     from scripts import project_workspace_effects as workspace_effects
+    from scripts.install_locked_packages import StoreOnce
     from scripts.runtime_invoke_watchdog import (
         Cancellation,
         cancellation_signals,
@@ -111,6 +112,7 @@ try:
 except ModuleNotFoundError:
     import install_locked_packages as locked
     import project_workspace_effects as workspace_effects
+    from install_locked_packages import StoreOnce
     from runtime_invoke_watchdog import (
         Cancellation,
         cancellation_signals,
@@ -3330,12 +3332,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                      allow_abbrev=False)
     inputs = parser.add_mutually_exclusive_group()
-    inputs.add_argument("--corpus", type=Path, help="one project manifest (the default corpus when omitted)")
-    inputs.add_argument("--corpus-dir", type=Path, help="all JSON project manifests in this directory")
-    inputs.add_argument("--prepared-project", nargs=2, action="append", metavar=("DIR", "SHA256"),
+    inputs.add_argument("--corpus", type=Path, action=StoreOnce, help="one project manifest (the default corpus when omitted)")
+    inputs.add_argument("--corpus-dir", type=Path, action=StoreOnce, help="all JSON project manifests in this directory")
+    inputs.add_argument("--prepared-project", nargs=2, action=StoreOnce, metavar=("DIR", "SHA256"),
                         help="run a prepared corpus using the independently retained sha256: digest of "
                              "preparation.json. Recheck the binary, source capsule and output scope.")
-    inputs.add_argument("--project-dir", type=Path, help="capture selected inputs from this project on disk")
+    inputs.add_argument("--project-dir", type=Path, action=StoreOnce, help="capture selected inputs from this project on disk")
     parser.add_argument("--project-contract", type=Path, action="append",
                         help="repeat for distinct case IDs with the same project sources")
     parser.add_argument("--prepare-only", action="store_true",
@@ -3344,35 +3346,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     locked.add_cache_options(parser)
     parser.add_argument("--scan-installed", action="store_true",
                         help="run offline init --scan for each native policy on captured npm installations")
-    parser.add_argument("--refresh-npm-trust", action="append", metavar="LOCK_SHA256",
+    parser.add_argument("--refresh-npm-trust", action=StoreOnce, metavar="LOCK_SHA256",
                         help="for one selected case, authorize trust sync --force after --scan-installed (implied), sending the pinned "
                              "lock's npm names and versions, including omitted packages, to the default OSV service. "
                              "All requested policies must finish refreshing before any guest starts.")
-    parser.add_argument("--bin", default=os.environ.get(
+    parser.add_argument("--bin", action=StoreOnce, default=os.environ.get(
         "FRANKEN_NODE_BIN", str(ROOT / "target/release/franken-node")))
-    parser.add_argument("--node", default="node")
-    parser.add_argument("--node-current", help="additional Node reference from a newer major release")
-    parser.add_argument("--bun", help="optional Bun reference; disagreements make the case inconclusive")
-    parser.add_argument("--expect-corpus-sha256", help="require this digest when rerunning a retained corpus")
-    parser.add_argument("--expect-npm-tree-sha256", action="append", metavar="HEX",
+    parser.add_argument("--node", action=StoreOnce, default="node")
+    parser.add_argument("--node-current", action=StoreOnce, help="additional Node reference from a newer major release")
+    parser.add_argument("--bun", action=StoreOnce, help="optional Bun reference; disagreements make the case inconclusive")
+    parser.add_argument("--expect-corpus-sha256", action=StoreOnce, help="require this digest when rerunning a retained corpus")
+    parser.add_argument("--expect-npm-tree-sha256", action=StoreOnce, metavar="HEX",
                         help="require one project with the reviewed tree_sha256 from the scanner or installer")
-    parser.add_argument("--expect-selection-sha256", help="require exactly these ordered case IDs and contents")
-    parser.add_argument("--expect-output-grants-sha256",
+    parser.add_argument("--expect-selection-sha256", action=StoreOnce, help="require exactly these ordered case IDs and contents")
+    parser.add_argument("--expect-output-grants-sha256", action=StoreOnce,
                         help="require this digest of requested native permissions, or 'none' for no requests")
-    parser.add_argument("--expect-staged-output-dirs-sha256",
+    parser.add_argument("--expect-staged-output-dirs-sha256", action=StoreOnce,
                         help="require this digest of prepared directories, or 'none' for no extra directories")
-    parser.add_argument("--expect-source", nargs=2, metavar=("PRODUCT_SHA", "ENGINE_SHA"),
+    parser.add_argument("--expect-source", action=StoreOnce, nargs=2, metavar=("PRODUCT_SHA", "ENGINE_SHA"),
                         help="require these full embedded commits before executing any project")
     parser.add_argument("--require-native-receipt", action="store_true",
                         help="require a fresh matching execution receipt for each native run")
-    parser.add_argument("--baseline-report", type=Path, help="require unchanged reference hashes and versions")
-    parser.add_argument("--reference-change", help="explicit reason for accepting reference drift from the baseline")
-    parser.add_argument("--artifacts-dir", required=True, type=Path)
-    parser.add_argument("--policy", default="balanced", choices=[*POLICIES, "all"],
+    parser.add_argument("--baseline-report", type=Path, action=StoreOnce, help="require unchanged reference hashes and versions")
+    parser.add_argument("--reference-change", action=StoreOnce, help="explicit reason for accepting reference drift from the baseline")
+    parser.add_argument("--artifacts-dir", required=True, type=Path, action=StoreOnce)
+    parser.add_argument("--policy", action=StoreOnce, default="balanced", choices=[*POLICIES, "all"],
                         help="one native policy, or all three with shared Node/Bun references")
     parser.add_argument("--compare-filesystem", action="store_true",
                         help="compare final project file, directory and symlink changes across runtimes")
-    parser.add_argument("--output-scope", action="append", nargs=2, metavar=("FILE", "SHA256"),
+    parser.add_argument("--output-scope", action=StoreOnce, nargs=2, metavar=("FILE", "SHA256"),
                         help="apply reviewed output grants and staging for this exact corpus and selection. "
                              "Pin the file bytes with sha256:<hex>. Replaces individual output options.")
     parser.add_argument("--grant-output", action="append", nargs=2, metavar=("CASE_ID", "PATH"), default=[],
@@ -3399,21 +3401,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                              "and policy replay. Implies --verify-native-graph and --compare-filesystem.")
     parser.add_argument("--audit-native-worker", action="store_true",
                         help="require a fresh receipt, matching fleet and incident records and both runtime audits")
-    parser.add_argument("--frozen-module-graph-hash", metavar="SHA256",
+    parser.add_argument("--frozen-module-graph-hash", action=StoreOnce, metavar="SHA256",
                         help="pin the native graph before execution for one selected case. Implies --frozen-modules.")
     parser.add_argument("--frozen-module-symlinks", action="store_true",
                         help="pass native frozen-module and contained-symlink flags for cases with package links")
     parser.add_argument("--case", action="append", default=[], dest="selected", metavar="ID",
                         help="select cases in corpus order (repeatable). Prepared replay uses the reviewed case.")
-    parser.add_argument("--wall-time-ms", type=positive_ms, default=10000)
-    parser.add_argument("--max-output-bytes", type=positive_bytes, default=1024 * 1024)
+    parser.add_argument("--wall-time-ms", action=StoreOnce, type=positive_ms, default=10000)
+    parser.add_argument("--max-output-bytes", action=StoreOnce, type=positive_bytes, default=1024 * 1024)
     args = parser.parse_args(argv)
     try:
+        locked.reject_duplicate_options(args)
         scope_file = None
         if args.output_scope:
-            if len(args.output_scope) != 1:
-                raise ValueError("supply --output-scope only once")
-            path, pin = args.output_scope[0]
+            path, pin = args.output_scope
             scope_file = (Path(path), pin)
         if (args.project_dir is None) != (args.project_contract is None):
             raise ValueError("--project-dir and --project-contract must be supplied together")
@@ -3432,15 +3433,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             archive_project = (args.project_dir, *cache)
         else:
             locked.check_uncached_options(args.omit_dev, args.omit_optional, args.no_bin_links)
-        if args.expect_npm_tree_sha256 and len(args.expect_npm_tree_sha256) != 1:
-            raise ValueError("supply --expect-npm-tree-sha256 only once")
-        if args.refresh_npm_trust and len(args.refresh_npm_trust) != 1:
-            raise ValueError("supply --refresh-npm-trust only once")
         prepared = None
         if args.prepared_project:
-            if len(args.prepared_project) != 1 or args.prepare_only:
+            if args.prepare_only:
                 raise ValueError("use --prepared-project once, separately from --prepare-only")
-            directory, pin = args.prepared_project[0]
+            directory, pin = args.prepared_project
             if args.artifacts_dir.resolve().is_relative_to(Path(directory).resolve()):
                 raise ValueError("choose --artifacts-dir outside the prepared project")
             corpus_value, prepared = load_prepared_project(Path(directory), pin)
@@ -3465,15 +3462,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verify_module_graph=args.verify_module_graph, verify_native_graph=args.verify_native_graph,
                 verify_native_replay=args.verify_native_replay, verify_node_resolution=args.verify_node_resolution,
                 scan_installed=args.scan_installed,
-                refresh_npm_trust=args.refresh_npm_trust[0] if args.refresh_npm_trust else None,
+                refresh_npm_trust=args.refresh_npm_trust,
                 audit_native_worker=args.audit_native_worker,
                 output_scope_file=scope_file,
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
                 grant_output_roots=args.grant_output_root,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
                 installed_project=installed_project, archive_project=archive_project, omit_dev=args.omit_dev,
-                expected_npm_tree_sha256=args.expect_npm_tree_sha256[0] if args.expect_npm_tree_sha256 else None,
-                expected_install_sha256=locked.install_pin(args),
+                expected_npm_tree_sha256=args.expect_npm_tree_sha256,
+                expected_install_sha256=args.expect_install_sha256,
                 omit_optional=args.omit_optional, no_bin_links=args.no_bin_links,
                 expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
                 expected_selection_sha256=args.expect_selection_sha256,

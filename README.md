@@ -4894,6 +4894,12 @@ only some of them. Cases run in contract order. Retain `selection_sha256`
 alongside the corpus digest and use `--expect-selection-sha256` to require
 the same ordered subset on a later run.
 
+Supply each review pin, cache location, runtime path and policy only once.
+The installer, scanner and runner reject duplicate values even when they
+agree. When composing commands, keep the reviewed settings in one place.
+You can still repeat `--archive` during installation and use multiple
+contracts, case selections and output grants during comparison.
+
 #### Check which package files Node selects
 
 Two installations can print identical output while loading different

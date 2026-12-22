@@ -606,16 +606,18 @@ def main():
     parser = argparse.ArgumentParser(description="Scan a project without running its code.", allow_abbrev=False)
     parser.add_argument("project_dir", type=Path)
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("--franken-node", type=Path, help="Absolute path to the trusted native scanner binary")
+    parser.add_argument("--franken-node", action=locked.StoreOnce, type=Path,
+                        help="Absolute path to the trusted native scanner binary")
     parser.add_argument("--scan-package-sources", action="store_true",
                         help="include static JS/TS findings from verified packages, including unused files")
     locked.add_cache_options(parser)
     args = parser.parse_args()
     project_dir = args.project_dir
     try:
+        locked.reject_duplicate_options(args)
         report = scan_project(project_dir, franken_node=args.franken_node,
                               archive_cache=locked.archive_option(args),
-                              expected_install_sha256=locked.install_pin(args),
+                              expected_install_sha256=args.expect_install_sha256,
                               scan_package_sources=args.scan_package_sources,
                               verify_installed_cache=args.verify_installed_cache, omit_dev=args.omit_dev,
                               omit_optional=args.omit_optional, no_bin_links=args.no_bin_links)

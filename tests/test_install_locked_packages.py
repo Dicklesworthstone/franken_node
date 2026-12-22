@@ -413,6 +413,58 @@ def test_install_pin_cli_rejects_mixed_modes_and_unverifiable_requests(tmp_path,
     assert not (project / "node_modules").exists()
 
 
+def test_duplicate_review_options_refuse_before_project_reads_or_runtime_probes(tmp_path, capsys):
+    dest = tmp_path / "unstarted"
+    pin = "sha256:" + "a" * 64
+    for option, values, replacement in [
+        ("--expect-corpus-sha256", [pin], ["sha256:" + "b" * 64]),
+        ("--expect-selection-sha256", [pin], ["sha256:" + "c" * 64]),
+        ("--expect-output-grants-sha256", [pin], ["none"]),
+        ("--expect-staged-output-dirs-sha256", ["none"], [pin]),
+        ("--expect-source", ["1" * 40, "2" * 40], ["3" * 40, "4" * 40]),
+        ("--expect-install-sha256", ["a" * 64], ["0" * 64]),
+        ("--expect-npm-tree-sha256", ["b" * 64], ["0" * 64]),
+        ("--refresh-npm-trust", ["c" * 64], ["0" * 64]),
+        ("--frozen-module-graph-hash", [pin], ["sha256:" + "d" * 64]),
+        ("--output-scope", ["first", pin], ["second", pin]),
+        ("--baseline-report", ["first"], ["second"]),
+        ("--reference-change", ["update"], ["drift"]),
+        ("--policy", ["all"], ["balanced"]),
+        ("--bin", [sys.executable], ["missing"]),
+        ("--node", ["node"], ["missing"]),
+    ]:
+        for last in (values, replacement):
+            for mode in ([], ["--prepare-only"]):
+                args = ["--corpus", str(tmp_path / "absent"), "--artifacts-dir", str(dest),
+                        option, *values, option, *last, *mode]
+                assert runner.main(args) == 2
+                result = json.loads(capsys.readouterr().out)
+                schema = runner.MATRIX_REPORT_SCHEMA if option == "--policy" else runner.REPORT_SCHEMA
+                assert result["schema_version"] == (runner.PREPARATION_SCHEMA if mode else schema)
+                assert result["verdict"] == "ERROR" and f"supply {option} only once" in result["detail"]
+                assert not dest.exists()
+
+
+def test_duplicate_cache_paths_cannot_redirect_scan_comparison_or_publication(tmp_path, capsys):
+    project, cache, archives = fixture(tmp_path)
+    other = tmp_path / "other"
+    seed_npm_cache(other, archives)
+    for extra in (["--cache", other], ["--npm-cache", cache, "--npm-cache", other], ["--timeout", "0", "--timeout", "60"]):
+        invoke(project, cache, archives, *extra, error="invalid_option")
+        assert not cache.exists() and not (project / "node_modules").exists()
+        assert not list(other.glob("*.tgz"))
+    dest = tmp_path / "refused"
+    for option in ("--from-npm-cache", "--from-locked-cache", "--verify-installed-cache"):
+        opts = [option, str(cache), option, str(other)]
+        result = subprocess.run([sys.executable, scanner.__file__, str(project), *opts, "--json"],
+                                capture_output=True, timeout=15)
+        assert result.returncode == 2 and f"supply {option} only once" in json.loads(result.stdout)["error"]
+        assert runner.main(["--project-dir", str(project), "--project-contract", "missing", *opts,
+                            "--artifacts-dir", str(dest)]) == 2
+        assert f"supply {option} only once" in json.loads(capsys.readouterr().out)["detail"]
+        assert not dest.exists() and not cache.exists()
+
+
 def test_npm_cache_only_supplies_missing_digests_and_is_disposable(tmp_path):
     project, cache, archives = fixture(tmp_path)
     source = tmp_path / "npm"
@@ -1231,7 +1283,13 @@ def test_native_prepare_only_detaches_verified_npm_inputs_and_checks_all_pins(
     project.rename(tmp_path / "old-project")
     cache.rename(tmp_path / "old-cache")
     output = tmp_path / "comparison"
-    replay = ["--prepared-project", str(frozen), pin, *binary, "--artifacts-dir", str(output)]
+    prepared_input = ["--prepared-project", str(frozen), pin]
+    destination = ["--artifacts-dir", str(output)]
+    # A single replacement must reach the prepared binary digest check.
+    # A second --bin is independently invalid even before that check.
+    assert runner.main([*prepared_input, "--bin", sys.executable, *destination]) == 2
+    assert "candidate binary differs" in json.loads(capsys.readouterr().out)["detail"] and not output.exists()
+    replay = [*prepared_input, *binary, *destination]
     for options, message in [
         (["--expect-corpus-sha256", "sha256:" + "0" * 64], "corpus digest"),
         (["--frozen-module-graph-hash", "sha256:" + "0" * 64], "graph differs"),
@@ -1239,7 +1297,7 @@ def test_native_prepare_only_detaches_verified_npm_inputs_and_checks_all_pins(
         (["--stage-output-dir", "installed-project", "out"], "staged directories"),
         (["--frozen-module-symlinks"], "symlinks"),
         (["--refresh-npm-trust", inventory["lock_sha256"]], "multiple versions"),
-        (["--bin", sys.executable], "candidate binary differs"),
+        (["--bin", sys.executable], "supply --bin only once"),
     ]:
         assert runner.main([*replay, *options]) == 2
         assert message in json.loads(capsys.readouterr().out)["detail"] and not output.exists()
