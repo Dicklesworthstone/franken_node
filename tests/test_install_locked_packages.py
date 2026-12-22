@@ -1354,6 +1354,134 @@ def test_native_installed_package_matches_node_across_policies(tmp_path, entry, 
     assert report["verdict"] == "PASS", report["results"]
 
 
+def test_npm_refresh_refuses_unreviewed_or_multiversion_locks_before_launch(tmp_path, capsys, monkeypatch):
+    project, cache, archives = fixture(tmp_path)
+    seed_npm_cache(cache, archives)
+    pin = hashlib.sha256((project / "package-lock.json").read_bytes()).hexdigest()
+    dest = tmp_path / "not-started"
+    args = ["--project-dir", str(project), "--project-contract", str(project_request(tmp_path)),
+            "--from-npm-cache", str(cache), "--bin", sys.executable, "--artifacts-dir", str(dest)]
+    flag = "--refresh-npm-trust"
+    for options, detail in [([flag, pin, flag, pin], "only once"), ([flag, "0" * 64], "lock_sha256"),
+                            ([flag, pin], "multiple versions"), ([flag, pin.upper()], "lock_sha256")]:
+        assert runner.main([*args, *options]) == 2
+        assert detail in json.loads(capsys.readouterr().out)["detail"]
+        assert not dest.exists()
+    with pytest.raises(SystemExit) as exc:
+        runner.main([*args, "--refresh-npm", pin])
+    assert exc.value.code == 2 and "unrecognized arguments" in capsys.readouterr().err
+    monkeypatch.setenv("FRANKEN_NODE_OSV_QUERY_URL", "https://example.invalid")
+    assert runner.main([*args, flag, pin]) == 2
+    assert "FRANKEN_NODE_OSV_QUERY_URL" in json.loads(capsys.readouterr().out)["detail"]
+    assert not dest.exists() and not (project / "node_modules").exists()
+
+
+def test_npm_refresh_requires_one_nonempty_captured_lock_and_honors_cancellation(tmp_path):
+    project = tmp_path / "app"
+    project.mkdir()
+    raw = b'{"lockfileVersion":3,"packages":{"":{}}}'
+    (project / "npm-shrinkwrap.json").write_bytes(raw)
+    (project / "package.json").write_text("{}")
+    (project / "main.js").write_text("console.log('no dependencies');")
+    pin = hashlib.sha256(raw).hexdigest()
+    app = runner.capture_project(project, project_request(tmp_path), include_lock=True)
+    cancel = runner.Cancellation()
+    corpus, _ = runner.assemble_cached_project(app, project, tmp_path / "absent", "installer", cancel)
+    cases = corpus["cases"]
+    for invalid in ([], cases * 2, app["cases"]):
+        with pytest.raises(ValueError, match="one captured npm project"):
+            runner.npm_refresh_scope(invalid, pin, cancel)
+    with pytest.raises(ValueError, match="nonempty"):
+        runner.npm_refresh_scope(cases, pin, cancel)
+    cancel.request(15)
+    with pytest.raises(ValueError, match="cancelled"):
+        runner.npm_refresh_scope(cases, pin, cancel)
+
+
+def test_native_npm_refresh_checks_exact_card_identities_before_authorizing_queries(tmp_path, native_scanner_binary):
+    project, _, _ = fixture(tmp_path)
+    setup = runner.supervise([str(native_scanner_binary), "init", "--out-dir", ".", "--profile", "strict",
+                              "--scan", "--json"], tmp_path / "init", cwd=project, wall_time_ms=15000,
+                             env={**os.environ, "XDG_STATE_HOME": str(tmp_path / "state")})
+    assert setup["outcome"] == "completed"
+    # This fixture has two leaf versions and an uninstalled optional dependency.
+    # Without a reviewed scope the ordinary offline scan remains available.
+    assert runner.offline_scan_summary(setup, project, "strict")["status"] == "completed"
+    requested = {"@fixture/dual": "1.1.0", "extra": "1.0.0", "leaf": "2.0.0", "peer": "1.2.3"}
+    for scope in (requested, {}, {**requested, "extra": "1.0.1"}, {**requested, "other": "1.0.0"}):
+        checked = runner.offline_scan_summary(setup, project, "strict", scope)
+        assert checked["status"] == "scope_mismatch" and "items" not in checked
+
+
+def test_npm_refresh_rejects_incomplete_native_reports_even_on_exit_zero(tmp_path):
+    # Corrupt each success condition of the native trust-sync-cli/v1 response.
+    # No network access or registry is needed to exercise the report reader.
+    path = tmp_path / "stdout.log"
+    receipt = {"stdout_path": str(path), "outcome": "completed", "runtime_exit_code": 0,
+               "output_complete": True, "stdin_delivery_complete": True}
+    complete = {"schema_version": "franken-node/trust-sync-cli/v1", "command": "trust.sync", "force": True,
+                "cards": 2, "refreshed": 2, "forced_refreshes": 2, "cache_hits": 0, "cache_misses": 0,
+                "stale_refreshes": 0, "network_errors": 0, "risk_lowering_rejections": 0,
+                "incomplete_version_scopes": 0, "vulnerabilities": 0, "revoked": 0, "quarantined": 0,
+                "critical_risk": 0, "warnings": []}
+    path.write_text(json.dumps(complete))
+    for field, change in (("runtime_exit_code", 1), ("outcome", "cancelled"), ("outcome", "timeout"),
+                          ("output_complete", False), ("stdin_delivery_complete", False)):
+        assert runner.trust_sync_summary({**receipt, field: change}, 2)["status"] == "incomplete"
+    assert runner.trust_sync_summary(receipt, 1)["status"] == "blocked"
+    for field, change in (("cards", 0), ("refreshed", 1), ("forced_refreshes", 1), ("cache_hits", 1),
+                          ("cache_misses", 1), ("stale_refreshes", 1), ("network_errors", 1),
+                          ("risk_lowering_rejections", 1), ("incomplete_version_scopes", 1),
+                          ("quarantined", 1), ("revoked", 1), ("critical_risk", 1),
+                          ("warnings", ["private warning"]), ("revocation_frontier_block_reason", "private reason")):
+        path.write_text(json.dumps({**complete, field: change}))
+        summary = runner.trust_sync_summary(receipt, 2)
+        assert summary["status"] == "blocked" and "private" not in json.dumps(summary), field
+    for field, change in (("force", False), ("cards", True), ("refreshed", -1), ("command", "other"),
+                          ("warnings", 0), ("schema_version", "other"), ("network_errors", None)):
+        path.write_text(json.dumps({**complete, field: change}))
+        assert runner.trust_sync_summary(receipt, 2)["status"] == "invalid", field
+    for raw in ('{"cards":1,"cards":2}', '{', '[]'):
+        path.write_text(raw)
+        assert runner.trust_sync_summary(receipt, 2)["status"] == "invalid"
+
+
+@pytest.mark.skipif(not os.environ.get("FRANKEN_TEST_LIVE_OSV_NPM_CACHE"),
+                    reason="explicit live OSV opt-in and cached public json5 archive required")
+def test_native_npm_refresh_live_strict_replay(tmp_path, native_scanner_binary, capsys):
+    """Only public json5 2.2.3 is disclosed. Never import trust state from the host."""
+    project = tmp_path / "project"
+    project.mkdir()
+    root = {"name": "public-example", "version": "1.0.0", "dependencies": {"json5": "2.2.3"}}
+    (project / "package.json").write_text(json.dumps(root))
+    (project / "main.cjs").write_text("console.log(require('json5').parse('{port:0x50,}').port);\n")
+    package = {"version": "2.2.3", "bin": {"json5": "lib/cli.js"},
+               "integrity": "sha512-XmOWe7eyHYH14cLdVPoyg+GOH3rYX++KpzrylJwSW98t3Nk+U8XOl8FWKOgwtzdb8lXGf6zYwDUzeHMWfxasyg=="}
+    raw = json.dumps({"lockfileVersion": 3, "packages": {"": root, "node_modules/json5": package}}).encode()
+    (project / "package-lock.json").write_bytes(raw)
+    contract = tmp_path / "contract.json"
+    contract.write_text(json.dumps({"schema_version": runner.CAPTURE_SCHEMA, "id": "public-app", "category": "npm",
+                                    "entry": "main.cjs", "sources": ["main.cjs"],
+                                    "expected": {"stdout": "80\n", "stderr": "", "exit_code": 0}}))
+    dest = tmp_path / "result"
+    code = runner.main(["--project-dir", str(project), "--project-contract", str(contract),
+                        "--from-npm-cache", os.environ["FRANKEN_TEST_LIVE_OSV_NPM_CACHE"], "--no-bin-links",
+                        "--refresh-npm-trust", hashlib.sha256(raw).hexdigest(), "--policy", "strict",
+                        "--verify-native-replay", "--bin", str(native_scanner_binary), "--artifacts-dir", str(dest),
+                        "--wall-time-ms", "30000"])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0 and report["verdict"] == "PASS", report
+    row = json.loads((dest / "observations.jsonl").read_bytes())
+    assert row["setup"]["trust_scan"]["created_cards"] == 1
+    sync = row["trust_refresh"]["trust_sync"]
+    assert sync["status"] == "completed" and sync["refreshed"] == sync["forced_refreshes"] == 1
+    assert row["candidate"]["native_receipt"]["status"] == row["candidate"]["native_replay"]["status"] == "matched"
+    assert row["npm_trust_refresh"]["lock_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert "json5" not in json.dumps(row) and "receipt_path" not in row["trust_refresh"]
+    assert (dest / "public-app/candidate/execution/stdout.log").read_bytes() == b"80\n"
+    assert not (project / "node_modules").exists() and not (project / ".franken-node").exists()
+
+
 @pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for real offline scans")
 @pytest.mark.parametrize("entry", ["main.js", "main.mjs"])
 def test_native_installed_offline_scan_preserves_graph_and_strict_refusal(tmp_path, entry, capsys):

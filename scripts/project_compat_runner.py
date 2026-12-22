@@ -23,6 +23,9 @@ Match the installer's
 application and its packages must be trusted even after byte verification.
 Use --scan-installed to run init --scan offline in each fresh native project
 with a captured npm installation. This does not refresh revocation data.
+--refresh-npm-trust LOCK_SHA256 additionally authorizes trust sync --force
+for one reviewed npm lock. This sends package names and exact versions to
+the default OSV endpoint, including development and optional placements.
 Use --require-native-receipt on capture and replay to check the native run
 against a fresh execution receipt in the initialized project's state store.
 Use --audit-native-worker to compare the fleet inventory, retained incident
@@ -1518,7 +1521,35 @@ def observe_native_receipt(workspace: Path, entry: str, policy: str, exit_code: 
         return {"status": "invalid"}
 
 
-def offline_scan_summary(setup: dict, workspace: Path, policy: str) -> dict:
+def npm_refresh_scope(cases: list[dict], pin: str, cancellation: Cancellation) -> dict[str, str]:
+    """Derive the exact disclosures from the pinned lock, including omitted packages."""
+    if len(cases) != 1 or "node_modules_sha256" not in cases[0]:
+        raise ValueError("--refresh-npm-trust requires one captured npm project")
+    files = cases[0]["files"]
+    name = next(key for key in locked.LOCK_NAMES if key in files)
+    raw = content_bytes(files[name], name)
+    if (not isinstance(pin, str) or not re.fullmatch(r"[a-f0-9]{64}", pin)
+            or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), pin)):
+        raise ValueError("--refresh-npm-trust requires the reviewed lock_sha256")
+
+    def checkpoint():
+        if cancellation.signum is not None:
+            raise ValueError("cancelled during npm refresh planning")
+
+    checkpoint()
+    inputs = (name, content_bytes(files["package.json"], "package.json"), raw)
+    placements, _, _, _ = locked.plan(inputs, checkpoint, no_bin_links=True)
+    if not placements:
+        raise ValueError("--refresh-npm-trust needs a nonempty lock")
+    packages = {}
+    for package in placements.values():
+        if packages.setdefault(package["name"], package["version"]) != package["version"]:
+            raise ValueError("--refresh-npm-trust cannot cover multiple versions of one npm package")
+    return packages
+
+
+def offline_scan_summary(setup: dict, workspace: Path, policy: str,
+                         refresh_scope: dict[str, str] | None = None) -> dict:
     """Check the init report from a fresh project without exporting registry paths."""
     invalid = {"status": "invalid"}
     if not setup["output_complete"] or not setup["stdin_delivery_complete"] or setup["runtime_exit_code"] != 0:
@@ -1542,7 +1573,48 @@ def offline_scan_summary(setup: dict, workspace: Path, policy: str) -> dict:
             or not (scan["scanned_dependencies"] == scan["created_cards"] == len(scan["items"]))
             or any(not isinstance(item, dict) or item.get("status") != "created" for item in scan["items"])):
         return invalid
-    return {"status": "completed", **{key: scan[key] for key in counts}, "warning_count": len(scan["warnings"])}
+    summary = {"status": "completed", **{key: scan[key] for key in counts}, "warning_count": len(scan["warnings"])}
+    if refresh_scope is not None:
+        # A successful scan can still include unresolved, extra or aliased
+        # cards. Never authorize a network query for an unreviewed identity.
+        remaining = refresh_scope.copy()
+        for item in scan["items"]:
+            name = item.get("dependency_name")
+            if (not isinstance(name, str) or name not in remaining or item.get("extension_id") != "npm:" + name
+                    or item.get("extension_version") != remaining[name]
+                    or type(item.get("integrity_hash_count")) is not int or item["integrity_hash_count"] < 1):
+                return {**summary, "status": "scope_mismatch"}
+            remaining.pop(name)
+        if remaining or scan["warnings"] or not refresh_scope or scan["lockfile_entries"] != len(refresh_scope):
+            return {**summary, "status": "scope_mismatch"}
+    return summary
+
+
+def trust_sync_summary(receipt: dict, expected_cards: int) -> dict:
+    """Process success alone does not establish a complete native refresh."""
+    if (receipt["outcome"] != "completed" or receipt["runtime_exit_code"] != 0
+            or not receipt["output_complete"] or not receipt["stdin_delivery_complete"]):
+        return {"status": "incomplete"}
+    invalid = {"status": "invalid"}
+    try:
+        doc = read_manifest(Path(receipt["stdout_path"]))
+    except (OSError, ValueError, RecursionError):
+        return invalid
+    counts = ("cards", "refreshed", "forced_refreshes", "cache_hits", "cache_misses", "stale_refreshes",
+              "network_errors", "risk_lowering_rejections", "incomplete_version_scopes", "vulnerabilities",
+              "revoked", "quarantined", "critical_risk")
+    if (not isinstance(doc, dict) or doc.get("schema_version") != "franken-node/trust-sync-cli/v1"
+            or doc.get("command") != "trust.sync" or doc.get("force") is not True
+            or any(type(doc.get(key)) is not int or doc[key] < 0 for key in counts)
+            or not isinstance(doc.get("warnings"), list)):
+        return invalid
+    blocked = ("revocation_frontier_block_reason" in doc or doc["warnings"] or expected_cards <= 0
+               or any(doc[key] != expected_cards for key in ("cards", "refreshed", "forced_refreshes"))
+               or any(doc[key] for key in ("cache_hits", "cache_misses", "stale_refreshes", "network_errors",
+                                           "risk_lowering_rejections", "incomplete_version_scopes",
+                                           "revoked", "quarantined", "critical_risk")))
+    return {"status": "blocked" if blocked else "completed", **{key: doc[key] for key in counts},
+            "warning_count": len(doc["warnings"]), "frontier_blocked": "revocation_frontier_block_reason" in doc}
 
 
 def valid_ledger_counts(effects: dict) -> bool:
@@ -2064,6 +2136,7 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                       output_roots: Sequence[str] = (), require_native_receipt: bool = False,
                       frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
                       scan_installed: bool = False, audit_native_worker: bool = False,
+                      refresh_scope: dict[str, str] | None = None,
                       reviewed_capsule: dict | None = None, verify_native_replay: bool = False) -> dict[str, Any]:
     frozen_modules = frozen_modules or frozen_module_graph_hash is not None
     require_native_receipt = require_native_receipt or frozen_modules or scan_installed or audit_native_worker
@@ -2082,10 +2155,30 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         result["detail"] = "candidate initialization failed"
         return result
     if scan_installed:
-        scan = result["setup"]["trust_scan"] = offline_scan_summary(setup, workspace, policy)
+        scan = result["setup"]["trust_scan"] = offline_scan_summary(setup, workspace, policy, refresh_scope)
         if scan["status"] != "completed":
-            result["detail"] = "missing or inconsistent offline init scan"
+            result["detail"] = ("offline cards do not match the reviewed npm refresh scope"
+                                if scan["status"] == "scope_mismatch" else "missing or inconsistent offline init scan")
             return result
+        if refresh_scope is not None:
+            if limits["cancellation"].signum is not None:
+                result["detail"] = "cancelled before npm trust refresh"
+                return result
+            try:
+                lock, manifest_bytes, lock_bytes = locked.capture(workspace)
+                if (manifest_bytes != content_bytes(case["files"]["package.json"], "package.json")
+                        or lock not in case["files"] or lock_bytes != content_bytes(case["files"][lock], lock)):
+                    raise ValueError("metadata changed")
+            except (OSError, ValueError, locked.Refusal):
+                result["detail"] = "npm metadata changed before trust refresh"
+                return result
+            refresh = supervise([str(binary), "trust", "sync", "--force", "--json"],
+                                directory / "trust-refresh", cwd=workspace, env=env, **limits)
+            observed = result["trust_refresh"] = observation(refresh)
+            sync = observed["trust_sync"] = trust_sync_summary(refresh, len(refresh_scope))
+            if sync["status"] != "completed":
+                result["detail"] = "native npm trust refresh " + sync["status"]
+                return result
     if "node_modules_sha256" in case:
         # Checking just the listed files would miss a new private dependency
         # that changes resolution without changing any captured file.
@@ -2220,7 +2313,7 @@ def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
         "stdout_sha256", "stdout_bytes", "stderr_sha256", "stderr_bytes",
     )}
     result["differences"] = sorted({item.split(":", 1)[0] for item in leg.get("differences", [])})
-    for field in ("output_grant_receipt", "native_receipt", "native_module_graph", "trust_scan", "worker_audit",
+    for field in ("output_grant_receipt", "native_receipt", "native_module_graph", "trust_scan", "trust_sync", "worker_audit",
                   "native_replay"):
         if field in leg:
             result[field] = leg[field]
@@ -2255,6 +2348,8 @@ def comparison_phase(row: dict, native: dict, references: dict) -> str:
     if not references:
         return "staging"
     if "candidate" not in native:
+        if "trust_refresh" in native and native["trust_refresh"]["trust_sync"]["status"] != "completed":
+            return "trust_refresh"
         return "setup" if "setup" in native else "staging"
     candidate = native["candidate"]
     for role, legs in (("reference", references.values()), ("candidate", [candidate])):
@@ -2296,7 +2391,7 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
     for field in ("installed_dependencies", "archive_dependencies", "expected_npm_tree_sha256",
                   "native_receipt_required", "frozen_modules_requested",
                   "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph",
-                  "scan_installed", "audit_native_worker", "verify_native_replay", "output_scope_sha256"):
+                  "scan_installed", "npm_trust_refresh", "audit_native_worker", "verify_native_replay", "output_scope_sha256"):
         if field in report:
             binding[field] = report[field]
     with path.open("xb") as output:
@@ -2328,7 +2423,7 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
                     }
                     if "replay" in review:
                         record["module_graph_review"]["replay"] = transcript_leg(review["replay"])
-                for role in ("setup", "candidate"):
+                for role in ("setup", "trust_refresh", "candidate"):
                     if role in native:
                         record[role] = transcript_leg(native[role])
                 data = (json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -2354,6 +2449,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              output_roots: Sequence[str] = (), require_native_receipt: bool = False,
              frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
              verify_module_graph: bool = False, scan_installed: bool = False,
+             refresh_scope: dict[str, str] | None = None,
              audit_native_worker: bool = False, verify_native_graph: bool = False,
              verify_native_replay: bool = False) -> dict[str, Any]:
     verify_native_graph = verify_native_graph or verify_native_replay
@@ -2407,6 +2503,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             result["reference"], output_files, output_dirs, output_roots,
             require_native_receipt=require_native_receipt, frozen_modules=frozen_modules,
             frozen_module_graph_hash=frozen_module_graph_hash, scan_installed=scan_installed,
+            refresh_scope=refresh_scope,
             audit_native_worker=audit_native_worker, reviewed_capsule=reviewed_capsule,
             verify_native_replay=verify_native_replay)
 
@@ -2491,7 +2588,8 @@ def runtime_identities(binary: Path, references: dict[str, Path]) -> dict[str, d
 
 
 def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Path],
-                       artifacts: Path, report: dict, limits: dict) -> None:
+                       artifacts: Path, report: dict, limits: dict,
+                       refresh_scope: dict[str, str] | None = None) -> None:
     """Persist each attempt under the same policy and grants as the published report."""
     for case in cases:
         if limits["cancellation"].signum is not None or report["provenance_errors"]:
@@ -2511,6 +2609,7 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 verify_native_graph=report.get("verify_native_graph", False),
                 verify_native_replay=report.get("verify_native_replay", False),
                 scan_installed=report.get("scan_installed", False),
+                refresh_scope=refresh_scope,
                 audit_native_worker=report.get("audit_native_worker", False),
             )
         except (OSError, ValueError) as error:
@@ -2527,6 +2626,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                require_native_receipt: bool = False,
                frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
                verify_module_graph: bool = False, scan_installed: bool = False,
+               refresh_npm_trust: str | None = None,
                audit_native_worker: bool = False, verify_native_graph: bool = False,
                verify_native_replay: bool = False,
                output_scope_file: tuple[Path, str] | None = None,
@@ -2548,6 +2648,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                reference_change: str | None = None) -> dict[str, Any]:
     validate_corpus(corpus)
     reject_runtime_overrides()
+    scan_installed = scan_installed or refresh_npm_trust is not None
     verify_native_graph = verify_native_graph or verify_native_replay
     compare_filesystem = compare_filesystem or verify_native_replay
     validate_graph_review_options(verify_module_graph, verify_native_graph)
@@ -2580,6 +2681,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
         raise ValueError("corpus digest does not match --expect-corpus-sha256")
     cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
+    refresh_scope = (npm_refresh_scope(cases, refresh_npm_trust, cancellation)
+                     if refresh_npm_trust is not None else None)
     if expected_npm_tree_sha256 is not None:
         if (len(cases) != 1 or "node_modules_sha256" not in cases[0]
                 or not isinstance(expected_npm_tree_sha256, str)
@@ -2634,7 +2737,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         inputs = installed_project or (archive_project[:2] if archive_project else ())
         if any(artifacts.is_relative_to(path.resolve()) for path in inputs):
             raise ValueError("choose --artifacts-dir outside the project and offline cache")
-    artifacts.mkdir(mode=0o700 if verify_native_replay or archives else 0o777, parents=True, exist_ok=False)
+    artifacts.mkdir(mode=0o700 if verify_native_replay or archives or refresh_scope else 0o777,
+                    parents=True, exist_ok=False)
     (artifacts / "corpus.json").write_bytes(encoded(corpus))
     report: dict[str, Any] = {
         "schema_version": MATRIX_REPORT_SCHEMA if policy == "all" else REPORT_SCHEMA,
@@ -2667,7 +2771,12 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         report["claim_scope"] += "; staged from verified offline archives, local installation not inspected"
     if scan_installed:
         report["scan_installed"] = True
-        report["claim_scope"] += "; offline init scan of package metadata without revocation refresh"
+        if refresh_scope is None:
+            report["claim_scope"] += "; offline init scan of package metadata without revocation refresh"
+        else:
+            report["npm_trust_refresh"] = {"lock_sha256": refresh_npm_trust,
+                                           "package_count": len(refresh_scope), "source": "default_osv"}
+            report["claim_scope"] += "; offline enrollment and explicit network refresh requested for each policy"
     if require_native_receipt:
         report["native_receipt_required"] = True
         if not verify_native_replay:
@@ -2719,7 +2828,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     publish_report(report_path, report)
     probe_runtimes(report, report_path, identities, limits, revision, baseline, reference_change)
     publish_report(report_path, report)
-    run_selected_cases(cases, binary, references, artifacts, report, limits)
+    run_selected_cases(cases, binary, references, artifacts, report, limits, refresh_scope)
     for role, identity in identities.items():
         try:
             if fingerprint(Path(identity["path"])) != identity:
@@ -2807,7 +2916,8 @@ def probe_runtimes(report: dict, report_path: Path, identities: dict, limits: di
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--corpus", type=Path, help="one project manifest (the default corpus when omitted)")
     inputs.add_argument("--corpus-dir", type=Path, help="all JSON project manifests in this directory")
@@ -2816,6 +2926,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     locked.add_cache_options(parser)
     parser.add_argument("--scan-installed", action="store_true",
                         help="run offline init --scan for each native policy on captured npm installations")
+    parser.add_argument("--refresh-npm-trust", action="append", metavar="LOCK_SHA256",
+                        help="authorize trust sync --force after --scan-installed (implied), sending the pinned "
+                             "lock's npm names and versions, including omitted packages, to the default OSV service")
     parser.add_argument("--bin", default=os.environ.get(
         "FRANKEN_NODE_BIN", str(ROOT / "target/release/franken-node")))
     parser.add_argument("--node", default="node")
@@ -2895,6 +3008,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             locked.check_uncached_options(args.omit_dev, args.omit_optional, args.no_bin_links)
         if args.expect_npm_tree_sha256 and len(args.expect_npm_tree_sha256) != 1:
             raise ValueError("supply --expect-npm-tree-sha256 only once")
+        if args.refresh_npm_trust and len(args.refresh_npm_trust) != 1:
+            raise ValueError("supply --refresh-npm-trust only once")
         if args.project_dir is not None:
             corpus_value = capture_project(args.project_dir, args.project_contract,
                                            include_installed=installed_project is not None,
@@ -2915,6 +3030,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verify_module_graph=args.verify_module_graph, verify_native_graph=args.verify_native_graph,
                 verify_native_replay=args.verify_native_replay,
                 scan_installed=args.scan_installed,
+                refresh_npm_trust=args.refresh_npm_trust[0] if args.refresh_npm_trust else None,
                 audit_native_worker=args.audit_native_worker,
                 output_scope_file=scope_file,
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,

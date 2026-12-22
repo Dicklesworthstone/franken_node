@@ -4939,7 +4939,8 @@ strict refusal in the results and exits unsuccessfully if any policy fails.
 For example, strict mode blocks untracked dependencies before guest execution,
 even when the installed bytes match the lock. Check the strict candidate's
 `execution/stderr.log` and the [dependency policy](#check-dependency-policy).
-The runner never imports your trust database or refreshes revocations.
+The runner never imports your trust database. Revocation refresh requires
+an explicit [network opt-in](#refresh-npm-trust-for-a-strict-comparison).
 
 Add `--scan-installed` to run `init --scan` offline in each fresh native
 project. This works with either cache source, a verified installation or a
@@ -4972,6 +4973,51 @@ Check the runtime verdict separately. For a replay use `--corpus` and
 The retained corpus preserves the package tree digest, including an empty
 installation. Replays check those frozen inputs without claiming a fresh
 observation of the original project or cache.
+
+#### Refresh npm trust for a strict comparison
+
+Use `--refresh-npm-trust LOCK_SHA256` only if you have permission to send
+**all locked npm package names and exact versions** to the default OSV
+service. This includes development and optional dependencies omitted from
+the staged tree. Each policy gets its own fresh enrollment and network
+requests. Leave the option out for offline enrollment with `--scan-installed`.
+
+First review the lock and package selection without executing the app.
+
+```bash
+trial="$(mktemp -d)"
+python3 scripts/project_scanner.py ./app --from-npm-cache "$HOME/.npm" \
+  --franken-node "$PWD/target/release/franken-node" --json > "$trial/scan.json" &&
+jq '{archive_dependencies, packages: [.dependencies[] | {name, version, package_path}]}' "$trial/scan.json"
+```
+
+If you approve that disclosure and trust the application and packages,
+pin the reviewed lock and tree separately. Use the same selection flags
+for both commands. The following example retains private replay material.
+
+```bash
+lock="$(jq -er .archive_dependencies.lock_sha256 "$trial/scan.json")" &&
+tree="$(jq -er .archive_dependencies.tree_sha256 "$trial/scan.json")" &&
+python3 scripts/project_compat_runner.py --project-dir ./app --project-contract ./case.json \
+  --from-npm-cache "$HOME/.npm" --expect-npm-tree-sha256 "$tree" \
+  --refresh-npm-trust "$lock" --policy strict --verify-native-replay \
+  --bin ./target/release/franken-node --node node --bun bun --artifacts-dir "$trial/run"
+```
+
+The runner accepts one captured npm project and one exact version per
+package name. An empty lock, multiple versions of one package or a wrong
+lock digest stops the comparison before runtime launch. The runner checks
+the cards from `init --scan` against the pinned lock before calling
+`trust sync --force --json`. A partial refresh or a blocked revocation
+frontier stops the native guest even when sync exits zero. Reference
+runtimes run before native setup and may already have executed the app.
+
+Check `setup.trust_scan` and `trust_refresh.trust_sync` in
+`observations.jsonl`. A completed refresh leaves the execution decision
+to the native policy. The option also works with `--verify-installed-cache`
+or a frozen corpus. Replaying a corpus requires a new opt-in to refresh.
+
+#### Require native execution evidence
 
 Pass `--require-native-receipt` on both runs to require local execution
 evidence for each selected policy. On Unix the runner checks for an empty
@@ -5148,10 +5194,21 @@ the graph while every installed package stays byte-for-byte identical.
 
 To test the installer and both conditional exports against a native build
 under all three policies, run the following from the repository root.
+The unscanned multi-version fixtures still encounter strict refusals.
 
 ```bash
 FRANKEN_NODE_BIN=./target/release/franken-node python3 -m pytest -q \
   tests/test_install_locked_packages.py -k test_native_installed
+```
+
+To test strict enrollment and authenticated replay separately, use an npm
+cache containing the public JSON5 2.2.3 archive. Setting the second
+variable opts this test into a live OSV query for that name and version.
+
+```bash
+FRANKEN_NODE_BIN=./target/release/franken-node \
+FRANKEN_TEST_LIVE_OSV_NPM_CACHE="$HOME/.npm" python3 -m pytest -q \
+  tests/test_install_locked_packages.py -k test_native_npm_refresh_live_strict_replay
 ```
 
 #### Capture binary data and linked packages
