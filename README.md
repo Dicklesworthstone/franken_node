@@ -4983,13 +4983,15 @@ unused files affect the static assessment.
 
 #### Prepare a project before launching any guest
 
-Use `--prepare-only` to export the native source graph for one case and
-check that the source capsule reconstructs in an empty directory. With
-multiple contracts or a collection, supply `--case ID`. The saved
-`corpus.json` includes **all** cases, including unselected files and
-expectations. Only the selected case receives a graph review.
-`--prepared-project` automatically replays that case and refuses a different
-or expanded selection.
+Use `--prepare-only` to export the native source graph of each selected
+entry and check that its capsule reconstructs in an empty directory.
+For multiple contracts or a collection, supply `--case ID` for every
+entry to review. Selected entries must share identical captured files,
+package links and dependency tree. The saved `corpus.json` includes
+**all** cases, including unselected files and expectations.
+`--prepared-project` automatically replays exactly the reviewed selection
+in corpus order. It refuses to add or drop an entry.
+
 Preparation runs the selected `franken-node` verifier offline. It needs no
 Node or Bun executable and starts no application, trust scan or refresh.
 `PREPARED` records the inputs that passed these checks. It says nothing
@@ -5001,9 +5003,29 @@ trial="$(mktemp -d)"
 python3 scripts/project_compat_runner.py --project-dir ./app --project-contract ./case.json \
   --from-npm-cache "$HOME/.npm" --prepare-only --bin ./target/release/franken-node \
   --artifacts-dir "$trial/prepared" > "$trial/review.json" &&
-jq '{verdict, preparation_sha256, corpus_sha256, npm_refresh_inventory, module_graph_review}' \
+jq '{verdict, preparation_sha256, corpus_sha256, selection, npm_refresh_inventory, module_graph_review}' \
   "$trial/review.json"
 ```
+
+To prepare the [two-entry example](#compare-several-entry-points-in-one-checkout)
+from an installed tree, use both contract paths and their declared IDs.
+Here the IDs are `config-require` and `config-import`.
+
+```bash
+umask 077
+trial="$(mktemp -d)"
+python3 scripts/project_compat_runner.py --project-dir ./app \
+  --project-contract ./commonjs.json --project-contract ./module.json \
+  --case config-require --case config-import --verify-installed-cache ./offline-cache \
+  --prepare-only --bin ./target/release/franken-node \
+  --artifacts-dir "$trial/prepared" > "$trial/review.json" &&
+jq '{verdict, preparation_sha256, selection, npm_refresh_inventory, module_graph_reviews}' \
+  "$trial/review.json"
+```
+
+Inspect `module_graph_reviews` by case ID for a multi-entry preparation.
+The single `--frozen-module-graph-hash` option applies only to one case.
+The preparation digest binds the whole selection and each graph separately.
 
 Inspect the captured files and any unresolved imports. For npm inputs,
 `npm_refresh_inventory` lists the versions in the whole lock, including
@@ -5022,12 +5044,15 @@ python3 scripts/project_compat_runner.py --prepared-project "$trial/prepared" "$
   --artifacts-dir "$trial/run"
 ```
 
-Only `preparation.json`, `corpus.json` and `graph-review/source.capsule`
-need to travel. Keep them private. The capsule must be owned by the current
-user with a single link and no group or other permissions. The runner
-checks the same binary digest, repeats any `--expect-source` check and
-reconstructs the pinned graph and capsule before starting a guest. Repeat
-any output grants, staged directories and module symlink setting explicitly.
+Transfer `preparation.json`, `corpus.json` and the selected capsules.
+For one case, keep `graph-review/source.capsule`. For several, keep
+`graph-review/<case-id>/source.capsule` for every selected case. Each
+capsule must be owned by the current user with a single link and no group
+or other permissions. The runner checks the same binary digest, repeats
+any `--expect-source` check and reconstructs every pinned graph and capsule
+before the first trust refresh or guest launch. A mismatch in the last
+entry also stops the first one. Repeat any output grants, staged directories
+and module symlink setting explicitly.
 The report and observations record the pin under `prepared_input`. To authorize
 a fresh trust lookup, follow the separate
 [npm refresh instructions](#refresh-npm-trust-for-a-strict-comparison).

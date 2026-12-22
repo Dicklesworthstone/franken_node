@@ -14,11 +14,12 @@ ids or an invalid manifest reject the collection before any runtime starts.
 Use --project-dir with one or more --project-contract options to capture
 the same sources once and compare each case in the supplied order. Give
 each contract a distinct id. Replay corpus.json without the original project.
-Use --prepare-only to freeze one selected case, export the native source
-capsule and reconstruct it offline without starting any guest or reference.
+Use --prepare-only to freeze a project. Repeat --case ID to review several
+entries with identical files. Export and reconstruct each native source
+capsule offline without starting any guest or reference.
 This produces preparation.json and corpus.json, with no comparison verdict.
 Use --prepared-project DIR SHA256 to run that corpus after checking the
-independently retained preparation digest and reconstructing its native graph.
+independently retained preparation digest and reconstructing every selected graph.
 For a locked npm installation, add --verify-installed-cache DIR to include the
 root manifest, lock and entire node_modules tree. To assemble the staged
 tree directly from locked archives, use --from-locked-cache DIR or
@@ -2637,6 +2638,14 @@ def comparison_phase(row: dict, native: dict, references: dict) -> str:
     return "match" if native["verdict"] == "PASS" else "candidate_comparison"
 
 
+def prepared_input_for_case(report: dict, case_id: str) -> dict:
+    """Keep the per-observation evidence bounded to the relevant entry."""
+    prepared = report.get("prepared_input", {})
+    if "capsules" not in prepared:
+        return prepared
+    return {"preparation_sha256": prepared["preparation_sha256"], "capsule": prepared["capsules"][case_id]}
+
+
 def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
     """One bounded record per selected case and policy, including unstarted work."""
     path = artifacts / "observations.jsonl"
@@ -2660,7 +2669,7 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
         "staged_output_dirs_sha256": report.get("staged_output_dirs_sha256"),
     }
     for field in ("installed_dependencies", "archive_dependencies", "expected_npm_tree_sha256",
-                  "expected_install_sha256", "prepared_input",
+                  "expected_install_sha256",
                   "native_receipt_required", "frozen_modules_requested",
                   "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph", "verify_node_resolution",
                   "scan_installed", "npm_trust_refresh", "audit_native_worker", "verify_native_replay", "output_scope_sha256"):
@@ -2686,6 +2695,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
                     "frozen_module_symlinks_override":
                         native.get("candidate", {}).get("frozen_module_symlinks_override"),
                 }
+                if "prepared_input" in report:
+                    record["prepared_input"] = prepared_input_for_case(report, case["id"])
                 if "module_graph_review" in row:
                     review = row["module_graph_review"]
                     record["module_graph_review"] = {
@@ -2744,7 +2755,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              output_roots: Sequence[str] = (), require_native_receipt: bool = False,
              frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
              verify_module_graph: bool = False, scan_installed: bool = False,
-             refreshed: dict | None = None,
+             reviewed: dict | None = None,
              audit_native_worker: bool = False, verify_native_graph: bool = False,
              verify_native_replay: bool = False, verify_node_resolution: bool = False,
              prepared_capsule: dict | None = None) -> dict[str, Any]:
@@ -2752,12 +2763,12 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
                            or verify_native_replay or verify_node_resolution)
     compare_filesystem = compare_filesystem or verify_native_replay
     validate_graph_review_options(verify_module_graph, verify_native_graph)
-    if refreshed is None:
+    if reviewed is None:
         result = review_case(case, binary, references, directory, limits, output_dirs, frozen_module_symlinks,
                              frozen_module_graph_hash, verify_module_graph, verify_native_graph,
                              verify_native_replay, verify_node_resolution, prepared_capsule)
     else:
-        result = refreshed
+        result = reviewed
     if result["verdict"] != "NOT_RUN":
         return result
     reviewed_capsule = None
@@ -2768,7 +2779,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             reviewed_capsule = review["capsule"]
             audit_native_worker = True
     enrollments = {}
-    if refreshed is not None:
+    if "profiles" in result or "trust_refresh" in result:
         scan_installed = True
         enrollments = (result["profiles"] if policy == "all" else
                        {policy: {key: result[key] for key in ("setup", "trust_refresh")}})
@@ -2891,25 +2902,30 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                        artifacts: Path, report: dict, limits: dict,
                        refresh_scope: dict[str, str] | None = None) -> None:
     """Persist each attempt under the same policy and grants as the published report."""
-    review_options = {
-        "frozen_module_symlinks": report["frozen_module_symlinks_requested"],
-        "frozen_module_graph_hash": report.get("frozen_module_graph_hash"),
-        "verify_module_graph": report.get("verify_module_graph", False),
-        "verify_native_graph": report.get("verify_native_graph", False),
-        "verify_native_replay": report.get("verify_native_replay", False),
-        "verify_node_resolution": report.get("verify_node_resolution", False),
-        "prepared_capsule": report.get("prepared_input", {}).get("capsule"),
-    }
+    def review_options(case_id: str) -> dict:
+        capsule = prepared_input_for_case(report, case_id).get("capsule")
+        return {
+            "frozen_module_symlinks": report["frozen_module_symlinks_requested"],
+            "frozen_module_graph_hash": (capsule["graph_input_hash"] if capsule is not None
+                                         else report.get("frozen_module_graph_hash")),
+            "verify_module_graph": report.get("verify_module_graph", False),
+            "verify_native_graph": report.get("verify_native_graph", False),
+            "verify_native_replay": report.get("verify_native_replay", False),
+            "verify_node_resolution": report.get("verify_node_resolution", False),
+            "prepared_capsule": capsule,
+        }
+
     results = report["results"]
-    if refresh_scope is not None:
-        # Fail before any disclosure if even the last entry cannot be reviewed.
+    preflight = refresh_scope is not None or "prepared_input" in report
+    if preflight:
+        # A failed last entry must stop the first guest, even without network refresh.
         for case in cases:
             if limits["cancellation"].signum is not None or report["provenance_errors"]:
                 return
             case_id = case["id"]
             try:
                 row = review_case(case, binary, references, artifacts / case_id, limits,
-                                  report.get("staged_output_dirs", {}).get(case_id, ()), **review_options)
+                                  report.get("staged_output_dirs", {}).get(case_id, ()), **review_options(case_id))
             except (OSError, ValueError) as error:
                 row = {"id": case_id, "category": case["category"],
                        "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
@@ -2917,7 +2933,8 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
             if row["verdict"] != "NOT_RUN":
                 report["blocked_case"] = case_id
                 return
-        if not refresh_npm_candidates(cases, binary, artifacts, report, limits, refresh_scope):
+        if refresh_scope is not None and not refresh_npm_candidates(
+                cases, binary, artifacts, report, limits, refresh_scope):
             return
         publish_report(artifacts / "report.json", report)
 
@@ -2925,7 +2942,7 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
         if limits["cancellation"].signum is not None or report["provenance_errors"]:
             break
         case_id = case["id"]
-        refreshed = results[index] if refresh_scope is not None else None
+        reviewed = results[index] if preflight else None
         try:
             result = run_case(
                 case, binary, references, artifacts / case_id, report["policy"], limits,
@@ -2936,23 +2953,28 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 require_native_receipt=report.get("native_receipt_required", False),
                 frozen_modules=report.get("frozen_modules_requested", False),
                 scan_installed=report.get("scan_installed", False),
-                refreshed=refreshed,
+                reviewed=reviewed,
                 audit_native_worker=report.get("audit_native_worker", False),
-                **review_options,
+                **review_options(case_id),
             )
         except (OSError, ValueError) as error:
-            result = {**(refreshed or {}), "id": case_id, "category": case["category"],
+            result = {**(reviewed or {}), "id": case_id, "category": case["category"],
                       "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
-        if refreshed is None:
+        if reviewed is None:
             results.append(result)
         else:
             results[index] = result
         publish_report(artifacts / "report.json", report)
 
 
-def prepare_project(case: dict, artifacts: Path, report: dict, limits: dict,
+def preparation_graph_dir(directory: Path, case_id: str, count: int) -> Path:
+    root = directory / "graph-review"
+    return root if count == 1 else root / case_id
+
+
+def prepare_project(cases: list[dict], artifacts: Path, report: dict, limits: dict,
                     revision: dict | None, graph_pin: str | None) -> dict:
-    """Freeze and replay the private source capsule. No guest or reference admission."""
+    """Freeze and reconstruct all selected capsules without running a guest."""
     path = artifacts / "preparation.json"
     candidate = report["candidate"]
     binary = Path(candidate["path"])
@@ -2960,28 +2982,44 @@ def prepare_project(case: dict, artifacts: Path, report: dict, limits: dict,
     report.update(schema_version=PREPARATION_SCHEMA, verdict="PREPARING", execution_performed=False,
                   claim_scope="captured inputs and offline native source graph only")
     publish_report(path, report)
+    verified = 0
     try:
-        if "node_modules_sha256" in case:
-            report["npm_tree_sha256"] = case["node_modules_sha256"]
-            report["npm_refresh_inventory"] = npm_refresh_inventory(case, cancellation)
+        project = cases[0]
+        if "node_modules_sha256" in project:
+            report["npm_tree_sha256"] = project["node_modules_sha256"]
+            report["npm_refresh_inventory"] = npm_refresh_inventory(project, cancellation)
         probe_runtimes(report, path, {"candidate": candidate}, limits, revision, None, None)
         if cancellation.signum is None and not report["provenance_errors"]:
-            contained = report["frozen_module_symlinks_requested"] and bool(case.get("package_links"))
-            dirs = report.get("staged_output_dirs", {}).get(case["id"], ())
-            review = report["module_graph_review"] = review_module_graph(
-                case, binary, artifacts / "graph-review", limits, dirs, contained, graph_pin, native=True)
-            if review["status"] != "matched":
-                report["detail"] = "native graph review " + review["status"]
+            contained = report["frozen_module_symlinks_requested"] and bool(project.get("package_links"))
+            for case in cases:
+                if cancellation.signum is not None:
+                    break
+                case_id = case["id"]
+                dirs = report.get("staged_output_dirs", {}).get(case_id, ())
+                folder = preparation_graph_dir(artifacts, case_id, len(cases))
+                review = review_module_graph(case, binary, folder, limits, dirs, contained, graph_pin, native=True)
+                if len(cases) == 1:
+                    report["module_graph_review"] = review
+                else:
+                    report.setdefault("module_graph_reviews", {})[case_id] = review
+                if review["status"] != "matched":
+                    report["blocked_case"] = case_id
+                    report["detail"] = "native graph review " + review["status"]
+                    break
+                verified += 1
             if fingerprint(binary) != candidate:
                 report["provenance_errors"].append("candidate binary changed during preparation")
             saved = locked.read_file(artifacts / "corpus.json", MAX_MANIFEST_BYTES)
             if not matches_sha256(digest(saved), report["corpus_sha256"]):
                 report["detail"] = "frozen corpus changed during preparation"
+            if verified == len(cases) and cancellation.signum is None:
+                # Later exports must not invalidate an earlier entry's artifact.
+                verified_preparation_capsules(artifacts, [case["id"] for case in cases], report)
     except (OSError, ValueError, locked.Refusal) as error:
         report["detail"] = str(error)
     if cancellation.signum is not None:
         report["verdict"] = "CANCELLED"
-    elif report["provenance_errors"] or "detail" in report or "module_graph_review" not in report:
+    elif report["provenance_errors"] or "detail" in report or verified != len(cases):
         report["verdict"] = "ERROR"
     else:
         report["verdict"] = "PREPARED"
@@ -2996,7 +3034,7 @@ def load_prepared_project(directory: Path, pin: str) -> tuple[dict, dict]:
     """Consume only fixed local files. The preparation never selects executables or grants."""
     if not SHA256_PIN.fullmatch(pin):
         raise ValueError("--prepared-project requires sha256: and 64 lowercase hex digits")
-    if directory.is_symlink() or (directory / "graph-review").is_symlink():
+    if directory.is_symlink():
         raise ValueError("prepared project directories cannot be symlinks")
     raw = locked.read_file(directory / "preparation.json", MAX_MANIFEST_BYTES)
     if not hmac.compare_digest(digest(raw), pin):
@@ -3011,25 +3049,54 @@ def load_prepared_project(directory: Path, pin: str) -> tuple[dict, dict]:
         raise ValueError("corpus.json differs from the prepared input")
     corpus = validate_corpus(json.loads(data, object_pairs_hook=unique_pairs))
     reviewed = report.get("selection")
-    if (not isinstance(reviewed, list) or len(reviewed) != 1 or not isinstance(reviewed[0], dict)
-            or not isinstance(reviewed[0].get("id"), str)):
+    if (not isinstance(reviewed, list) or not 1 <= len(reviewed) <= len(corpus["cases"])
+            or any(not isinstance(item, dict) or not isinstance(item.get("id"), str) for item in reviewed)):
         raise ValueError("prepared project selection mismatch")
-    cases, selection, selection_hash = select_cases(corpus, [reviewed[0]["id"]], None)
-    if (encoded(corpus) != data or selection != reviewed or report.get("selected_case_count") != 1
+    ids = [item["id"] for item in reviewed]
+    cases, selection, selection_hash = select_cases(corpus, ids, None)
+    project = shared_project(cases)
+    if (encoded(corpus) != data or selection != reviewed
+            or type(report.get("selected_case_count")) is not int or report["selected_case_count"] != len(cases)
+            or type(report.get("corpus_case_count")) is not int
             or report.get("corpus_case_count") != len(corpus["cases"])
             or not matches_sha256(selection_hash, report.get("selection_sha256"))
-            or cases[0].get("node_modules_sha256") != report.get("npm_tree_sha256")):
+            or project.get("node_modules_sha256") != report.get("npm_tree_sha256")):
         raise ValueError("prepared project selection mismatch")
-    review = report.get("module_graph_review")
-    if (not isinstance(review, dict) or review.get("status") != "matched"
-            or review.get("capsule_closure_verified") is not True
-            or not isinstance(review.get("input_hash"), str) or not SHA256_PIN.fullmatch(review["input_hash"])):
-        raise ValueError("missing verified native graph in preparation")
-    commitment, size = capsule_commitment(directory / "graph-review/source.capsule")
-    capsule = {"capsule_digest": commitment, "capsule_bytes": size, "graph_input_hash": review["input_hash"]}
-    if review.get("capsule") != capsule:
-        raise ValueError("source capsule differs from preparation")
-    return corpus, {"preparation_sha256": pin, "capsule": capsule, "report": report}
+    inventory = npm_refresh_inventory(project, Cancellation()) if "node_modules_sha256" in project else None
+    if encoded(report.get("npm_refresh_inventory")) != encoded(inventory):
+        raise ValueError("npm refresh inventory differs from the prepared lock")
+    capsules = verified_preparation_capsules(directory, ids, report)
+    return corpus, {"preparation_sha256": pin, "capsules": capsules, "report": report}
+
+
+def verified_preparation_capsules(directory: Path, ids: list[str], report: dict) -> dict:
+    """Recheck the complete set of private files using only validated case IDs."""
+    if (directory / "graph-review").is_symlink():
+        raise ValueError("prepared project directories cannot be symlinks")
+    if len(ids) == 1 and "module_graph_reviews" not in report:
+        reviews = {ids[0]: report.get("module_graph_review")}
+    elif len(ids) > 1 and "module_graph_review" not in report:
+        reviews = report.get("module_graph_reviews")
+    else:
+        raise ValueError("ambiguous prepared graph reviews")
+    if not isinstance(reviews, dict) or set(reviews) != set(ids):
+        raise ValueError("prepared graph reviews do not match selection")
+    capsules = {}
+    for case_id in ids:
+        review = reviews[case_id]
+        if (not isinstance(review, dict) or review.get("status") != "matched"
+                or review.get("capsule_closure_verified") is not True
+                or not isinstance(review.get("input_hash"), str) or not SHA256_PIN.fullmatch(review["input_hash"])):
+            raise ValueError(f"{case_id}: missing verified native graph in preparation")
+        folder = preparation_graph_dir(directory, case_id, len(ids))
+        if folder.is_symlink():
+            raise ValueError("prepared project directories cannot be symlinks")
+        commitment, size = capsule_commitment(folder / "source.capsule")
+        capsule = {"capsule_digest": commitment, "capsule_bytes": size, "graph_input_hash": review["input_hash"]}
+        if review.get("capsule") != capsule:
+            raise ValueError(f"{case_id}: source capsule differs from preparation")
+        capsules[case_id] = capsule
+    return capsules
 
 
 def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifacts: Path, *,
@@ -3068,11 +3135,12 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
             raise ValueError("--prepared-project cannot be combined with preparation or capture")
         previous = prepared["report"]
         if not selected:
-            selected = [previous["selection"][0]["id"]]
-        graph_pin = prepared["capsule"]["graph_input_hash"]
-        if frozen_module_graph_hash is not None and frozen_module_graph_hash != graph_pin:
-            raise ValueError("requested graph differs from preparation")
-        frozen_module_graph_hash = graph_pin
+            selected = [item["id"] for item in previous["selection"]]
+        if len(previous["selection"]) == 1:
+            graph_pin = prepared["capsules"][previous["selection"][0]["id"]]["graph_input_hash"]
+            if frozen_module_graph_hash is not None and frozen_module_graph_hash != graph_pin:
+                raise ValueError("requested graph differs from preparation")
+            frozen_module_graph_hash = graph_pin
         if frozen_module_symlinks != previous["frozen_module_symlinks_requested"]:
             raise ValueError("repeat the reviewed --frozen-module-symlinks setting")
         if previous.get("candidate_source_binding") == "matched_embedded_revisions":
@@ -3128,8 +3196,10 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
         raise ValueError("corpus digest does not match --expect-corpus-sha256")
     cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
-    if prepare_only and len(cases) != 1:
-        raise ValueError("--prepare-only requires one selected case, use --case ID")
+    if prepare_only and len(cases) > 1:
+        if not selected:
+            raise ValueError("--prepare-only requires one selected case or explicit --case ID for each entry")
+        shared_project(cases)
     if prepared is not None and (not matches_sha256(corpus_sha256, previous["corpus_sha256"])
                                  or not matches_sha256(selection_sha256, previous["selection_sha256"])):
         raise ValueError("prepared project input changed")
@@ -3237,9 +3307,13 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
     if archives is not None:
         report["archive_dependencies"] = archives
     if prepare_only:
-        return prepare_project(cases[0], artifacts, report, limits, revision, frozen_module_graph_hash)
+        return prepare_project(cases, artifacts, report, limits, revision, frozen_module_graph_hash)
     if prepared is not None:
-        report["prepared_input"] = {key: prepared[key] for key in ("preparation_sha256", "capsule")}
+        binding = report["prepared_input"] = {"preparation_sha256": prepared["preparation_sha256"]}
+        if len(cases) == 1:
+            binding["capsule"] = prepared["capsules"][cases[0]["id"]]
+        else:
+            binding["capsules"] = prepared["capsules"]
     report.update(schema_version=MATRIX_REPORT_SCHEMA if policy == "all" else REPORT_SCHEMA,
                   verdict="RUNNING", policy=policy, oracle=oracle_name(bun is not None, node_current is not None),
                   reference=identities["reference"], results=[],
@@ -3406,7 +3480,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--project-contract", type=Path, action="append",
                         help="repeat for distinct case IDs with the same project sources")
     parser.add_argument("--prepare-only", action="store_true",
-                        help="freeze the corpus and verify one selected case offline (use --case ID). "
+                        help="freeze one project offline. For multiple entries repeat --case ID explicitly. "
                              "No reference binaries are resolved and no guest is run.")
     locked.add_cache_options(parser)
     parser.add_argument("--scan-installed", action="store_true",
@@ -3471,7 +3545,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--frozen-module-symlinks", action="store_true",
                         help="pass native frozen-module and contained-symlink flags for cases with package links")
     parser.add_argument("--case", action="append", default=[], dest="selected", metavar="ID",
-                        help="select cases in corpus order (repeatable). Prepared replay uses the reviewed case.")
+                        help="select cases in corpus order (repeatable). Prepared replay requires the reviewed set.")
     parser.add_argument("--wall-time-ms", action=StoreOnce, type=positive_ms, default=10000)
     parser.add_argument("--max-output-bytes", action=StoreOnce, type=positive_bytes, default=1024 * 1024)
     args = parser.parse_args(argv)

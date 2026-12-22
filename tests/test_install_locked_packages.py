@@ -639,6 +639,9 @@ def test_multiple_contracts_cannot_attest_different_files_or_exceed_the_corpus_b
         with pytest.raises(ValueError, match="same captured files"):
             runner.run_corpus(changed, Path(sys.executable), runner.executable("node"), tmp_path / "refused",
                               selected=["use-require"], **option)
+        with pytest.raises(ValueError, match="same captured files"):
+            runner.run_corpus(changed, Path(sys.executable), None, tmp_path / "refused", prepare_only=True,
+                              selected=["use-require", "use-import"])
         assert not (tmp_path / "refused").exists()
     # Count both copies in corpus.json, even when they share memory in the runner.
     size = len(runner.encoded(installed))
@@ -713,6 +716,164 @@ def test_native_repeated_contracts_compare_both_entries_and_prepare_only_the_sel
     assert [row["id"] for row in result["results"]] == ["use-import"]
     assert result["selection"] == review["selection"] and not (dest / "use-require").exists()
     assert result["native_replay_counts"]["balanced"]["matched"] == 1
+
+
+def test_native_prepare_explicit_entries_and_replay_detached_with_exact_grants(
+        tmp_path, native_scanner_binary, capsys):
+    project, cache, archives = fixture(tmp_path)
+    seed_npm_cache(cache, archives)
+    common, module = dual_contracts(tmp_path)
+    dest = tmp_path / "review"
+    grants = ["--grant-output", "use-require", "result.txt", "--stage-output-dir", "use-import", "stage"]
+    binary = ["--bin", str(native_scanner_binary)]
+    args = [*binary, "--prepare-only", "--project-dir", str(project), "--from-npm-cache", str(cache),
+            "--project-contract", str(common), "--project-contract", str(module), *grants,
+            "--case", "use-import", "--case", "use-require", "--artifacts-dir", str(dest),
+            "--node", str(tmp_path / "missing"), "--bun", str(tmp_path / "absent")]
+    assert runner.main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    pin = report.pop("preparation_sha256")
+    assert pin == "sha256:" + hashlib.sha256((dest / "preparation.json").read_bytes()).hexdigest()
+    assert report["verdict"] == "PREPARED" and report["execution_performed"] is False
+    assert [item["id"] for item in report["selection"]] == ["use-require", "use-import"]
+    assert list(report["runtime_versions"]) == ["candidate"] and "module_graph_review" not in report
+    reviews = report["module_graph_reviews"]
+    assert {r["status"] for r in reviews.values()} == {"matched"}
+    assert len({r["input_hash"] for r in reviews.values()}) == 2
+    assert not list(dest.rglob(".franken-node")) and not (project / "node_modules").exists()
+    portable = tmp_path / "portable"
+    portable.mkdir()
+    for name in ("preparation.json", "corpus.json"):
+        shutil.copy(dest / name, portable / name)
+    for case in ("use-require", "use-import"):
+        directory = Path("graph-review") / case
+        (portable / directory).mkdir(parents=True)
+        shutil.copy(dest / directory / "source.capsule", portable / directory / "source.capsule")
+    project.rename(tmp_path / "disconnected-project")
+    cache.rename(tmp_path / "disconnected-cache")
+    dest.rename(tmp_path / "disconnected-preparation")
+    output = tmp_path / "comparison"
+    replay = [*binary, "--prepared-project", str(portable), pin, "--artifacts-dir", str(output)]
+    for options, message in [
+        (["--case", "use-import", *grants], "prepared project input changed"),
+        (["--frozen-module-graph-hash", reviews["use-import"]["input_hash"], *grants], "one selected case"),
+        (grants[:3], "staged directories"),
+        (["--grant-output", "use-import", "result.txt", *grants[3:]], "output grants"),
+    ]:
+        assert runner.main([*replay, *options]) == 2
+        assert message in json.loads(capsys.readouterr().out)["detail"] and not output.exists()
+    assert runner.main([*replay, *grants, "--verify-node-resolution", "--verify-native-replay"]) == 0
+    comparison = json.loads(capsys.readouterr().out)
+    assert comparison["selection"] == report["selection"]
+    assert comparison["native_replay_counts"]["balanced"]["matched"] == 2
+    rows = [json.loads(line) for line in (output / "observations.jsonl").read_bytes().splitlines()]
+    assert [(row["id"], row["requested_output_count"], row["staged_output_dir_count"]) for row in rows] == [
+        ("use-require", 1, 0), ("use-import", 0, 1)]
+    for row in rows:
+        expected = reviews[row["id"]]["capsule"]
+        assert row["prepared_input"] == {"preparation_sha256": pin, "capsule": expected}
+        assert row["module_graph_review"]["capsule"] == expected
+        assert row["candidate"]["native_module_graph"]["graph_input_hash"] == expected["graph_input_hash"]
+
+
+def test_native_prepared_batch_refuses_incomplete_or_exchanged_reviews_before_guests(
+        tmp_path, native_scanner_binary, capsys):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    common, module = dual_contracts(tmp_path)
+    prepared = tmp_path / "prepared"
+    binary = ["--bin", str(native_scanner_binary)]
+    assert runner.main([*binary, "--prepare-only", "--project-dir", str(project),
+                        "--project-contract", str(common), "--project-contract", str(module),
+                        "--case", "use-require", "--case", "use-import", "--verify-installed-cache", str(cache),
+                        "--artifacts-dir", str(prepared)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    pin = report.pop("preparation_sha256")
+    output = tmp_path / "comparison"
+    first = Path("graph-review/use-require/source.capsule")
+    last = Path("graph-review/use-import/source.capsule")
+    pair = tmp_path / "portable"
+    (pair / first.parent).mkdir(parents=True)
+    (pair / last.parent).mkdir()
+    for path in ("preparation.json", "corpus.json", first):
+        shutil.copy(prepared / path, pair / path)
+
+    def replay(directory, digest):
+        return runner.main([*binary, "--prepared-project", str(directory), digest, "--policy", "all",
+                            "--verify-native-replay", "--artifacts-dir", str(output)])
+
+    assert replay(pair, pin) == 2
+    assert "source.capsule" in json.loads(capsys.readouterr().out)["detail"] and not output.exists()
+    shutil.copy(prepared / first, pair / last)
+    assert replay(pair, pin) == 2
+    assert "source capsule differs" in json.loads(capsys.readouterr().out)["detail"] and not output.exists()
+
+    # Re-pin inconsistent review metadata independently. No review document
+    # can authorize a different lock inventory or a missing graph.
+    for field in ("npm_refresh_inventory", "module_graph_reviews"):
+        changed = json.loads(json.dumps(report))
+        if field == "npm_refresh_inventory":
+            changed[field]["versions"]["leaf"] = ["2.0.0"]
+        else:
+            changed[field].pop("use-import")
+        raw = json.dumps(changed).encode()
+        (pair / "preparation.json").write_bytes(raw)
+        assert replay(pair, "sha256:" + hashlib.sha256(raw).hexdigest()) == 2
+        message = json.loads(capsys.readouterr().out)["detail"]
+        assert ("inventory differs" if field == "npm_refresh_inventory" else "reviews do not match") in message
+        assert not output.exists()
+
+    # The last capsule now agrees with its own checksum, but a fresh export
+    # from that entry disagrees. This must also block the earlier Node guest.
+    reviews = report["module_graph_reviews"]
+    for key in ("capsule_digest", "capsule_bytes"):
+        reviews["use-import"]["capsule"][key] = reviews["use-require"]["capsule"][key]
+    raw = json.dumps(report).encode()
+    (pair / "preparation.json").write_bytes(raw)
+    assert replay(pair, "sha256:" + hashlib.sha256(raw).hexdigest()) == 1
+    refused = json.loads(capsys.readouterr().out)
+    assert refused["blocked_case"] == "use-import"
+    assert [r["module_graph_review"]["status"] for r in refused["results"]] == [
+        "matched", "prepared_capsule_mismatch"]
+    rows = [json.loads(line) for line in (output / "observations.jsonl").read_bytes().splitlines()]
+    assert [r["phase"] for r in rows] == ["not_run"] * 3 + ["module_graph_review"] * 3
+    assert all(not r["references"] and "setup" not in r and "candidate" not in r for r in rows)
+    assert not list(output.glob("use-*/reference")) and not list(output.glob("use-*/*/candidate"))
+    assert all(r["unobserved"] == 2 for r in refused["native_replay_counts"].values())
+
+
+@pytest.mark.parametrize("interrupt", [True, False], ids=["cancel-between-entries", "changed-first-capsule"])
+def test_native_prepared_batch_cannot_publish_partial_results(
+        tmp_path, native_scanner_binary, monkeypatch, interrupt):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    corpus = runner.capture_project(project, dual_contracts(tmp_path), include_installed=True)
+    dest = tmp_path / "prepared"
+    cancellation = runner.Cancellation()
+    review = runner.review_module_graph
+
+    def after_export(case, *args, **kwargs):
+        result = review(case, *args, **kwargs)
+        assert result["status"] == "matched"
+        if interrupt:
+            cancellation.request(15)
+        elif case["id"] == "use-import":
+            with (dest / "graph-review/use-require/source.capsule").open("ab") as stream:
+                stream.write(b"changed")
+        return result
+
+    monkeypatch.setattr(runner, "review_module_graph", after_export)
+    report = runner.run_corpus(corpus, native_scanner_binary, None, dest, prepare_only=True,
+                               selected=["use-require", "use-import"], cancellation=cancellation)
+    assert report["verdict"] == ("CANCELLED" if interrupt else "ERROR")
+    if interrupt:
+        assert list(report["module_graph_reviews"]) == ["use-require"]
+        assert not (dest / "graph-review/use-import").exists()
+    else:
+        assert "use-require: source capsule differs" in report["detail"]
+    pin = "sha256:" + hashlib.sha256((dest / "preparation.json").read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="completed"):
+        runner.load_prepared_project(dest, pin)
 
 
 def test_native_node_resolution_distinguishes_equal_output_routes_and_bounds_observation(
