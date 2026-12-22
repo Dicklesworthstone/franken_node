@@ -33,8 +33,10 @@ with a captured npm installation. This does not refresh revocation data.
 --refresh-npm-trust LOCK_SHA256 additionally authorizes trust sync --force
 for one reviewed npm lock. This sends package names and exact versions to
 the default OSV endpoint, including development and optional placements.
-Every requested policy must finish its scan and refresh before any
-reference or native guest starts. Native execution still checks policy.
+All selected entries must share identical project files. Each entry and
+policy has a private scan and refresh. All scans must succeed before the
+first lookup, and all refreshes before any reference or native guest starts.
+Native execution still checks policy.
 Use --require-native-receipt on capture and replay to check the native run
 against a fresh execution receipt in the initialized project's state store.
 Use --audit-native-worker to compare the fleet inventory, retained incident
@@ -1735,11 +1737,13 @@ def npm_refresh_inventory(case: dict, cancellation: Cancellation, pin: str | Non
 
 
 def npm_refresh_scope(cases: list[dict], pin: str, cancellation: Cancellation) -> dict[str, str]:
-    if len(cases) != 1 or "node_modules_sha256" not in cases[0]:
-        raise ValueError("--refresh-npm-trust requires one captured npm project")
+    if (not cases or "node_modules_sha256" not in cases[0]
+            or len({case["id"] for case in cases}) != len(cases)):
+        raise ValueError("--refresh-npm-trust requires one captured npm project with distinct case IDs")
+    project = shared_project(cases)
     if pin is None:
         raise ValueError("--refresh-npm-trust requires the reviewed lock_sha256")
-    inventory = npm_refresh_inventory(cases[0], cancellation, pin)
+    inventory = npm_refresh_inventory(project, cancellation, pin)
     if not inventory["versions"]:
         raise ValueError("--refresh-npm-trust needs a nonempty lock")
     if inventory["multiple_versions"]:
@@ -2389,42 +2393,66 @@ def check_candidate_inputs(case: dict, workspace: Path, cancellation: Cancellati
             raise ValueError(f"candidate has changed fixture package link: {name}")
 
 
-def refresh_npm_candidates(case: dict, binary: Path, folders: dict[str, Path], limits: dict,
-                           output_dirs: Sequence[str], scope: dict[str, str]) -> tuple[dict, str | None]:
-    """Scan all isolated candidates offline before the first lookup. Stop on the first failure."""
-    records = {}
+def refresh_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, report: dict,
+                           limits: dict, scope: dict[str, str]) -> bool:
+    """Complete each phase for every entry and policy before advancing any of them."""
     cancellation = limits["cancellation"]
+
+    def candidates():
+        for case, row in zip(cases, report["results"], strict=True):
+            folder = artifacts / case["id"]
+            if report["policy"] == "all":
+                for profile in POLICIES:
+                    yield case, row, profile, folder / profile, row["profiles"][profile]
+            else:
+                yield case, row, report["policy"], folder, row
+
+    if report["policy"] == "all":
+        for row in report["results"]:
+            row["profiles"] = {name: {"verdict": "NOT_RUN"} for name in POLICIES}
+
+    def verify_inputs(case: dict, folder: Path) -> None:
+        if cancellation.signum is not None:
+            raise ValueError("cancelled during npm trust refresh")
+        workspace = folder / "candidate/project"
+        lock, manifest_bytes, lock_bytes = locked.capture(workspace)
+        if (manifest_bytes != content_bytes(case["files"]["package.json"], "package.json")
+                or lock not in case["files"] or lock_bytes != content_bytes(case["files"][lock], lock)):
+            raise ValueError("npm metadata changed during trust refresh")
+        check_candidate_inputs(case, workspace, cancellation)
+
     try:
-        for profile, folder in folders.items():
-            record = records[profile] = {"verdict": "NOT_RUN"}
+        for case, row, profile, folder, record in candidates():
             if cancellation.signum is not None:
                 raise ValueError("cancelled before npm enrollment")
+            output_dirs = report.get("staged_output_dirs", {}).get(case["id"], ())
             initialize_candidate(case, binary, folder, profile, limits, output_dirs, record,
                                  scan_installed=True, refresh_scope=scope)
-            check_candidate_inputs(case, folder / "candidate/project", cancellation)
+            verify_inputs(case, folder)
 
-        for profile, folder in folders.items():
-            record = records[profile]
+        for case, row, profile, folder, record in candidates():
+            verify_inputs(case, folder)
             candidate = folder / "candidate"
             workspace = candidate / "project"
-            if cancellation.signum is not None:
-                raise ValueError("cancelled before npm trust refresh")
-            lock, manifest_bytes, lock_bytes = locked.capture(workspace)
-            if (manifest_bytes != content_bytes(case["files"]["package.json"], "package.json")
-                    or lock not in case["files"] or lock_bytes != content_bytes(case["files"][lock], lock)):
-                raise ValueError("npm metadata changed before trust refresh")
-            check_candidate_inputs(case, workspace, cancellation)
             refresh = supervise([str(binary), "trust", "sync", "--force", "--json"],
                                 folder / "trust-refresh", cwd=workspace, env=candidate_environment(candidate), **limits)
             observed = record["trust_refresh"] = observation(refresh)
             sync = observed["trust_sync"] = trust_sync_summary(refresh, len(scope))
             if sync["status"] != "completed":
                 raise ValueError("native npm trust refresh " + sync["status"])
-            check_candidate_inputs(case, workspace, cancellation)
+            verify_inputs(case, folder)
+
+        # A later sync must not invalidate an earlier candidate before the
+        # first guest starts. Each candidate is checked again after references.
+        for case, row, profile, folder, record in candidates():
+            verify_inputs(case, folder)
     except (OSError, ValueError, locked.Refusal) as error:
-        record.update(verdict="CANCELLED" if cancellation.signum is not None else "ERROR", detail=str(error))
-        return records, profile
-    return records, None
+        verdict = "CANCELLED" if cancellation.signum is not None else "ERROR"
+        record.update(verdict=verdict, detail=str(error))
+        row.update(verdict=verdict, blocked_policy=profile)
+        report["blocked_case"] = case["id"]
+        return False
+    return True
 
 
 def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory: Path,
@@ -2685,26 +2713,15 @@ def validate_graph_review_options(verify_module_graph: bool, verify_native_graph
                          "and --verify-node-resolution) are mutually exclusive")
 
 
-def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
-             directory: Path, policy: str, limits: dict[str, Any],
-             frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
-             output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
-             output_roots: Sequence[str] = (), require_native_receipt: bool = False,
-             frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
-             verify_module_graph: bool = False, scan_installed: bool = False,
-             refresh_scope: dict[str, str] | None = None,
-             audit_native_worker: bool = False, verify_native_graph: bool = False,
-             verify_native_replay: bool = False, verify_node_resolution: bool = False,
-             prepared_capsule: dict | None = None) -> dict[str, Any]:
-    verify_native_graph = (verify_native_graph or prepared_capsule is not None
-                           or verify_native_replay or verify_node_resolution)
-    compare_filesystem = compare_filesystem or verify_native_replay
-    validate_graph_review_options(verify_module_graph, verify_native_graph)
+def review_case(case: dict, binary: Path, references: dict[str, Path], directory: Path, limits: dict,
+                output_dirs: Sequence[str], frozen_module_symlinks: bool, frozen_module_graph_hash: str | None,
+                verify_module_graph: bool, verify_native_graph: bool, verify_native_replay: bool,
+                verify_node_resolution: bool, prepared_capsule: dict | None) -> dict:
+    """Create the case and review its own graph without executing the application."""
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
-                              "case_sha256": digest(encoded(case))}
+                              "case_sha256": digest(encoded(case)), "verdict": "NOT_RUN"}
     directory.mkdir(mode=0o700 if verify_native_replay else 0o777)
     (directory / "case.json").write_bytes(encoded(case))
-    reviewed_capsule = None
     if verify_module_graph or verify_native_graph:
         review = result["module_graph_review"] = review_module_graph(
             case, binary, directory / "graph-review", limits, output_dirs,
@@ -2716,26 +2733,44 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
         if review["status"] != "matched" or limits["cancellation"].signum is not None:
             # Like staging failures, this shared failure applies to every policy.
             result["verdict"] = "CANCELLED" if limits["cancellation"].signum is not None else "ERROR"
-            return result
+    return result
+
+
+def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
+             directory: Path, policy: str, limits: dict[str, Any],
+             frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
+             output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
+             output_roots: Sequence[str] = (), require_native_receipt: bool = False,
+             frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
+             verify_module_graph: bool = False, scan_installed: bool = False,
+             refreshed: dict | None = None,
+             audit_native_worker: bool = False, verify_native_graph: bool = False,
+             verify_native_replay: bool = False, verify_node_resolution: bool = False,
+             prepared_capsule: dict | None = None) -> dict[str, Any]:
+    verify_native_graph = (verify_native_graph or prepared_capsule is not None
+                           or verify_native_replay or verify_node_resolution)
+    compare_filesystem = compare_filesystem or verify_native_replay
+    validate_graph_review_options(verify_module_graph, verify_native_graph)
+    if refreshed is None:
+        result = review_case(case, binary, references, directory, limits, output_dirs, frozen_module_symlinks,
+                             frozen_module_graph_hash, verify_module_graph, verify_native_graph,
+                             verify_native_replay, verify_node_resolution, prepared_capsule)
+    else:
+        result = refreshed
+    if result["verdict"] != "NOT_RUN":
+        return result
+    reviewed_capsule = None
+    if verify_module_graph or verify_native_graph:
+        review = result["module_graph_review"]
         frozen_module_graph_hash = review["input_hash"]
         if verify_native_graph:
             reviewed_capsule = review["capsule"]
             audit_native_worker = True
     enrollments = {}
-    if refresh_scope is not None:
+    if refreshed is not None:
         scan_installed = True
-        folders = ({profile: directory / profile for profile in POLICIES}
-                   if policy == "all" else {policy: directory})
-        enrollments, blocked = refresh_npm_candidates(case, binary, folders, limits, output_dirs, refresh_scope)
-        if blocked is not None or limits["cancellation"].signum is not None:
-            if policy == "all":
-                result["profiles"] = enrollments
-            else:
-                result.update(enrollments[policy])
-            if blocked is not None:
-                result["blocked_policy"] = blocked
-            result["verdict"] = "CANCELLED" if limits["cancellation"].signum is not None else "ERROR"
-            return result
+        enrollments = (result["profiles"] if policy == "all" else
+                       {policy: {key: result[key] for key in ("setup", "trust_refresh")}})
     entry = "." if case["entry"] == "." else "./" + case["entry"]
     reference_verdict = "PASS"
     for role, executable in references.items():
@@ -2766,7 +2801,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             result["reference"], output_files, output_dirs, output_roots,
             require_native_receipt=require_native_receipt, frozen_modules=frozen_modules,
             frozen_module_graph_hash=frozen_module_graph_hash, scan_installed=scan_installed,
-            enrollment=enrollments[profile] if refresh_scope is not None else None,
+            enrollment=enrollments.get(profile),
             audit_native_worker=audit_native_worker, reviewed_capsule=reviewed_capsule,
             verify_native_replay=verify_native_replay)
 
@@ -2855,33 +2890,62 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                        artifacts: Path, report: dict, limits: dict,
                        refresh_scope: dict[str, str] | None = None) -> None:
     """Persist each attempt under the same policy and grants as the published report."""
-    for case in cases:
+    review_options = {
+        "frozen_module_symlinks": report["frozen_module_symlinks_requested"],
+        "frozen_module_graph_hash": report.get("frozen_module_graph_hash"),
+        "verify_module_graph": report.get("verify_module_graph", False),
+        "verify_native_graph": report.get("verify_native_graph", False),
+        "verify_native_replay": report.get("verify_native_replay", False),
+        "verify_node_resolution": report.get("verify_node_resolution", False),
+        "prepared_capsule": report.get("prepared_input", {}).get("capsule"),
+    }
+    results = report["results"]
+    if refresh_scope is not None:
+        # Fail before any disclosure if even the last entry cannot be reviewed.
+        for case in cases:
+            if limits["cancellation"].signum is not None or report["provenance_errors"]:
+                return
+            case_id = case["id"]
+            try:
+                row = review_case(case, binary, references, artifacts / case_id, limits,
+                                  report.get("staged_output_dirs", {}).get(case_id, ()), **review_options)
+            except (OSError, ValueError) as error:
+                row = {"id": case_id, "category": case["category"],
+                       "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
+            results.append(row)
+            if row["verdict"] != "NOT_RUN":
+                report["blocked_case"] = case_id
+                return
+        if not refresh_npm_candidates(cases, binary, artifacts, report, limits, refresh_scope):
+            return
+        publish_report(artifacts / "report.json", report)
+
+    for index, case in enumerate(cases):
         if limits["cancellation"].signum is not None or report["provenance_errors"]:
             break
         case_id = case["id"]
+        refreshed = results[index] if refresh_scope is not None else None
         try:
             result = run_case(
                 case, binary, references, artifacts / case_id, report["policy"], limits,
-                report["frozen_module_symlinks_requested"], "filesystem_comparison" in report,
+                compare_filesystem="filesystem_comparison" in report,
                 output_files=report.get("output_grants", {}).get(case_id, ()),
                 output_dirs=report.get("staged_output_dirs", {}).get(case_id, ()),
                 output_roots=report.get("output_roots", {}).get(case_id, ()),
                 require_native_receipt=report.get("native_receipt_required", False),
                 frozen_modules=report.get("frozen_modules_requested", False),
-                frozen_module_graph_hash=report.get("frozen_module_graph_hash"),
-                verify_module_graph=report.get("verify_module_graph", False),
-                verify_native_graph=report.get("verify_native_graph", False),
-                verify_native_replay=report.get("verify_native_replay", False),
-                verify_node_resolution=report.get("verify_node_resolution", False),
                 scan_installed=report.get("scan_installed", False),
-                refresh_scope=refresh_scope,
-                prepared_capsule=report.get("prepared_input", {}).get("capsule"),
+                refreshed=refreshed,
                 audit_native_worker=report.get("audit_native_worker", False),
+                **review_options,
             )
         except (OSError, ValueError) as error:
-            result = {"id": case_id, "category": case["category"],
+            result = {**(refreshed or {}), "id": case_id, "category": case["category"],
                       "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
-        report["results"].append(result)
+        if refreshed is None:
+            results.append(result)
+        else:
+            results[index] = result
         publish_report(artifacts / "report.json", report)
 
 
@@ -3347,9 +3411,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--scan-installed", action="store_true",
                         help="run offline init --scan for each native policy on captured npm installations")
     parser.add_argument("--refresh-npm-trust", action=StoreOnce, metavar="LOCK_SHA256",
-                        help="for one selected case, authorize trust sync --force after --scan-installed (implied), sending the pinned "
+                        help="for entries sharing one project, authorize trust sync --force after --scan-installed (implied), sending the pinned "
                              "lock's npm names and versions, including omitted packages, to the default OSV service. "
-                             "All requested policies must finish refreshing before any guest starts.")
+                             "Every selected entry and policy must finish refreshing before any guest starts.")
     parser.add_argument("--bin", action=StoreOnce, default=os.environ.get(
         "FRANKEN_NODE_BIN", str(ROOT / "target/release/franken-node")))
     parser.add_argument("--node", action=StoreOnce, default="node")

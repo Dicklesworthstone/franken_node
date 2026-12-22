@@ -613,7 +613,9 @@ def test_repeated_project_contract_rejects_bad_inputs_even_when_unselected(tmp_p
         runner.capture_project(project, [common] * (runner.MAX_CASES + 1))
     both = [*args[:-2], "--project-contract", str(common), "--project-contract", str(module)]
     lock = hashlib.sha256((project / "package-lock.json").read_bytes()).hexdigest()
-    for flags, error in [(["--refresh-npm-trust", lock], "one captured npm project"),
+    # Both cases really do share one project. Its two incompatible leaf
+    # versions must still be rejected before attempting to enroll either.
+    for flags, error in [(["--refresh-npm-trust", lock], "multiple versions"),
                          (["--prepare-only"], "one selected case"),
                          (["--frozen-module-graph-hash", "sha256:" + "0" * 64], "one selected case"),
                          (["--expect-npm-tree-sha256", "0" * 64], "--expect-npm-tree-sha256"),
@@ -1971,6 +1973,74 @@ def test_npm_refresh_requires_one_nonempty_captured_lock_and_honors_cancellation
         runner.npm_refresh_scope(cases, pin, cancel)
 
 
+def single_version_npm_cases(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    root = {"dependencies": {"leaf": "2.0.0"}}
+    lock = project / "package-lock.json"
+    leaf = json.loads(lock.read_bytes())["packages"]["node_modules/leaf"]
+    (project / "package.json").write_text(json.dumps(root))
+    lock.write_text(json.dumps({"lockfileVersion": 3, "packages": {"": root, "node_modules/leaf": leaf}}))
+    invoke(project, cache, archives[2:3])
+    pin = hashlib.sha256(lock.read_bytes()).hexdigest()
+    corpus = runner.capture_project(project, dual_contracts(tmp_path), include_installed=True)
+    return corpus, pin
+
+
+def test_npm_refresh_never_extends_a_lock_approval_to_another_capture(tmp_path):
+    corpus, pin = single_version_npm_cases(tmp_path)
+    assert runner.npm_refresh_scope(corpus["cases"], pin, runner.Cancellation()) == {"leaf": "2.0.0"}
+    for changed in ("main.js", "package.json", "package-lock.json", "node_modules/leaf/index.js"):
+        altered = json.loads(json.dumps(corpus))
+        second = altered["cases"][1]
+        second["files"][changed] += "\n"
+        if changed.startswith("node_modules/"):
+            second["node_modules_sha256"] = installer.tree_digest(runner.captured_modules(second["files"]))
+        frozen = tmp_path / "different.json"
+        frozen.write_bytes(runner.encoded(altered))
+        dest = tmp_path / "unstarted"
+        with pytest.raises(ValueError, match="same captured files"):
+            runner.run_corpus(runner.load_corpus(frozen), Path(sys.executable), runner.executable("node"),
+                              dest, refresh_npm_trust=pin)
+        assert not dest.exists()
+
+
+@pytest.mark.parametrize("interrupt", [True, False], ids=["cancel-last-scan", "changed-first-lock"])
+def test_native_npm_refresh_rechecks_the_batch_before_disclosure(
+        tmp_path, native_scanner_binary, monkeypatch, interrupt):
+    corpus, pin = single_version_npm_cases(tmp_path)
+    dest = tmp_path / "result"
+    cancellation = runner.Cancellation()
+    supervise = runner.supervise
+
+    def interrupt_after_last_scan(command, directory, **options):
+        assert directory.name != "trust-refresh", "synthetic package must never be disclosed"
+        receipt = supervise(command, directory, **options)
+        if directory == dest / "use-import/setup":
+            if interrupt:
+                cancellation.request(15)
+            else:
+                with (dest / "use-require/candidate/project/package-lock.json").open("ab") as lock:
+                    lock.write(b"\n")
+        return receipt
+
+    monkeypatch.setattr(runner, "supervise", interrupt_after_last_scan)
+    report = runner.run_corpus(corpus, native_scanner_binary, runner.executable("node"), dest,
+                               policy="strict", refresh_npm_trust=pin, cancellation=cancellation)
+    assert report["verdict"] == ("CANCELLED" if interrupt else "FAIL")
+    assert report["blocked_case"] == ("use-import" if interrupt else "use-require")
+    first, last = report["results"]
+    if interrupt:
+        assert first["verdict"] == "NOT_RUN" and last["verdict"] == "CANCELLED"
+    else:
+        assert first["verdict"] == "ERROR" and last["verdict"] == "NOT_RUN"
+        assert "npm metadata changed" in first["detail"]
+    for row in (first, last):
+        assert row["setup"]["trust_scan"]["status"] == "completed"
+        assert not {"trust_refresh", "reference", "candidate"}.intersection(row)
+        assert not (dest / row["id"] / "reference").exists()
+        assert not (dest / row["id"] / "candidate/execution").exists()
+
+
 @pytest.mark.parametrize("policy", ["strict", "all"])
 def test_failed_npm_enrollment_never_starts_the_reference_guest(tmp_path, capsys, policy):
     project, cache, archives = fixture(tmp_path)
@@ -2075,7 +2145,7 @@ def test_npm_refresh_rejects_incomplete_native_reports_even_on_exit_zero(tmp_pat
         assert runner.trust_sync_summary(receipt, 2)["status"] == "invalid"
 
 
-def public_json5_refresh_args(tmp_path, native_scanner_binary, *, missing_optional=False):
+def public_json5_refresh_args(tmp_path, native_scanner_binary, *, missing_optional=False, second_entry=False):
     project = tmp_path / "project"
     project.mkdir()
     root = {"name": "public-example", "version": "1.0.0", "dependencies": {"json5": "2.2.3"}}
@@ -2087,16 +2157,112 @@ def public_json5_refresh_args(tmp_path, native_scanner_binary, *, missing_option
                "integrity": "sha512-XmOWe7eyHYH14cLdVPoyg+GOH3rYX++KpzrylJwSW98t3Nk+U8XOl8FWKOgwtzdb8lXGf6zYwDUzeHMWfxasyg=="}
     raw = json.dumps({"lockfileVersion": 3, "packages": {"": root, "node_modules/json5": package}}).encode()
     (project / "package-lock.json").write_bytes(raw)
+    sources = ["main.cjs", "main.mjs"] if second_entry else ["main.cjs"]
     contract = tmp_path / "contract.json"
     contract.write_text(json.dumps({"schema_version": runner.CAPTURE_SCHEMA, "id": "public-app", "category": "npm",
-                                    "entry": "main.cjs", "sources": ["main.cjs"],
+                                    "entry": "main.cjs", "sources": sources,
                                     "expected": {"stdout": "80\n", "stderr": "", "exit_code": 0}}))
     args = ["--project-dir", str(project), "--project-contract", str(contract),
             "--from-npm-cache", os.environ["FRANKEN_TEST_LIVE_OSV_NPM_CACHE"], "--no-bin-links",
             "--refresh-npm-trust", hashlib.sha256(raw).hexdigest(),
             "--verify-native-replay", "--bin", str(native_scanner_binary),
             "--artifacts-dir", str(tmp_path / "result"), "--wall-time-ms", "30000"]
+    if second_entry:
+        (project / "main.mjs").write_text("import JSON5 from 'json5';\nconsole.log(JSON5.parse('{n:0x2a}').n);\n")
+        module = tmp_path / "module.json"
+        module.write_text(json.dumps({"schema_version": runner.CAPTURE_SCHEMA, "id": "public-esm", "category": "npm",
+                                      "entry": "main.mjs", "sources": sources,
+                                      "expected": {"stdout": "42\n", "stderr": "", "exit_code": 0}}))
+        args.extend(["--project-contract", str(module)])
     return args
+
+
+@pytest.mark.skipif(not os.environ.get("FRANKEN_TEST_LIVE_OSV_NPM_CACHE"),
+                    reason="explicit live OSV opt-in and cached public json5 archive required")
+def test_native_npm_refresh_both_entries_before_first_guest(tmp_path, native_scanner_binary, capsys):
+    args = public_json5_refresh_args(tmp_path, native_scanner_binary, second_entry=True)
+    dest = tmp_path / "result"
+    code = runner.main([*args, "--policy", "strict", "--verify-node-resolution"])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0 and report["verdict"] == "PASS", report
+    assert report["native_replay_counts"]["strict"]["matched"] == 2
+    rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
+    assert [row["id"] for row in rows] == ["public-app", "public-esm"]
+    for row, output in zip(rows, [b"80\n", b"42\n"], strict=True):
+        assert row["setup"]["trust_scan"]["created_cards"] == 1
+        assert row["trust_refresh"]["trust_sync"]["status"] == "completed"
+        assert row["candidate"]["native_replay"]["status"] == "matched"
+        assert row["module_graph_review"]["node_resolution"]["status"] == "matched"
+        assert (dest / row["id"] / "candidate/execution/stdout.log").read_bytes() == output
+    assert (dest / "public-esm/setup/watchdog.json").stat().st_mtime_ns <= (
+        dest / "public-app/trust-refresh/watchdog.json").stat().st_mtime_ns
+    assert (dest / "public-esm/trust-refresh/watchdog.json").stat().st_mtime_ns <= (
+        dest / "public-app/reference/execution/watchdog.json").stat().st_mtime_ns
+
+
+@pytest.mark.skipif(not os.environ.get("FRANKEN_TEST_LIVE_OSV_NPM_CACHE") or not shutil.which("bwrap"),
+                    reason="requires the cached public json5 archive and an isolated network namespace")
+@pytest.mark.parametrize("bad_graph", [True, False], ids=["last-graph-refused", "first-sync-disconnected"])
+def test_native_npm_refresh_batch_refusal_preserves_unrun_entries(tmp_path, native_scanner_binary, bad_graph):
+    args = public_json5_refresh_args(tmp_path, native_scanner_binary, second_entry=True)
+    dest = tmp_path / "result"
+    if bad_graph:
+        (tmp_path / "project/main.mjs").write_text("console.log('no module lookups');\n")
+    proc = subprocess.run(["bwrap", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                           "--bind", str(tmp_path), str(tmp_path), "--", sys.executable, runner.__file__,
+                           *args, "--policy", "all", "--verify-node-resolution"],
+                          capture_output=True, timeout=60, check=False)
+    assert proc.returncode == 1, (proc.stdout, proc.stderr)
+    report = json.loads(proc.stdout)
+    assert report["verdict"] == "FAIL" and report["selected_case_count"] == 2
+    assert all(r["unobserved"] == 2 and r["matched"] == 0 for r in report["native_replay_counts"].values())
+    rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
+    assert [(r["id"], r["policy"]) for r in rows] == [
+        (name, policy) for name in ("public-app", "public-esm") for policy in runner.POLICIES]
+    assert all(not row["references"] and "candidate" not in row for row in rows)
+    for case in ("public-app", "public-esm"):
+        assert not any((dest / case / role).exists() for role in ("reference", "node_current", "bun"))
+        assert not list((dest / case).glob("*/candidate/execution"))
+    if bad_graph:
+        assert report["blocked_case"] == "public-esm"
+        assert [r["phase"] for r in rows] == ["not_run"] * 3 + ["module_graph_review"] * 3
+        assert rows[-1]["module_graph_review"]["status"] == "node_resolution_no_edges"
+        assert not list(dest.glob("*/*/setup")) and not list(dest.glob("*/*/trust-refresh"))
+    else:
+        assert report["blocked_case"] == "public-app" and report["results"][0]["blocked_policy"] == "balanced"
+        assert [r["phase"] for r in rows] == ["trust_refresh"] + ["not_run"] * 5
+        assert all(r["setup"]["trust_scan"]["status"] == "completed" for r in rows)
+        assert rows[0]["trust_refresh"]["trust_sync"]["status"] == "blocked"
+        assert list(dest.glob("*/*/trust-refresh")) == [dest / "public-app/balanced/trust-refresh"]
+
+
+@pytest.mark.skipif(not os.environ.get("FRANKEN_TEST_LIVE_OSV_NPM_CACHE"),
+                    reason="explicit live OSV opt-in and cached public json5 archive required")
+def test_native_npm_refresh_rechecks_earlier_entries_after_the_last_sync(
+        tmp_path, native_scanner_binary, monkeypatch, capsys):
+    args = public_json5_refresh_args(tmp_path, native_scanner_binary, second_entry=True)
+    dest = tmp_path / "result"
+    supervise = runner.supervise
+
+    def change_first_input_after_sync(command, directory, **options):
+        receipt = supervise(command, directory, **options)
+        if directory == dest / "public-esm/trust-refresh":
+            with (dest / "public-app/candidate/project/main.cjs").open("ab") as source:
+                source.write(b"\n")
+        return receipt
+
+    monkeypatch.setattr(runner, "supervise", change_first_input_after_sync)
+    code = runner.main([*args, "--policy", "strict"])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 1 and report["verdict"] == "FAIL" and report["blocked_case"] == "public-app"
+    first, last = report["results"]
+    assert first["blocked_policy"] == "strict" and "changed fixture input: main.cjs" in first["detail"]
+    assert first["verdict"] == "ERROR" and last["verdict"] == "NOT_RUN"
+    for row in (first, last):
+        assert row["trust_refresh"]["trust_sync"]["status"] == "completed"
+        assert not {"reference", "candidate"}.intersection(row)
+        assert not (dest / row["id"] / "reference").exists()
+        assert not (dest / row["id"] / "candidate/execution").exists()
 
 
 @pytest.mark.skipif(not os.environ.get("FRANKEN_TEST_LIVE_OSV_NPM_CACHE"),

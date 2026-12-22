@@ -5091,8 +5091,10 @@ observation of the original project or cache.
 Use `--refresh-npm-trust LOCK_SHA256` only if you have permission to send
 **all locked npm package names and exact versions** to the default OSV
 service. This includes development and optional dependencies omitted from
-the staged tree. Each policy gets its own fresh enrollment and network
-requests. Leave the option out for offline enrollment with `--scan-installed`.
+the staged tree. Each selected entry and policy gets its own fresh
+enrollment and network requests. Two entries with `--policy all` perform
+six independent refreshes. Leave the option out for offline enrollment
+with `--scan-installed`.
 
 First review the lock and package selection without executing the app.
 
@@ -5116,24 +5118,28 @@ python3 scripts/project_compat_runner.py --project-dir ./app --project-contract 
   --bin ./target/release/franken-node --node node --bun bun --artifacts-dir "$trial/run"
 ```
 
-For a network refresh, select one captured npm case with one exact version
-per package name. Use `--case ID` for a collection or repeated contracts.
-An empty lock, multiple versions of one package or a wrong
-lock digest stops the comparison before runtime launch. With
-`--refresh-npm-trust`, the runner checks the staged inputs and the cards
-from `init --scan` for every selected policy before the first network
-lookup. Each policy gets a separate `trust sync --force --json`. A
-partial refresh or a blocked revocation frontier stops further refreshes
-and prevents **all** application runs, including Node and Bun, even when
-sync exits zero. The runner may still probe runtime versions and verify
-the source graph.
+To compare another entry in the same project, add a second
+`--project-contract ./module.json` to the comparison command. Use distinct
+case IDs and the same source list. Use `--case ID` to narrow the selection.
+All selected cases must share identical captured files, package links and
+dependency tree, including when replaying a frozen corpus. An empty lock,
+multiple versions of one package or a wrong lock digest stops the comparison
+before runtime launch.
+
+The runner probes runtime versions, completes any requested graph checks,
+then verifies the staged inputs and `init --scan` cards for every selected
+entry and policy before the first trust lookup. Each gets a separate
+`trust sync --force --json`. A partial refresh or a blocked revocation
+frontier stops further refreshes and prevents **all** application runs,
+including Node and Bun, even when sync exits zero.
 
 Check `setup.trust_scan` and `trust_refresh.trust_sync` in
-`observations.jsonl`. On failure, `blocked_policy` in the case result
-identifies where the comparison stopped. Policies marked `NOT_RUN` may
-have completed setup. Their guests did not run. After successful refreshes,
-the runner starts the references and rechecks the staged inputs before each
-native execution. Native policy still decides admission. Only run trusted
+`observations.jsonl`. On a preflight failure, look for `blocked_case` in
+`report.json` and, for a policy-specific failure, `blocked_policy` in
+that case's result. Policies marked `NOT_RUN` may have completed setup.
+Their guests did not run. After successful refreshes, the runner rechecks
+all staged inputs before starting the references and checks each candidate
+again before native execution. Native policy still decides admission. Only run trusted
 applications. This ordering does not sandbox reference runtimes. Installed
 captures, frozen corpora and prepared projects require the same explicit
 refresh option on each run.
