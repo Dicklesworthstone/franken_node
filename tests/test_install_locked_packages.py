@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -2549,7 +2550,7 @@ def test_comparison_refuses_unverified_inputs_before_runtime_probes(tmp_path, ch
         assert not cache.exists()
 
 
-def test_captured_dependency_digest_detects_a_changed_replay_and_cancelled_verification(tmp_path):
+def test_captured_dependency_digest_detects_a_changed_replay_and_cancelled_verification(tmp_path, monkeypatch):
     project, cache, archives = fixture(tmp_path)
     invoke(project, cache, archives)
     request = project_request(tmp_path, sources=["main.js", "package.json", "node_modules"])
@@ -2559,6 +2560,20 @@ def test_captured_dependency_digest_detects_a_changed_replay_and_cancelled_verif
     cancelled.request(2)
     with pytest.raises(ValueError, match="cancelled"):
         runner.verify_installed_capture(case, project, cache, cancelled)
+    # A second digest binds the captured files to the freshly checked tree.
+    # A cancellation during that comparison must also stop admission.
+    later = runner.Cancellation()
+    captured_modules = runner.captured_modules
+
+    def interrupt_comparison(files):
+        tree = captured_modules(files)
+        later.request(15)
+        return tree
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "captured_modules", interrupt_comparison)
+        with pytest.raises(ValueError, match="cancelled"):
+            runner.verify_installed_capture(case, project, cache, later)
     case["files"]["node_modules/extra/index.js"] = "module.exports = false;"
     with pytest.raises(ValueError, match="inconsistent captured node_modules"):
         runner.validate_corpus(captured)
@@ -2806,6 +2821,83 @@ def test_cancellation_between_files_and_retry_from_cache(tmp_path):
         installer.install(project, cache, archives, cancel_after_first_write)
     assert not (project / "node_modules").exists()
     assert invoke(project, cache)["outcome"] == "installed"
+
+
+@pytest.mark.parametrize("phase", ["final-verification", "verified-stage", "published"])
+def test_install_signal_allows_pinned_offline_retry(tmp_path, monkeypatch, capsys, phase):
+    project, cache, archives = fixture(tmp_path)
+    verify_only = phase == "final-verification"
+    review = invoke(project, cache, archives) if verify_only else invoke(project, cache, archives, "--cache-only")
+    pin = ["--expect-install-sha256", review["install_sha256"]]
+    cached = {p.name: (p.stat().st_ino, p.read_bytes()) for p in cache.iterdir()}
+    original = read_tree(project) if verify_only else None
+    # Deliver the signal to the CLI's actual handler at a deterministic point.
+    target, operation = {"final-verification": (installer, "tree_report"),
+                         "verified-stage": (installer, "verify_tree"),
+                         "published": (os, "rename")}[phase]
+    finish = getattr(target, operation)
+    delivered = False
+
+    def interrupt(*args, **kwargs):
+        nonlocal delivered
+        result = finish(*args, **kwargs)
+        if phase == "published":
+            assert args[1] == project / "node_modules" and args[1].is_dir()
+        assert callable(signal.getsignal(signal.SIGTERM))
+        signal.raise_signal(signal.SIGTERM)
+        delivered = True
+        return result
+
+    options = ["--verify-only"] if verify_only else []
+    monkeypatch.setattr(sys, "argv", [installer.__file__, str(project), "--cache", str(cache),
+                                     *pin, *options, "--json"])
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(target, operation, interrupt)
+            code = installer.main()
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    report = json.loads(capsys.readouterr().out)
+    assert delivered
+    if phase == "published":
+        assert code == 0 and report["ok"] and report["outcome"] == "installed"
+        assert report["install_sha256"] == review["install_sha256"]
+    else:
+        assert code == 1 and not report["ok"] and report["code"] == "cancelled"
+        assert "outcome" not in report and "install_sha256" not in report
+    if verify_only:
+        assert read_tree(project) == original
+    elif phase == "verified-stage":
+        assert not (project / "node_modules").exists()
+        stage, = project.glob(".franken-install-*")
+        assert (stage / "@fixture/dual/main.cjs").is_file()
+    retried = invoke(project, cache, (), *pin, *options)
+    assert retried["outcome"] == ("installed" if phase == "verified-stage" else "verified_existing")
+    assert retried["cache_imports"] == 0
+    verified = invoke(project, cache, (), *pin, "--verify-only")
+    for key in ("tree_sha256", "install_sha256"):
+        assert verified[key] == retried[key] == review[key]
+    assert {p.name: (p.stat().st_ino, p.read_bytes()) for p in cache.iterdir()} == cached
+
+
+@pytest.mark.parametrize("metadata", ["package.json", "package-lock.json"])
+def test_cache_read_rechecks_inputs_after_hashing_the_tree(tmp_path, monkeypatch, metadata):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives, "--cache-only")
+    finish = installer.tree_report
+
+    def change_during_report(*args, **kwargs):
+        report = finish(*args, **kwargs)
+        with (project / metadata).open("ab") as stream:
+            stream.write(b"\n")
+        return report
+
+    monkeypatch.setattr(installer, "tree_report", change_during_report)
+    with pytest.raises(installer.Refusal) as exc:
+        installer.read_cached_tree(project, cache, lambda: None, source="installer")
+    assert exc.value.code == "input_changed" and not (project / "node_modules").exists()
 
 
 def test_existing_unmanaged_tree_is_never_replaced(tmp_path):

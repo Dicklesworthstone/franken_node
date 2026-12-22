@@ -596,6 +596,7 @@ def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None
             require(all(command_path in files for command_path in commands.values()),
                     "invalid_archive", f"missing bin target at {path}")
         for name, data in files.items():
+            checkpoint()
             full = path.removeprefix("node_modules/") + "/" + name
             installed -= len(data)
             path_budget -= len(full.encode())
@@ -606,6 +607,7 @@ def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None
             tree[full] = data
     directories = set()
     for path in tree:
+        checkpoint()
         for parent in Path(path).parents:
             if parent == Path(".") or str(parent) in directories:
                 break
@@ -618,9 +620,11 @@ def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None
     return tree, directories, supplied
 
 
-def tree_digest(tree):
+def tree_digest(tree, checkpoint=None):
     digest = hashlib.sha256(b"franken-node/npm-install-tree/v1\0")
     for path, data in sorted(tree.items()):
+        if checkpoint is not None:
+            checkpoint()
         raw = path.encode()
         digest.update(len(raw).to_bytes(4, "big"))
         digest.update(raw)
@@ -706,11 +710,11 @@ def project_and_cache(project, cache):
     return project, cache
 
 
-def tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links):
+def tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links, checkpoint):
     report = {
         "lock": inputs[0], "lockfile_version": lock["lockfileVersion"],
         "manifest_sha256": hashlib.sha256(inputs[1]).hexdigest(),
-        "lock_sha256": hashlib.sha256(inputs[2]).hexdigest(), "tree_sha256": tree_digest(tree),
+        "lock_sha256": hashlib.sha256(inputs[2]).hexdigest(), "tree_sha256": tree_digest(tree, checkpoint),
         "packages": list(locations.values()), "routes": routes,
         "file_count": len(tree), **omitted,
     }
@@ -757,6 +761,10 @@ def read_cached_tree(project, cache, checkpoint, *, source, omit_dev=False, omit
                 locations, lock["packages"], cache if source == "installer" else None,
                 (), checkpoint, npm_cache=cache if source == "npm" else None,
                 no_bin_links=no_bin_links, tree_budget=tree_budget)
+            # Hash under the same locks, before the final live input checks.
+            # Even a read-only request may be interrupted during this work.
+            report = tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links, checkpoint)
+            checkpoint()
             if verify_installed:
                 destination = project / "node_modules"
                 require(os.path.lexists(destination), "missing_tree", "node_modules is absent")
@@ -764,7 +772,7 @@ def read_cached_tree(project, cache, checkpoint, *, source, omit_dev=False, omit
             checkpoint()
             require(capture(project) == inputs, "input_changed", "project changed during cache assembly")
             checkpoint()
-        return tree, tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links)
+        return tree, report
 
 
 def install(project, cache, archives, checkpoint, *, verify_only=False, cache_only=False, npm_cache=None,
@@ -775,6 +783,7 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, cache_on
         _, report = read_cached_tree(project, cache, checkpoint, source="installer", verify_installed=True,
                                      omit_dev=omit_dev, omit_optional=omit_optional, no_bin_links=no_bin_links)
         check_install_pin(report, expected_install_sha256)
+        checkpoint()
         return {**report, "cache_imports": 0, "npm_cache_imports": 0, "outcome": "verified_existing"}
     project, cache = project_and_cache(project, cache)
     checkpoint()
@@ -794,7 +803,8 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, cache_on
         with locked_directory(cache) if locations else nullcontext():
             tree, directories, supplied = assemble(locations, lock["packages"], cache, archives, checkpoint,
                                                    npm_cache=npm_cache, no_bin_links=no_bin_links)
-            report = tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links)
+            report = tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links, checkpoint)
+            checkpoint()
             check_install_pin(report, expected_install_sha256)
             destination = project / "node_modules"
             present = not cache_only and os.path.lexists(destination)

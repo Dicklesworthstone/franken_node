@@ -7318,9 +7318,14 @@ per installed placement, including multiple names for one file.
   mount. It verifies the staged files, rechecks the manifest and lock,
   then publishes by one directory rename. It verifies
   an existing tree in place and refuses any mismatch. To change versions,
-  install into a fresh application directory. Interruptions before publication
-  can leave private staging directories and verified cache objects. A retry
-  uses a fresh stage. `--timeout` sets the cooperative deadline in seconds.
+  install into a fresh application directory.
+- `SIGINT` and `SIGTERM` request cancellation. `--timeout` sets a cooperative
+  deadline in seconds. Checks continue through tree hashing and verification.
+  An interruption before publication can leave private staging directories
+  and verified cache objects. Retry with the same install pin and selection
+  flags. The installer uses a fresh stage and reuses verified archives.
+  If you lost the response after publication, check the tree with
+  `--verify-only` and the same pin.
 
 The JSON report includes dependency routes, archive identities and a
 `tree_sha256` over sorted relative paths and file content hashes.

@@ -577,8 +577,9 @@ def verify_installed_capture(case: dict, directory: Path, cache: Path,
                              omit_optional=omit_optional, no_bin_links=no_bin_links)
     check_locked_inputs(files, checked)
     if (case.get("package_links") or case.get("node_modules_sha256") != checked["tree_sha256"]
-            or locked.tree_digest(captured_modules(files)) != checked["tree_sha256"]):
+            or locked.tree_digest(captured_modules(files), checkpoint) != checked["tree_sha256"]):
         raise ValueError("captured node_modules differs from the verified installation")
+    checkpoint()
     return locked.verification_summary(checked, scope="captured_npm_manifest_lock_and_installed_files")
 
 
