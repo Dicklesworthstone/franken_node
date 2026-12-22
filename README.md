@@ -5410,6 +5410,84 @@ module. A grant to write a particular path answers a separate question.
 The label describes a potential flow. It does not mean that the program
 read a secret or disclosed one.
 
+#### Replay a reviewed set of output permissions
+
+On Unix, `--output-scope FILE SHA256` takes the place of individual
+`--grant-output`, `--grant-output-root` and `--stage-output-dir` arguments.
+The [project collection scope](fixtures/compatibility/project-output-scope.json)
+keeps permissions outside the projects. It stages six empty directories
+and requests 215 filenames and five directory grants across 136 of the
+179 cases. Review the paths before using the pin below. For example,
+`directory-discovery-copy-build` gets two named outputs in `generated/`.
+`filesystem-copy-package-template` gets the whole staged directory to
+create a nested tree. All grants are relative to the named case's private
+copy and apply to every selected native policy.
+
+Run this Bash example with two Node executables, Bun and the native binary.
+The first invocation prepares the same directories with no write grants.
+Both runs retain failures and reference disagreements with exit status 1.
+
+```bash
+trial="$(mktemp -d)"
+common=(--corpus-dir fixtures/compatibility/projects --policy balanced
+        --verify-native-graph --frozen-module-symlinks --compare-filesystem
+        --bin franken-node --node /usr/bin/node --node-current node --bun bun
+        --wall-time-ms 25000
+        --expect-staged-output-dirs-sha256 sha256:8f79b51b960a3af948477514a7ca4c7964b3439396b998cf213ad0ed805ee8f7)
+python3 scripts/project_compat_runner.py "${common[@]}" \
+  --artifacts-dir "$trial/control" --expect-output-grants-sha256 none \
+  --stage-output-dir directory-discovery-copy-build generated \
+  --stage-output-dir filesystem-copy-package-template generated \
+  --stage-output-dir fs-callback-async-filtered-build dist \
+  --stage-output-dir fs-callback-async-filtered-build stage \
+  --stage-output-dir glob-predicate-discovery-copy-build dist \
+  --stage-output-dir recursive-readdir-callback-template-build dist \
+  > "$trial/control.json" || test "$?" -eq 1
+python3 scripts/project_compat_runner.py "${common[@]}" \
+  --artifacts-dir "$trial/scoped" --baseline-report "$trial/control/report.json" \
+  --output-scope fixtures/compatibility/project-output-scope.json \
+  sha256:1d601b56db4a64c2d3b0cdc13e10d9e2f0a43d3e3e4f069032623c3790732119 \
+  > "$trial/scoped.json" || test "$?" -eq 1
+jq '{verdict, selected_case_count, passing_cases, failing_cases, inconclusive_cases,
+     output_scope_sha256, output_grants_sha256, staged_output_dirs_sha256}' \
+  "$trial"/{control,scoped}/report.json
+```
+
+For your own run, extract the requests from an existing report and review
+the resulting file. Each map uses case IDs as keys and arrays of relative
+paths as values. Use an empty object for a map with no entries.
+
+```bash
+jq '{schema_version: "franken-node/project-output-scope/v1",
+     corpus_sha256, selection_sha256, output_grants: (.output_grants // {}),
+     output_roots: (.output_roots // {}), staged_output_dirs: (.staged_output_dirs // {})}' \
+  "$trial/scoped/report.json" > "$trial/review.json"
+sha256sum "$trial/review.json"
+```
+
+Keep the approved `sha256:` value separately. It covers the exact file
+bytes, including whitespace. The runner checks it before parsing, then
+checks the full corpus and ordered selection digests before probing
+runtimes. Even an edit to an unselected project changes the corpus digest.
+Both the report and each observation record `output_scope_sha256` alongside
+the normalized grant and staging digests. A grant receipt confirms which
+permissions the runtime admitted. Check the worker audit and filesystem
+comparison too, since a program can exit successfully with failed effects.
+
+For a failed write, inspect `candidate.native_receipt.write_refusal` in
+`observations.jsonl`. A `capability_gate` refusal came before host admission.
+A `recorded_denial` includes the zero-based sequence of the terminal
+denied write. The runner checks the paired run ledger and receipt snapshot.
+When worker audits are enabled, `candidate.worker_audit.write_refusal_ledger_matched`
+reports whether the ledger also agrees with the supervisor's retained
+commitment. This consistency check does not verify signatures.
+
+The optional `write_refusal_reason` on the receipt distinguishes an operation
+requiring directory authority (`write_directory_required`), a destination
+outside the grant (`outside_write_scope`), and an attempted change to a
+parent of protected state (`operator_state_ancestor`). The report omits
+free-form provider messages. An unknown reason stays unclassified.
+
 #### Separate a deadline from a guest failure
 
 The project runner gives each supervised execution 10,000 ms by default.

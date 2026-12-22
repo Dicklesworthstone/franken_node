@@ -2104,12 +2104,12 @@ else:
         receipt = self.root / ".franken-node/state/execution-receipts/2026-01-02" / (identity + ".json")
         receipt.parent.mkdir(parents=True)
 
-        def observe(*, frozen=False, pin=None, **changes):
+        def observe(*, frozen=False, pin=None, observed_exit=0, **changes):
             doc = {**core, **changes}
             payload = json.dumps(doc, separators=(",", ":")).encode()
             doc["receipt_hash"] = "sha256:" + hashlib.sha256(b"run_execution_receipt_v1:" + payload).hexdigest()
             receipt.write_text(json.dumps(doc, indent=2))
-            return runner.observe_native_receipt(self.root, "./main.js", "balanced", 0, [], [], window,
+            return runner.observe_native_receipt(self.root, "./main.js", "balanced", observed_exit, [], [], window,
                                                  frozen_modules=frozen, frozen_module_graph_hash=pin)
 
         matched = observe()
@@ -2151,6 +2151,29 @@ else:
             stale = observe(start_time_utc="2025-12-31T23:59:59Z", **{field: "guest details"})
             self.assertEqual(stale["status"], "mismatch")
             self.assertNotIn("execution_failed", stale)
+        gate = {"stage": "capability_gate"}
+        denial = {"stage": "recorded_denial", "sequence": 0}
+        failure = dict(execution_failure="guest details", exit_code=1, observed_exit=1,
+                       host_policy={"capabilities": ["fs_write"]}, write_refusal=denial)
+        self.assertEqual(runner.receipt_write_refusal(failure), denial)
+        # A recorded denial additionally requires this receipt's terminal
+        # ledger entry. A self-consistent execution receipt alone cannot bind it.
+        self.assertEqual(observe(**failure)["status"], "invalid")
+        self.assertNotIn("write_refusal", observe(**failure))
+        self.assertNotIn("write_refusal", observe(**failure, policy_mode="strict"))
+        self.assertNotIn("write_refusal", observe(execution_failure="capability denied: fs_write"))
+        for invalid in [None, gate, {"stage": "recorded_denial"}, {**denial, "path": "/private"},
+                        *({**denial, "sequence": n} for n in (False, -1, 2**64, 1.5))]:
+            with self.subTest(refusal=invalid):
+                result = observe(**{**failure, "write_refusal": invalid})
+                self.assertEqual(result["status"], "invalid")
+                self.assertNotIn("write_refusal", result)
+                self.assertNotIn("guest details", json.dumps(result))
+        blocked = {**failure, "host_policy": {"capabilities": ["fs_read"]}, "write_refusal": gate}
+        self.assertEqual(observe(**blocked)["write_refusal"], gate)
+        for changes in (dict(exit_code=0, observed_exit=0), dict(execution_failure=""),
+                        dict(host_policy=None), dict(write_refusal=denial), dict(write_refusal={**gate, "sequence": 0})):
+            self.assertEqual(observe(**{**blocked, **changes})["status"], "invalid")
         observe()
         receipt.write_bytes(receipt.read_bytes().replace(b"balanced", b"strict"))
         self.assertEqual(runner.observe_native_receipt(self.root, "./main.js", "strict", 0, [], [],
@@ -2248,6 +2271,136 @@ else:
                 runner.run_corpus(corpus(), unknown, unknown, artifacts, **kwargs)
             self.assertFalse(artifacts.exists())
 
+    @unittest.skipUnless(os.name == "posix", "Unix output admission")
+    def test_collection_output_scope_pins_real_projects_and_separates_directory_access(self):
+        projects = runner.load_corpus_directory(runner.DEFAULT_CORPUS.parent)
+        path = ROOT / "fixtures/compatibility/project-output-scope.json"
+        pin = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        selected, _, selection_hash = runner.select_cases(projects, (), None)
+        requests = runner.read_output_scope(path, pin, runner.digest(runner.encoded(projects)), selection_hash)
+        scope = runner.output_scope(selected, *requests, None, None)
+        self.assertEqual(scope["output_grants"]["filesystem-json-roundtrip"], ["result.json"])
+        self.assertNotIn("binary-filter-frame-and-payload", scope["output_grants"])
+        self.assertEqual(scope["staged_output_dirs"]["directory-discovery-copy-build"], ["generated"])
+        self.assertNotIn("directory-discovery-copy-build", scope["output_roots"])
+        self.assertEqual(scope["output_grants"]["directory-discovery-copy-build"],
+                         ["generated/a.txt", "generated/b.txt"])
+        self.assertEqual(scope["output_roots"]["filesystem-copy-package-template"], ["generated"])
+        for case_id, name in requests[0] + requests[2]:
+            with self.subTest(case_id=case_id, name=name):
+                self.assertNotIn("node_modules", PurePosixPath(name).parts)
+                self.assertNotIn(PurePosixPath(name).suffix, {".js", ".cjs", ".mjs", ".toml"})
+                self.assertNotIn(PurePosixPath(name).name, {"package.json", "package-lock.json"})
+
+    def test_output_scope_cli_does_not_silently_replace_a_previous_pin(self):
+        target = self.root / "unstarted"
+        option = ["--output-scope", "missing.json", "sha256:" + "a" * 64]
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/project_compat_runner.py"), "--bin", str(self.native),
+             "--artifacts-dir", str(target), *option, *option], capture_output=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("only once", json.loads(result.stdout)["detail"])
+        self.assertFalse(target.exists())
+
+    @unittest.skipUnless(os.name == "posix", "Unix output admission")
+    def test_pinned_output_scope_refuses_drift_and_malformed_requests_before_probes(self):
+        projects = corpus(case(), case("other"))
+        path = self.root / "scope.json"
+        unknown = self.root / "missing-executable"
+        target = self.root / "unstarted"
+        doc = {
+            "schema_version": "franken-node/project-output-scope/v1",
+            "corpus_sha256": runner.digest(runner.encoded(projects)),
+            "selection_sha256": runner.select_cases(projects, ["answer"], None)[2],
+            "output_grants": {"answer": ["result.txt"]},
+            "output_roots": {"answer": ["out"]},
+            "staged_output_dirs": {"answer": ["out"]},
+        }
+
+        def refuse(message, data, *, approved=None, source=projects, selected=("answer",), **kwargs):
+            path.write_bytes(data)
+            pin = "sha256:" + hashlib.sha256(data if approved is None else approved).hexdigest()
+            with self.assertRaisesRegex(ValueError, message):
+                runner.run_corpus(source, unknown, unknown, target, selected=selected,
+                                  output_scope_file=(path, pin), **kwargs)
+            self.assertFalse(target.exists())
+
+        raw = runner.encoded(doc)
+        refuse("file digest", raw + b" ", approved=raw)
+        refuse("file digest", b"{broken", approved=raw)
+        refuse("corpus and selection", raw, selected=("other",))
+        changed = corpus(case(), case("other"))
+        changed["cases"][1]["files"]["main.js"] = "throw Error('unselected');"
+        refuse("corpus and selection", raw, source=changed)
+        for option in ("grant_outputs", "grant_output_roots", "stage_output_dirs"):
+            refuse("cannot be combined", raw, **{option: [("answer", "extra")]})
+        refuse("--expect-output-grants-sha256", raw, expected_output_grants_sha256="none")
+        refuse("--expect-staged-output-dirs-sha256", raw, expected_staged_output_dirs_sha256="none")
+        refuse("duplicate JSON key", b'{"output_grants":{"answer":["first"],"answer":["second"]}}')
+        refuse("size limit", b" " * (runner.MAX_MANIFEST_BYTES + 1))
+        # Iterative JSON decoders reach the schema check. Recursive ones
+        # reject this earlier at their nesting limit.
+        refuse("nesting|must be an object", b"[" * 5000 + b"]" * 5000)
+        for message, changes in [
+                ("unsupported", {"schema_version": "future"}),
+                ("unknown", {"additional_roots": {}}),
+                ("no requests", {"output_grants": {}, "staged_output_dirs": {}, "output_roots": {}}),
+                ("case map", {"output_roots": []}),
+                ("1..64 paths", {"output_grants": {"answer": "foo"}}),
+                ("1..64 paths", {"output_grants": {"other": []}}),
+                ("NUL-free string", {"output_grants": {"answer": [True]}}),
+                ("unsafe project path", {"output_grants": {"answer": ["../outside"]}}),
+                ("selected case", {"output_grants": {"other": ["unused"]}}),
+                ("expected file assertion", {"output_grants": {"answer": ["answer.js"]}}),
+                ("duplicate", {"output_grants": {"answer": ["a", "a"]}}),
+                ("overlaps", {"output_grants": {"answer": ["out/first"]}}),
+                ("64-entry", {"output_grants": {"answer": [f"file{i}" for i in range(64)]}}),
+                ("captured directory", {"output_roots": {"answer": ["not-staged"]}})]:
+            with self.subTest(changes=changes):
+                refuse(message, runner.encoded({**doc, **changes}))
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real Unix output admission")
+    def test_native_pinned_output_scope_replays_direct_grants_and_receipts(self):
+        project = case()
+        project["files"]["main.js"] = (
+            "const fs=require('node:fs'); fs.writeFileSync('out/data.txt','raw'); "
+            "fs.writeFileSync('summary.txt',fs.readFileSync('out/data.txt')); console.log(42);")
+        project["expected"]["files"] = {"out/data.txt": "raw", "summary.txt": "raw", "other.txt": None}
+        binary = runner.executable(NATIVE_BIN)
+        direct = runner.run_corpus(corpus(project), binary, self.node, self.root / "direct",
+                                   grant_outputs=[("answer", "summary.txt")],
+                                   stage_output_dirs=[("answer", "out")], grant_output_roots=[("answer", "out")])
+        self.assertEqual(direct["verdict"], "PASS", direct["results"])
+        self.assertNotIn("output_scope_sha256", direct)
+        fields = ("corpus_sha256", "selection_sha256", "output_grants", "staged_output_dirs", "output_roots")
+        doc = {field: direct[field] for field in fields}
+        path = self.root / "private-scope.json"
+        path.write_text(json.dumps({**doc, "schema_version": "franken-node/project-output-scope/v1"}))
+        pin = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        target = self.root / "replay"
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/project_compat_runner.py"), "--bin", str(binary),
+             "--node", str(self.node), "--corpus", str(self.root / "direct/corpus.json"),
+             "--artifacts-dir", str(target), "--output-scope", str(path), pin,
+             "--expect-output-grants-sha256", direct["output_grants_sha256"],
+             "--expect-staged-output-dirs-sha256", direct["staged_output_dirs_sha256"],
+             "--verify-native-graph"], capture_output=True, timeout=60, check=False)
+        self.assertEqual(result.returncode, 0, (result.stderr, result.stdout[-1600:]))
+        report = json.loads(result.stdout)
+        self.assertEqual(report["output_scope_sha256"], pin)
+        self.assertEqual({field: report[field] for field in fields}, doc)
+        self.assertEqual(report["verdict"], "PASS")
+        row = json.loads((target / "observations.jsonl").read_bytes())
+        self.assertEqual(row["output_scope_sha256"], pin)
+        self.assertNotIn(str(path), json.dumps(row))
+        self.assertEqual(row["candidate"]["output_grant_receipt"]["status"], "matched")
+        self.assertEqual(row["candidate"]["worker_audit"]["status"], "matched")
+        for role in ("reference", "candidate"):
+            workspace = target / "answer" / role / "project"
+            self.assertEqual((workspace / "out/data.txt").read_bytes(), b"raw")
+            self.assertEqual((workspace / "summary.txt").read_bytes(), b"raw")
+            self.assertFalse((workspace / "other.txt").exists())
+
     def test_empty_output_directory_is_shared_but_does_not_grant_authority(self):
         project = case()
         project["files"]["main.js"] = (
@@ -2322,7 +2475,7 @@ else:
                 artifacts = self.root / label
                 report = runner.run_corpus(corpus(project), binary, self.node, artifacts,
                                            grant_outputs=[("answer", name) for name in paths],
-                                           compare_filesystem=True)
+                                           compare_filesystem=True, require_native_receipt=True, audit_native_worker=True)
                 row = report["results"][0]
                 self.assertEqual(row["reference"]["differences"], [])
                 record = json.loads((artifacts / "observations.jsonl").read_bytes())
@@ -2338,6 +2491,7 @@ else:
                 self.assertEqual(row["candidate"]["files"]["other.txt"]["status"], "absent")
                 if label == "exact":
                     self.assertEqual(report["verdict"], "PASS", row["candidate"]["differences"])
+                    self.assertNotIn("write_refusal", record["candidate"]["native_receipt"])
                     self.assertEqual((artifacts / "answer/candidate/project/report.txt").read_bytes(), b"done")
                     project_root = artifacts / "answer/candidate/project"
                     store = Path(".franken-node/state/execution-receipts")
@@ -2380,6 +2534,49 @@ else:
                     # check identify the rejected write at different layers.
                     capability = b"fs:write" if label == "default" else b"fs_write"
                     self.assertIn(b"capability denied: " + capability, stderr)
+                    receipt, = (candidate / "project/.franken-node/state/execution-receipts").glob("*/*.json")
+                    refusal = json.loads(receipt.read_bytes())["write_refusal"]
+                    self.assertEqual(record["candidate"]["native_receipt"]["write_refusal"], refusal)
+                    if label == "default":
+                        self.assertEqual(refusal, {"stage": "capability_gate"})
+                        self.assertNotIn("write_refusal_ledger_sha256", record["candidate"]["native_receipt"])
+                    else:
+                        self.assertEqual(refusal["stage"], "recorded_denial")
+                        self.assertIs(type(refusal["sequence"]), int)
+                        self.assertEqual(record["candidate"]["output_grant_receipt"]["write_refusal"], refusal)
+                        self.assertTrue(record["candidate"]["worker_audit"]["write_refusal_ledger_matched"])
+                        ledger, = (candidate / "project/.franken-node/state/run-ledgers").glob("*/*.json")
+                        envelope = json.loads(ledger.read_bytes())
+                        effects = envelope["host_effect_ledger"]
+                        self.assertEqual(refusal["sequence"], len(effects["entries"]) - 1)
+                        self.assertEqual(effects["entries"][-1]["receipt"]["effect_kind"], "fs_write")
+                        self.assertEqual(effects["entries"][-1]["receipt"]["policy_outcome"]["outcome"], "denied")
+                        inventory = json.loads((candidate / "worker-audit/inventory/stdout.log").read_bytes())
+                        commitment = inventory["records"][0]["outcome"]["effects"]["ledger_sha256"]
+                        self.assertEqual(record["candidate"]["native_receipt"]["write_refusal_ledger_sha256"],
+                                         "sha256:" + commitment)
+                        snapshot = json.loads(receipt.read_bytes())
+                        day = ledger.parent.name
+                        changes = [
+                            ("receipt_hash",), ("receipt_snapshot", "app_path"),
+                            ("host_effect_ledger", "denied_count"),
+                            ("host_effect_ledger", "entries", -1, "index"),
+                            ("host_effect_ledger", "entries", -1, "receipt", "seq"),
+                            ("host_effect_ledger", "entries", -1, "receipt", "effect_kind"),
+                            ("host_effect_ledger", "entries", -1, "receipt", "policy_outcome", "outcome"),
+                        ]
+                        for keys in changes:
+                            altered = json.loads(ledger.read_bytes())
+                            parent = altered
+                            for key in keys[:-1]:
+                                parent = parent[key]
+                            parent[keys[-1]] = False
+                            observed = (day, ledger.name, runner.encoded(altered))
+                            with self.subTest(field=keys), self.assertRaises(ValueError):
+                                runner.recorded_denial_evidence(observed, day, ledger.name, snapshot, refusal["sequence"])
+                        with self.assertRaises(ValueError):
+                            runner.recorded_denial_evidence((day, ledger.name, ledger.read_bytes()),
+                                                            day, ledger.name, snapshot, 999999)
 
     def test_transcript_reconciles_every_policy_with_measured_streams_and_effects(self):
         sample = case()

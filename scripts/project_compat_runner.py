@@ -46,7 +46,9 @@ For a separate scoped run, use --grant-output CASE_ID PATH for a file or
 --grant-output-root CASE_ID DIR for an existing directory. To start every
 leg with a new empty directory, use --stage-output-dir CASE_ID DIR. Each
 option enables filesystem comparison. Neither staging nor expected file
-assertions authorize a write.
+assertions authorize a write. To repeat a reviewed set of these requests,
+use --output-scope FILE SHA256 with its exact byte digest and the same
+corpus and case selection. The runner never discovers permissions in a project.
 
 The artifact directory must be new. Exit 0 means every selected case passed;
 1 means a case/setup/reference failure or inconclusive reference disagreement;
@@ -100,6 +102,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CORPUS = ROOT / "fixtures" / "compatibility" / "projects" / "corpus.json"
 SCHEMA = "franken-node/project-compat-corpus/v1"
 CAPTURE_SCHEMA = "franken-node/project-compat-capture/v1"
+OUTPUT_SCOPE_SCHEMA = "franken-node/project-output-scope/v1"
 REPORT_SCHEMA = "franken-node/project-compat-report/v1"
 MATRIX_REPORT_SCHEMA = "franken-node/project-compat-matrix-report/v1"
 TRANSCRIPT_SCHEMA = "franken-node/project-compat-observation/v1"
@@ -109,7 +112,7 @@ MAX_PROJECT_BYTES = 1024 * 1024
 MAX_FILES = 256
 MAX_CASES = 256
 ID = re.compile(r"[a-z][a-z0-9_-]{0,79}\Z")
-GRAPH_PIN = re.compile(r"sha256:[0-9a-f]{64}")
+SHA256_PIN = re.compile(r"sha256:[0-9a-f]{64}")
 PACKAGE_PART = r"[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*"
 INSTALLED_PACKAGE = rf"node_modules/(?:@{PACKAGE_PART}/)?{PACKAGE_PART}"
 PACKAGE_LINK = re.compile(rf"(?:.*/)?{INSTALLED_PACKAGE}\Z")
@@ -952,6 +955,45 @@ def requested_output_directories(
             {k: sorted(v) for k, v in sorted(roots.items())})
 
 
+def read_output_scope(path: Path, pin: str, corpus_sha256: str, selection_sha256: str
+                      ) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
+    """Read the exact bytes approved by the operator, then use the ordinary CLI validators."""
+    if not isinstance(pin, str) or not SHA256_PIN.fullmatch(pin):
+        raise ValueError("--output-scope requires sha256: and 64 lowercase hex digits")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError("--output-scope requires a regular file")
+        raw = source.read(MAX_MANIFEST_BYTES + 1)
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ValueError("--output-scope exceeds size limit")
+    if not hmac.compare_digest(digest(raw), pin):
+        raise ValueError("--output-scope file digest mismatch")
+    try:
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+    except RecursionError as exc:
+        raise ValueError("--output-scope nesting is too deep") from exc
+    fields = {"output_grants", "staged_output_dirs", "output_roots"}
+    _keys(doc, {"schema_version", "corpus_sha256", "selection_sha256"} | fields, set(), "--output-scope")
+    if doc["schema_version"] != OUTPUT_SCOPE_SCHEMA:
+        raise ValueError("unsupported --output-scope schema")
+    if doc["corpus_sha256"] != corpus_sha256 or doc["selection_sha256"] != selection_sha256:
+        raise ValueError("--output-scope does not match the corpus and selection")
+
+    def requests(field: str) -> list[tuple[str, str]]:
+        mapping = doc[field]
+        if not isinstance(mapping, dict) or len(mapping) > MAX_CASES:
+            raise ValueError(f"--output-scope requires a case map for {field}")
+        pairs = []
+        for case_id, names in mapping.items():
+            if not isinstance(names, list) or not 1 <= len(names) <= 64:
+                raise ValueError(f"--output-scope requires 1..64 paths per case in {field}")
+            pairs.extend((case_id, name) for name in names)
+        return pairs
+
+    return requests("output_grants"), requests("staged_output_dirs"), requests("output_roots")
+
+
 def output_scope(cases: list[dict], grant_outputs: Sequence[Sequence[str]],
                  stage_output_dirs: Sequence[Sequence[str]], grant_output_roots: Sequence[Sequence[str]],
                  expected_grants: str | None, expected_dirs: str | None) -> dict[str, Any]:
@@ -990,7 +1032,7 @@ def output_arguments(workspace: Path, files: Sequence[str], roots: Sequence[str]
             *(f"--grant-output-root={name}" for name in roots)]
 
 
-def read_receipt_store(parent: int, *, initialized: bool) -> tuple[str, str, bytes] | None:
+def read_receipt_store(parent: int, *, initialized: bool, ledger: bool = False) -> tuple[str, str, bytes] | None:
     """Read one day/UUID record. Only the initialized root must already have a store."""
     def only_child(parent: int) -> str | None:
         with os.scandir(parent) as entries:
@@ -1001,7 +1043,7 @@ def read_receipt_store(parent: int, *, initialized: bool) -> tuple[str, str, byt
 
     with ExitStack() as stack:
         try:
-            for component in (".franken-node", "state", "execution-receipts"):
+            for component in (".franken-node", "state", "run-ledgers" if ledger else "execution-receipts"):
                 parent = stack.enter_context(locked.open_directory(component, parent))
         except FileNotFoundError:
             if initialized:
@@ -1031,16 +1073,16 @@ def read_receipt_store(parent: int, *, initialized: bool) -> tuple[str, str, byt
 
 
 def scoped_run_receipt(workspace: Path, entry_dir: PurePosixPath, *,
-                       root_only: bool = False) -> tuple[str, str, bytes] | None:
+                       root_only: bool = False, ledger: bool = False) -> tuple[str, str, bytes] | None:
     """A nested package can own state. Only walk captured ancestors of the operand."""
     if entry_dir.is_absolute() or ".." in entry_dir.parts:
         raise ValueError("invalid native receipt scope")
     with ExitStack() as stack:
         parent = stack.enter_context(locked.open_directory(workspace))
-        record = read_receipt_store(parent, initialized=True)
+        record = read_receipt_store(parent, initialized=not ledger, ledger=ledger)
         for component in entry_dir.parts:
             parent = stack.enter_context(locked.open_directory(component, parent))
-            nested = read_receipt_store(parent, initialized=False)
+            nested = read_receipt_store(parent, initialized=False, ledger=ledger)
             if nested is not None:
                 # Grant names and expected changes are relative to the initialized project.
                 if root_only:
@@ -1069,6 +1111,69 @@ def receipt_scope_matches(doc: dict, files: Sequence[str], roots: Sequence[str])
         expected["files"] = sorted(files)
     scope = doc.get("filesystem_write_policy")
     return scope == expected and scope["granted"] is True
+
+
+def receipt_write_refusal(doc: dict) -> dict:
+    """Project only the typed terminal refusal, never arbitrary guest error text."""
+    refusal = doc["write_refusal"]
+    host = doc.get("host_policy")
+    capabilities = host.get("capabilities") if isinstance(host, dict) else None
+    if (not isinstance(refusal, dict) or doc["exit_code"] == 0
+            or not isinstance(doc.get("execution_failure"), str) or not doc["execution_failure"].strip()
+            or not isinstance(capabilities, list) or not all(isinstance(c, str) for c in capabilities)):
+        raise ValueError("inconsistent native write refusal")
+    if "fs_write" not in capabilities and refusal == {"stage": "capability_gate"}:
+        return {"stage": "capability_gate"}
+    sequence = refusal.get("sequence")
+    if ("fs_write" in capabilities and refusal.keys() == {"stage", "sequence"}
+            and refusal["stage"] == "recorded_denial" and type(sequence) is int and 0 <= sequence < 2**64):
+        return {"stage": "recorded_denial", "sequence": sequence}
+    raise ValueError("native write refusal does not match the host policy")
+
+
+def recorded_denial_evidence(record: tuple[str, str, bytes] | None, day: str, name: str,
+                             snapshot: dict, sequence: int) -> dict:
+    """Bind the zero-based sequence to the terminal effect of this receipt's ledger."""
+    if record is None or record[:2] != (day, name):
+        raise ValueError("missing matching run ledger")
+    envelope = json.loads(record[2].decode("utf-8"), object_pairs_hook=unique_pairs)
+    if (envelope["schema_version"] != "franken-node/run-host-effect-ledger-record/v1"
+            or envelope["receipt_id"] != snapshot["receipt_id"]
+            or envelope["receipt_hash"] != snapshot["receipt_hash"]
+            or encoded(envelope["receipt_snapshot"]) != encoded(snapshot)):
+        raise ValueError("run ledger does not belong to this receipt")
+    ledger = envelope["host_effect_ledger"]
+    entries = ledger["entries"]
+    if (ledger["schema_version"] != "host-effect-ledger-v3.0"
+            or not isinstance(entries, list) or len(entries) != sequence + 1
+            or not valid_ledger_counts(ledger) or ledger["effect_count"] != len(entries)
+            or ledger["denied_count"] == 0):
+        raise ValueError("write refusal is not the final ledger entry")
+    terminal = entries[-1]
+    effect = terminal["receipt"]
+    outcome = effect["policy_outcome"]
+    if (effect["schema_version"] != "effect-receipt-v1.1" or effect["trace_id"] != ledger["trace_id"]
+            or type(terminal["index"]) is not int or terminal["index"] != sequence
+            or type(effect["seq"]) is not int or effect["seq"] != sequence
+            or not SHA256_PIN.fullmatch(ledger["chain_head_hash"]) or terminal["chain_hash"] != ledger["chain_head_hash"]
+            or effect["effect_kind"] != "fs_write" or outcome["outcome"] != "denied"
+            or not isinstance(outcome["reason"], str)):
+        raise ValueError("terminal effect is not the reported write denial")
+    # NativeSessionEffectObservation hashes the compact ledger in struct field order.
+    raw = json.dumps(ledger, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    evidence = {"write_refusal_ledger_sha256": digest(raw)}
+    # Only emit known operator-state categories. A provider's free-form
+    # reason may contain private paths or untrusted guest data.
+    prefix = "host I/O denied: operator_state: "
+    reasons = {
+        prefix + "guest cannot mutate an ancestor of selected operator state": "operator_state_ancestor",
+        prefix + "filesystem mutation is outside the declared write scope": "outside_write_scope",
+        prefix + "individual output grants allow content writes only. This operation requires a declared write directory":
+            "write_directory_required",
+    }
+    if category := reasons.get(outcome["reason"]):
+        evidence["write_refusal_reason"] = category
+    return evidence
 
 
 def graph_operands(case: dict) -> tuple[PurePosixPath, str]:
@@ -1213,7 +1318,7 @@ def capsule_commitment(path: Path) -> tuple[str, int]:
 def replay_native_graph(graph: dict, binary: Path, capsule: Path, limits: dict) -> dict:
     """Remove export metadata and require exact offline reconstruction before any guest."""
     if (graph.pop("capsule_closure_verified") is not True or graph.pop("capsule_path") != str(capsule)
-            or not isinstance(graph.get("input_hash"), str) or not GRAPH_PIN.fullmatch(graph["input_hash"])
+            or not isinstance(graph.get("input_hash"), str) or not SHA256_PIN.fullmatch(graph["input_hash"])
             or type(graph.get("fully_resolved")) is not bool):
         return {"status": "invalid_export"}
     commitment, size = capsule_commitment(capsule)
@@ -1292,7 +1397,7 @@ def receipt_module_graph(graph: Any, expected_hash: str | None, contained_symlin
         return {"status": "missing"}
     if (not isinstance(graph, dict)
             or not isinstance(graph.get("graph_input_hash"), str)
-            or not GRAPH_PIN.fullmatch(graph["graph_input_hash"])
+            or not SHA256_PIN.fullmatch(graph["graph_input_hash"])
             or not isinstance(graph.get("entrypoint"), str) or not graph["entrypoint"].strip()
             or type(graph.get("modules")) is not int or graph["modules"] < 1
             or type(graph.get("routes")) is not int or graph["routes"] < 0
@@ -1344,6 +1449,16 @@ def observe_native_receipt(workspace: Path, entry: str, policy: str, exit_code: 
         # Never attribute an unrelated or stale record's failure to this guest.
         if matches and ("execution_failure" in doc or "interruption_evidence" in doc):
             result["execution_failed"] = True
+        if matches and "write_refusal" in doc:
+            try:
+                refusal = receipt_write_refusal(doc)
+                if refusal["stage"] == "recorded_denial":
+                    ledger = scoped_run_receipt(workspace, entry_dir, root_only=bool(files or roots), ledger=True)
+                    result.update(recorded_denial_evidence(
+                        ledger, day, name, {**doc, "receipt_hash": advertised}, refusal["sequence"]))
+                result["write_refusal"] = refusal
+            except (KeyError, OSError, TypeError, ValueError, RecursionError, OverflowError):
+                result["status"] = "invalid"
         return result
     except (OSError, ValueError, RecursionError, OverflowError):
         return {"status": "invalid"}
@@ -1376,14 +1491,17 @@ def offline_scan_summary(setup: dict, workspace: Path, policy: str) -> dict:
     return {"status": "completed", **{key: scan[key] for key in counts}, "warning_count": len(scan["warnings"])}
 
 
-def valid_terminal_ledger(effects: dict) -> bool:
+def valid_ledger_counts(effects: dict) -> bool:
     # A denied effect can terminate before a provider is called. Reconcile
     # these counts within the ledger, independently of the provider journal.
     counts = ("effect_count", "allowed_count", "denied_count", "failed_count")
-    return (effects["kind"] == "final_ledger_observed"
-            and all(type(effects[k]) is int and 0 <= effects[k] < 2**64 for k in counts)
-            and effects["effect_count"] == sum(effects[k] for k in counts[1:])
-            and re.fullmatch(r"sha256:[a-f0-9]{64}", effects["chain_head_hash"]) is not None
+    return (all(type(effects[k]) is int and 0 <= effects[k] < 2**64 for k in counts)
+            and effects["effect_count"] == sum(effects[k] for k in counts[1:]))
+
+
+def valid_terminal_ledger(effects: dict) -> bool:
+    return (effects["kind"] == "final_ledger_observed" and valid_ledger_counts(effects)
+            and SHA256_PIN.fullmatch(effects["chain_head_hash"]) is not None
             and re.fullmatch(r"[a-f0-9]{64}", effects["ledger_sha256"]) is not None)
 
 
@@ -1615,6 +1733,22 @@ def audit_worker(case: dict, binary: Path, candidate: Path, env: dict, limits: d
         # when this prevents the admission from matching the receipt.
         views = {name: probe(name, "runtime", name, session=nonce)
                  for name in ("supervision-audit", "region-quiescence-audit")}
+        receipt = leg.get("native_receipt", {})
+        if ledger_hash := receipt.get("write_refusal_ledger_sha256"):
+            # Failed runs can omit the graph. Still compare the retained
+            # supervisor's commitment with the actual run ledger.
+            result["write_refusal_ledger_matched"] = False
+            effects = outcome["effects"]
+            if (retained_status not in ("matched", "incomplete") or retained is None
+                    or retained["source_errors"] or len(retained["records"]) != 1
+                    or encoded(retained["records"][0]["outcome"]) != encoded(outcome)
+                    or encoded(retained["records"][0]["admission"]) != encoded(admission)
+                    or outcome["kind"] != "execution_failed" or not valid_terminal_ledger(effects)
+                    or ledger_hash != "sha256:" + effects["ledger_sha256"]
+                    or effects["denied_count"] == 0
+                    or receipt["write_refusal"]["sequence"] + 1 != effects["effect_count"]):
+                return {**result, "status": "mismatch"}
+            result["write_refusal_ledger_matched"] = True
         if graph is not None or reviewed_capsule is not None:
             if (not graph or graph["status"] != "matched"
                     or admission["source_capsule"]["graph_input_hash"] != graph["graph_input_hash"]):
@@ -1869,7 +2003,7 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
     }
     for field in ("installed_dependencies", "native_receipt_required", "frozen_modules_requested",
                   "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph",
-                  "scan_installed", "audit_native_worker"):
+                  "scan_installed", "audit_native_worker", "output_scope_sha256"):
         if field in report:
             binding[field] = report[field]
     with path.open("xb") as output:
@@ -2095,6 +2229,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
                verify_module_graph: bool = False, scan_installed: bool = False,
                audit_native_worker: bool = False, verify_native_graph: bool = False,
+               output_scope_file: tuple[Path, str] | None = None,
                grant_outputs: Sequence[Sequence[str]] = (),
                stage_output_dirs: Sequence[Sequence[str]] = (),
                grant_output_roots: Sequence[Sequence[str]] = (),
@@ -2115,7 +2250,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     audit_native_worker = audit_native_worker or verify_native_graph
     frozen_modules = frozen_modules or verify_module_graph or verify_native_graph
     if frozen_module_graph_hash is not None:
-        if not isinstance(frozen_module_graph_hash, str) or not GRAPH_PIN.fullmatch(frozen_module_graph_hash):
+        if not isinstance(frozen_module_graph_hash, str) or not SHA256_PIN.fullmatch(frozen_module_graph_hash):
             raise ValueError("--frozen-module-graph-hash requires sha256: and 64 lowercase hex digits")
         frozen_modules = True
     require_native_receipt = require_native_receipt or frozen_modules or scan_installed or audit_native_worker
@@ -2134,6 +2269,12 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
         raise ValueError("corpus digest does not match --expect-corpus-sha256")
     cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
+    if output_scope_file is not None:
+        if grant_outputs or stage_output_dirs or grant_output_roots:
+            raise ValueError("--output-scope cannot be combined with individual grants or staged directories")
+        path, pin = output_scope_file
+        grant_outputs, stage_output_dirs, grant_output_roots = read_output_scope(
+            path, pin, corpus_sha256, selection_sha256)
     if scan_installed and any("node_modules_sha256" not in case for case in cases):
         raise ValueError("--scan-installed requires a captured npm installation for every selected case")
     if frozen_module_graph_hash is not None and len(cases) != 1:
@@ -2154,6 +2295,10 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                                                 omit_optional=omit_optional, no_bin_links=no_bin_links)
     scope = output_scope(cases, grant_outputs, stage_output_dirs, grant_output_roots,
                          expected_output_grants_sha256, expected_staged_output_dirs_sha256)
+    if output_scope_file is not None:
+        if not scope:
+            raise ValueError("--output-scope contains no requests")
+        scope["output_scope_sha256"] = output_scope_file[1]
     compare_filesystem = compare_filesystem or bool(scope)
     if policy not in (*POLICIES, "all"):
         raise ValueError("invalid policy")
@@ -2366,6 +2511,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="one native policy, or all three with shared Node/Bun references")
     parser.add_argument("--compare-filesystem", action="store_true",
                         help="compare final project file, directory and symlink changes across runtimes")
+    parser.add_argument("--output-scope", action="append", nargs=2, metavar=("FILE", "SHA256"),
+                        help="apply reviewed output grants and staging for this exact corpus and selection. "
+                             "Pin the file bytes with sha256:<hex>. Replaces individual output options.")
     parser.add_argument("--grant-output", action="append", nargs=2, metavar=("CASE_ID", "PATH"), default=[],
                         help="request a named output for this case only (repeatable, Unix). "
                              "Implies --compare-filesystem. Applies to every selected native policy.")
@@ -2393,6 +2541,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-output-bytes", type=positive_bytes, default=1024 * 1024)
     args = parser.parse_args(argv)
     try:
+        scope_file = None
+        if args.output_scope:
+            if len(args.output_scope) != 1:
+                raise ValueError("supply --output-scope only once")
+            path, pin = args.output_scope[0]
+            scope_file = (Path(path), pin)
         if (args.project_dir is None) != (args.project_contract is None):
             raise ValueError("--project-dir and --project-contract must be supplied together")
         if args.omit_dev and args.verify_installed_cache is None:
@@ -2425,6 +2579,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verify_module_graph=args.verify_module_graph, verify_native_graph=args.verify_native_graph,
                 scan_installed=args.scan_installed,
                 audit_native_worker=args.audit_native_worker,
+                output_scope_file=scope_file,
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
                 grant_output_roots=args.grant_output_root,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
