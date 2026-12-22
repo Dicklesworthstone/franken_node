@@ -527,15 +527,125 @@ def test_npm_import_shares_the_input_byte_limit_with_explicit_archives(tmp_path,
     assert (result["cache_imports"], result["npm_cache_imports"]) == (5, 4)
 
 
-def project_request(tmp_path, entry="main.js", sources=None):
-    path = tmp_path / "request.json"
+def project_request(tmp_path, entry="main.js", sources=None, *, case_id="installed-project"):
+    path = tmp_path / f"{case_id}.json"
     path.write_text(json.dumps({
-        "schema_version": runner.CAPTURE_SCHEMA, "id": "installed-project",
+        "schema_version": runner.CAPTURE_SCHEMA, "id": case_id,
         "category": "npm", "entry": entry, "sources": sources or [entry],
         "expected": {"stdout": ("import\n" if entry == "main.mjs" else "require:inner:peer:outer:optional\n"),
                      "stderr": "", "exit_code": 0},
     }))
     return path
+
+
+def dual_contracts(tmp_path):
+    return [project_request(tmp_path, "main.js", ["main.js", "main.mjs"], case_id="use-require"),
+            project_request(tmp_path, "main.mjs", ["main.mjs", "main.js"], case_id="use-import")]
+
+
+def test_repeated_project_contract_rejects_bad_inputs_even_when_unselected(tmp_path, capsys):
+    project, cache, archives = fixture(tmp_path)
+    seed_npm_cache(cache, archives)
+    common, module = dual_contracts(tmp_path)
+    different = project_request(tmp_path)
+    invalid = project_request(tmp_path, "missing.js", ["main.js", "main.mjs"], case_id="bad-entry")
+    dest = tmp_path / "blocked"
+    args = ["--project-dir", str(project), "--from-npm-cache", str(cache), "--bin", sys.executable,
+            "--artifacts-dir", str(dest), "--case", "use-import"]
+    for path, error in [(tmp_path / "missing.json", "missing.json"), (module, "duplicate case id"),
+                        (different, "same sources"), (invalid, "entry must name")]:
+        assert runner.main([*args, "--project-contract", str(path), "--project-contract", str(module)]) == 2
+        assert error in json.loads(capsys.readouterr().out)["detail"]
+        assert not dest.exists()
+    with pytest.raises(ValueError, match="project contracts"):
+        runner.capture_project(project, [common] * (runner.MAX_CASES + 1))
+    both = [*args[:-2], "--project-contract", str(common), "--project-contract", str(module)]
+    lock = hashlib.sha256((project / "package-lock.json").read_bytes()).hexdigest()
+    for flags, error in [(["--refresh-npm-trust", lock], "one captured npm project"),
+                         (["--prepare-only"], "one selected case"),
+                         (["--frozen-module-graph-hash", "sha256:" + "0" * 64], "one selected case"),
+                         (["--expect-npm-tree-sha256", "0" * 64], "--expect-npm-tree-sha256"),
+                         (["--expect-install-sha256", "0" * 64], "install_mismatch")]:
+        assert runner.main([*both, *flags]) == 2
+        assert error in json.loads(capsys.readouterr().out)["detail"]
+        assert not dest.exists()
+
+
+def test_multiple_contracts_cannot_attest_different_files_or_exceed_the_corpus_budget(tmp_path, monkeypatch):
+    project, cache, archives = fixture(tmp_path)
+    requests = dual_contracts(tmp_path)
+    invoke(project, cache, archives)
+    application = runner.capture_project(project, requests, include_lock=True)
+    installed = runner.capture_project(project, requests, include_installed=True)
+    for corpus, option in [(application, {"archive_project": (project, cache, "installer")}),
+                           (installed, {"installed_project": (project, cache)})]:
+        changed = json.loads(json.dumps(corpus))
+        changed["cases"][1]["files"]["main.js"] = "throw new Error();"
+        with pytest.raises(ValueError, match="same captured files"):
+            runner.run_corpus(changed, Path(sys.executable), runner.executable("node"), tmp_path / "refused",
+                              selected=["use-require"], **option)
+        assert not (tmp_path / "refused").exists()
+    # Count both copies in corpus.json, even when they share memory in the runner.
+    size = len(runner.encoded(installed))
+    monkeypatch.setattr(runner, "MAX_MANIFEST_BYTES", size)
+    assembled, _ = runner.assemble_cached_project(application, project, cache, "installer", runner.Cancellation())
+    assert assembled == installed
+    monkeypatch.setattr(runner, "MAX_MANIFEST_BYTES", size - 1)
+    with pytest.raises(ValueError, match="manifest exceeds"):
+        runner.assemble_cached_project(application, project, cache, "installer", runner.Cancellation())
+    with pytest.raises(ValueError, match="manifest exceeds"):
+        runner.capture_project(project, requests, include_installed=True)
+
+
+def test_native_repeated_contracts_compare_both_entries_and_prepare_only_the_selected_case(
+        tmp_path, capsys, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path, development=True)
+    common, module = dual_contracts(tmp_path)
+    npm = tmp_path / "npm"
+    seed_npm_cache(npm, archives[:5])
+    binary = ["--bin", str(native_scanner_binary)]
+    capture = [*binary, "--project-dir", str(project), "--project-contract", str(common),
+               "--project-contract", str(module), "--omit-dev"]
+    archive = tmp_path / "archive"
+    assert runner.main([*capture, "--from-npm-cache", str(npm), "--artifacts-dir", str(archive),
+                        "--verify-native-replay", "--case", "use-import", "--case", "use-require"]) == 0
+    comparison = json.loads(capsys.readouterr().out)
+    assert comparison["selected_case_count"] == comparison["passing_cases"] == 2
+    assert [row["id"] for row in comparison["results"]] == ["use-require", "use-import"]
+    assert not (project / "node_modules").exists()
+    installed = invoke(project, cache, archives[:5], "--omit-dev")
+    records = [json.loads(line) for line in (archive / "observations.jsonl").read_bytes().splitlines()]
+    assert [row["id"] for row in records] == ["use-require", "use-import"]
+    assert records[0]["module_graph_review"]["input_hash"] != records[1]["module_graph_review"]["input_hash"]
+    for row, output in zip(records, [b"require:inner:peer:outer:optional\n", b"import\n"], strict=True):
+        assert row["archive_dependencies"]["install_sha256"] == installed["install_sha256"]
+        assert row["candidate"]["native_replay"]["status"] == "matched"
+        for role in ("reference", "candidate"):
+            assert (archive / row["id"] / role / "execution/stdout.log").read_bytes() == output
+    prepared = tmp_path / "prepared"
+    assert runner.main([*capture, "--verify-installed-cache", str(cache), "--prepare-only", "--case", "use-import",
+                        "--expect-install-sha256", installed["install_sha256"],
+                        "--expect-npm-tree-sha256", installed["tree_sha256"],
+                        "--expect-corpus-sha256", comparison["corpus_sha256"], "--artifacts-dir", str(prepared),
+                        "--node", str(tmp_path / "absent")]) == 0
+    review = json.loads(capsys.readouterr().out)
+    assert review["execution_performed"] is False
+    assert review["selection"] == comparison["selection"][1:]
+    assert review["installed_dependencies"]["install_sha256"] == installed["install_sha256"]
+    assert (prepared / "corpus.json").read_bytes() == (archive / "corpus.json").read_bytes()
+    replay = [*binary, "--prepared-project", str(prepared), review["preparation_sha256"]]
+    dest = tmp_path / "replay"
+    for flags in (["--case", "use-require"], ["--case", "use-require", "--case", "use-import"],
+                  ["--expect-selection-sha256", comparison["selection_sha256"]]):
+        assert runner.main([*replay, *flags, "--artifacts-dir", str(dest)]) == 2
+        assert json.loads(capsys.readouterr().out)["verdict"] == "ERROR"
+        assert not dest.exists()
+    assert runner.main([*replay, "--artifacts-dir", str(dest), "--expect-selection-sha256",
+                        review["selection_sha256"], "--verify-native-replay"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert [row["id"] for row in result["results"]] == ["use-import"]
+    assert result["selection"] == review["selection"] and not (dest / "use-require").exists()
+    assert result["native_replay_counts"]["balanced"]["matched"] == 1
 
 
 @pytest.mark.parametrize("version", [2, 3])

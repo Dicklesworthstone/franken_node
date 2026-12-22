@@ -11,10 +11,10 @@ candidate. Fixtures are trusted programs, not sandboxed by this runner.
 Use --corpus-dir fixtures/compatibility/projects to execute the full project
 collection. Every case keeps its original id and expected outputs; duplicate
 ids or an invalid manifest reject the collection before any runtime starts.
-Use --project-dir with --project-contract to capture selected files and
-installed packages from a local project. The saved corpus.json can be replayed
-without access to the original project.
-Use --prepare-only to freeze a single project, export the native source
+Use --project-dir with one or more --project-contract options to capture
+the same sources once and compare each case in the supplied order. Give
+each contract a distinct id. Replay corpus.json without the original project.
+Use --prepare-only to freeze one selected case, export the native source
 capsule and reconstruct it offline without starting any guest or reference.
 This produces preparation.json and corpus.json, with no comparison verdict.
 Use --prepared-project DIR SHA256 to run that corpus after checking the
@@ -404,12 +404,8 @@ def captured_content(data: bytes) -> str | dict[str, str]:
     return text
 
 
-def capture_project(directory: Path, contract_path: Path, *,
-                    include_installed: bool = False, include_lock: bool = False) -> dict[str, Any]:
-    """Freeze selected on-disk inputs into a byte-exact replayable project corpus."""
-    if include_installed and include_lock:
-        raise ValueError("choose either an installed tree or an archive source")
-    contract = read_manifest(contract_path)
+def capture_contract(path: Path) -> tuple[dict, list[PurePosixPath]]:
+    contract = read_manifest(path)
     _keys(contract, {"schema_version", "id", "category", "entry", "sources", "expected"},
           {"args", "stdin", "description", "conditions"}, "capture contract")
     if contract.pop("schema_version") != CAPTURE_SCHEMA:
@@ -421,6 +417,44 @@ def capture_project(directory: Path, contract_path: Path, *,
     selected = set(paths)
     if len(paths) != len(selected) or any(selected.intersection(path.parents) for path in paths):
         raise ValueError("capture sources overlap")
+    return contract, paths
+
+
+def freeze_cases(corpus: dict, files: dict, links: dict, tree_digest: str | None) -> dict:
+    """Share one snapshot in memory, but charge each copy in the replay manifest."""
+    snapshot = {"files": files}
+    if links:
+        snapshot["package_links"] = links
+    if tree_digest is not None:
+        snapshot["node_modules_sha256"] = tree_digest
+    cases = corpus["cases"]
+    # Bound expansion before serializing up to MAX_CASES copies of the tree.
+    # The final canonical size check also counts indentation and case metadata.
+    if len(cases) > 1 and len(encoded(snapshot)) * len(cases) > MAX_MANIFEST_BYTES:
+        raise ValueError("canonical corpus manifest exceeds size limit")
+    return validate_corpus({**corpus, "cases": [{**case, **snapshot} for case in cases]})
+
+
+def capture_project(directory: Path, contract_path: Path | Sequence[Path], *,
+                    include_installed: bool = False, include_lock: bool = False) -> dict[str, Any]:
+    """Freeze exactly one set of on-disk inputs for all requested cases."""
+    if include_installed and include_lock:
+        raise ValueError("choose either an installed tree or an archive source")
+    requests = [contract_path] if isinstance(contract_path, Path) else contract_path
+    if not 1 <= len(requests) <= MAX_CASES:
+        raise ValueError(f"capture needs 1..{MAX_CASES} project contracts")
+    first, paths = capture_contract(requests[0])
+    selected = set(paths)
+    contracts = [first]
+    budget = MAX_MANIFEST_BYTES - len(encoded(first))
+    for request in requests[1:]:
+        contract, sources = capture_contract(request)
+        if set(sources) != selected:
+            raise ValueError("project contracts must select the same sources")
+        budget -= len(encoded(contract))
+        if budget < 0:
+            raise ValueError("canonical corpus manifest exceeds size limit")
+        contracts.append(contract)
     if include_lock and any(path.parts[0].casefold() == "node_modules" for path in paths):
         raise ValueError("archive capture requires application sources without node_modules")
     if include_installed or include_lock:
@@ -495,14 +529,21 @@ def capture_project(directory: Path, contract_path: Path, *,
                     parent = os.open(part, dir_flags, dir_fd=parent)
                     parents.callback(os.close, parent)
                 capture(parent, path)
-    case = {**contract, "files": files}
-    if links:
-        case["package_links"] = links
-    if include_installed:
-        # A digest here describes the frozen files. Only a separate cache
-        # verification in this invocation can establish installation evidence.
-        case["node_modules_sha256"] = locked.tree_digest(captured_modules(files))
-    return validate_corpus({"schema_version": SCHEMA, "cases": [case]})
+    # A digest describes frozen files. Only a separate cache verification
+    # in this invocation can establish installation evidence.
+    tree = locked.tree_digest(captured_modules(files)) if include_installed else None
+    return freeze_cases({"schema_version": SCHEMA, "cases": contracts}, files, links, tree)
+
+
+def shared_project(cases: list[dict]) -> dict:
+    """One cache check may cover multiple entries only with identical inputs."""
+    if not cases:
+        raise ValueError("expected one captured project")
+    first = cases[0]
+    for case in cases[1:]:
+        if any(case.get(key) != first.get(key) for key in ("files", "package_links", "node_modules_sha256")):
+            raise ValueError("project cases must share the same captured files and dependencies")
+    return first
 
 
 def check_locked_inputs(files: dict, checked: dict) -> None:
@@ -545,9 +586,7 @@ def assemble_cached_project(corpus: dict, directory: Path, cache: Path, source: 
             raise ValueError("archive assembly cancelled or timed out")
 
     checkpoint()
-    if len(corpus["cases"]) != 1:
-        raise ValueError("archive assembly requires one captured project")
-    case = corpus["cases"][0]
+    case = shared_project(corpus["cases"])
     files = case["files"]
     if "node_modules_sha256" in case or case.get("package_links") or captured_modules(files):
         raise ValueError("archive assembly cannot overlay captured dependencies")
@@ -561,8 +600,7 @@ def assemble_cached_project(corpus: dict, directory: Path, cache: Path, source: 
     for path, data in tree.items():
         checkpoint()
         staged["node_modules/" + path] = captured_content(data)
-    frozen = {**case, "files": staged, "node_modules_sha256": checked["tree_sha256"]}
-    assembled = validate_corpus({**corpus, "cases": [frozen]})
+    assembled = freeze_cases(corpus, staged, {}, checked["tree_sha256"])
     checkpoint()
     summary = locked.verification_summary(checked, scope="captured_npm_manifest_lock_and_cached_archives")
     return assembled, {**summary, "archive_source": source}
@@ -2773,8 +2811,13 @@ def load_prepared_project(directory: Path, pin: str) -> tuple[dict, dict]:
     if not matches_sha256(digest(data), report.get("corpus_sha256")):
         raise ValueError("corpus.json differs from the prepared input")
     corpus = validate_corpus(json.loads(data, object_pairs_hook=unique_pairs))
-    cases, selection, selection_hash = select_cases(corpus, (), None)
-    if (len(cases) != 1 or encoded(corpus) != data or selection != report.get("selection")
+    reviewed = report.get("selection")
+    if (not isinstance(reviewed, list) or len(reviewed) != 1 or not isinstance(reviewed[0], dict)
+            or not isinstance(reviewed[0].get("id"), str)):
+        raise ValueError("prepared project selection mismatch")
+    cases, selection, selection_hash = select_cases(corpus, [reviewed[0]["id"]], None)
+    if (encoded(corpus) != data or selection != reviewed or report.get("selected_case_count") != 1
+            or report.get("corpus_case_count") != len(corpus["cases"])
             or not matches_sha256(selection_hash, report.get("selection_sha256"))
             or cases[0].get("node_modules_sha256") != report.get("npm_tree_sha256")):
         raise ValueError("prepared project selection mismatch")
@@ -2825,6 +2868,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         if prepare_only or archive_project is not None or installed_project is not None:
             raise ValueError("--prepared-project cannot be combined with preparation or capture")
         previous = prepared["report"]
+        if not selected:
+            selected = [previous["selection"][0]["id"]]
         graph_pin = prepared["capsule"]["graph_input_hash"]
         if frozen_module_graph_hash is not None and frozen_module_graph_hash != graph_pin:
             raise ValueError("requested graph differs from preparation")
@@ -2844,8 +2889,6 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
             raise ValueError("invalid prepared source binding")
         verify_native_graph = True
     if prepare_only:
-        if len(corpus["cases"]) != 1:
-            raise ValueError("--prepare-only requires one project in the input corpus")
         if (scan_installed or refresh_npm_trust is not None or compare_filesystem or require_native_receipt
                 or audit_native_worker or verify_native_replay or policy != "balanced"
                 or baseline_report is not None or reference_change is not None):
@@ -2886,13 +2929,19 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
         raise ValueError("corpus digest does not match --expect-corpus-sha256")
     cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
+    if prepare_only and len(cases) != 1:
+        raise ValueError("--prepare-only requires one selected case, use --case ID")
+    if prepared is not None and (not matches_sha256(corpus_sha256, previous["corpus_sha256"])
+                                 or not matches_sha256(selection_sha256, previous["selection_sha256"])):
+        raise ValueError("prepared project input changed")
     refresh_scope = (npm_refresh_scope(cases, refresh_npm_trust, cancellation)
                      if refresh_npm_trust is not None else None)
     if expected_npm_tree_sha256 is not None:
-        if (len(cases) != 1 or "node_modules_sha256" not in cases[0]
+        tree = shared_project(cases).get("node_modules_sha256")
+        if (tree is None
                 or not isinstance(expected_npm_tree_sha256, str)
                 or not re.fullmatch(r"[a-f0-9]{64}", expected_npm_tree_sha256)
-                or not hmac.compare_digest(expected_npm_tree_sha256, cases[0]["node_modules_sha256"])):
+                or not hmac.compare_digest(expected_npm_tree_sha256, tree)):
             raise ValueError("--expect-npm-tree-sha256 requires one npm project matching the reviewed tree digest")
     if output_scope_file is not None:
         if grant_outputs or stage_output_dirs or grant_output_roots:
@@ -2908,18 +2957,14 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
     if installed_project is None and archive_project is None:
         locked.check_uncached_options(omit_dev, omit_optional, no_bin_links)
     if installed_project is not None:
-        if len(corpus["cases"]) != 1:
-            raise ValueError("installed dependency verification requires one captured project")
         project, cache = installed_project
-        installation = verify_installed_capture(cases[0], project, cache, cancellation, omit_dev=omit_dev,
+        installation = verify_installed_capture(shared_project(corpus["cases"]), project, cache, cancellation,
+                                                omit_dev=omit_dev,
                                                 omit_optional=omit_optional, no_bin_links=no_bin_links)
     locked.check_install_pin(installation or archives, expected_install_sha256)
     scope = output_scope(cases, grant_outputs, stage_output_dirs, grant_output_roots,
                          expected_output_grants_sha256, expected_staged_output_dirs_sha256)
     if prepared is not None:
-        if (not matches_sha256(corpus_sha256, previous["corpus_sha256"])
-                or not matches_sha256(selection_sha256, previous["selection_sha256"])):
-            raise ValueError("prepared project input changed")
         for field in ("output_grants_sha256", "staged_output_dirs_sha256"):
             if scope.get(field) != previous.get(field):
                 raise ValueError("repeat the exact reviewed output grants and staged directories")
@@ -3154,15 +3199,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="run a prepared corpus using the independently retained sha256: digest of "
                              "preparation.json. Recheck the binary, source capsule and output scope.")
     inputs.add_argument("--project-dir", type=Path, help="capture selected inputs from this project on disk")
-    parser.add_argument("--project-contract", type=Path, help="capture contract with sources, entry and expected observations")
+    parser.add_argument("--project-contract", type=Path, action="append",
+                        help="repeat for distinct case IDs with the same project sources")
     parser.add_argument("--prepare-only", action="store_true",
-                        help="freeze one project and verify a native source capsule offline. "
+                        help="freeze the corpus and verify one selected case offline (use --case ID). "
                              "No reference binaries are resolved and no guest is run.")
     locked.add_cache_options(parser)
     parser.add_argument("--scan-installed", action="store_true",
                         help="run offline init --scan for each native policy on captured npm installations")
     parser.add_argument("--refresh-npm-trust", action="append", metavar="LOCK_SHA256",
-                        help="authorize trust sync --force after --scan-installed (implied), sending the pinned "
+                        help="for one selected case, authorize trust sync --force after --scan-installed (implied), sending the pinned "
                              "lock's npm names and versions, including omitted packages, to the default OSV service. "
                              "All requested policies must finish refreshing before any guest starts.")
     parser.add_argument("--bin", default=os.environ.get(
@@ -3217,7 +3263,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="pin the native graph before execution for one selected case. Implies --frozen-modules.")
     parser.add_argument("--frozen-module-symlinks", action="store_true",
                         help="pass native frozen-module and contained-symlink flags for cases with package links")
-    parser.add_argument("--case", action="append", default=[], dest="selected")
+    parser.add_argument("--case", action="append", default=[], dest="selected", metavar="ID",
+                        help="select cases in corpus order (repeatable). Prepared replay uses the reviewed case.")
     parser.add_argument("--wall-time-ms", type=positive_ms, default=10000)
     parser.add_argument("--max-output-bytes", type=positive_bytes, default=1024 * 1024)
     args = parser.parse_args(argv)

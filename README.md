@@ -4869,6 +4869,31 @@ Replay from `/tmp/answer-comparison/corpus.json` with `--corpus` and supply
 the original report's `corpus_sha256` to `--expect-corpus-sha256` to verify
 the frozen inputs and expectations before the next run.
 
+#### Compare several entry points in one checkout
+
+Repeat `--project-contract` to exercise, for example, the CommonJS and ESM
+exports of the same installed package. Give each contract a distinct `id`.
+List both `main.cjs` and `main.mjs` in both `sources` arrays. Set each
+`entry` and `expected` for its own program. Arguments, stdin and conditions
+can also differ.
+
+```bash
+python3 scripts/project_compat_runner.py --project-dir ./app \
+  --project-contract ./commonjs.json --project-contract ./module.json \
+  --verify-installed-cache ./offline-cache --verify-native-replay \
+  --bin ./target/release/franken-node --node node --bun bun \
+  --artifacts-dir /tmp/both-entries
+```
+
+The runner reads the shared sources once and checks the installation once.
+The same approach works with either archive cache below. Source order can
+differ, but the selected paths must match. Every entry gets a fresh workspace
+and its own observations. Each copy counts toward the 4 MiB limit on
+`corpus.json`. All contracts must validate, even if `--case ID` selects
+only some of them. Cases run in contract order. Retain `selection_sha256`
+alongside the corpus digest and use `--expect-selection-sha256` to require
+the same ordered subset on a later run.
+
 #### Run a locked npm project directly from cached archives
 
 For a clean checkout, list just the application inputs in the capture
@@ -4925,8 +4950,13 @@ unused files affect the static assessment.
 
 #### Prepare a project before launching any guest
 
-Use `--prepare-only` to capture one project, export its native source graph
-and check that the source capsule reconstructs in an empty directory.
+Use `--prepare-only` to export the native source graph for one case and
+check that the source capsule reconstructs in an empty directory. With
+multiple contracts or a collection, supply `--case ID`. The saved
+`corpus.json` includes **all** cases, including unselected files and
+expectations. Only the selected case receives a graph review.
+`--prepared-project` automatically replays that case and refuses a different
+or expanded selection.
 Preparation runs the selected `franken-node` verifier offline. It needs no
 Node or Bun executable and starts no application, trust scan or refresh.
 `PREPARED` records the inputs that passed these checks. It says nothing
@@ -5053,8 +5083,9 @@ python3 scripts/project_compat_runner.py --project-dir ./app --project-contract 
   --bin ./target/release/franken-node --node node --bun bun --artifacts-dir "$trial/run"
 ```
 
-The runner accepts one captured npm project and one exact version per
-package name. An empty lock, multiple versions of one package or a wrong
+For a network refresh, select one captured npm case with one exact version
+per package name. Use `--case ID` for a collection or repeated contracts.
+An empty lock, multiple versions of one package or a wrong
 lock digest stops the comparison before runtime launch. With
 `--refresh-npm-trust`, the runner checks the staged inputs and the cards
 from `init --scan` for every selected policy before the first network
