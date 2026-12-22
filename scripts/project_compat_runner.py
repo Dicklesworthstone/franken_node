@@ -15,7 +15,10 @@ Use --project-dir with --project-contract to capture selected files and
 installed packages from a local project. The saved corpus.json can be replayed
 without access to the original project.
 For a locked npm installation, add --verify-installed-cache DIR to include the
-root manifest, lock and entire node_modules tree. Match the installer's
+root manifest, lock and entire node_modules tree. To assemble the staged
+tree directly from locked archives, use --from-locked-cache DIR or
+--from-npm-cache DIR. Neither option reads the checkout's root node_modules.
+Match the installer's
 --omit-dev, --omit-optional and --no-bin-links choices when verifying the cache. The selected
 application and its packages must be trusted even after byte verification.
 Use --scan-installed to run init --scan offline in each fresh native project
@@ -371,9 +374,22 @@ def load_corpus(path: Path) -> dict[str, Any]:
     return validate_corpus(read_manifest(path))
 
 
+def captured_content(data: bytes) -> str | dict[str, str]:
+    """Use the same canonical representation for on-disk files and archive members."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is None or "\x00" in text:
+        return {"base64": base64.b64encode(data).decode("ascii")}
+    return text
+
+
 def capture_project(directory: Path, contract_path: Path, *,
-                    include_installed: bool = False) -> dict[str, Any]:
+                    include_installed: bool = False, include_lock: bool = False) -> dict[str, Any]:
     """Freeze selected on-disk inputs into a byte-exact replayable project corpus."""
+    if include_installed and include_lock:
+        raise ValueError("choose either an installed tree or an archive source")
     contract = read_manifest(contract_path)
     _keys(contract, {"schema_version", "id", "category", "entry", "sources", "expected"},
           {"args", "stdin", "description", "conditions"}, "capture contract")
@@ -386,10 +402,15 @@ def capture_project(directory: Path, contract_path: Path, *,
     selected = set(paths)
     if len(paths) != len(selected) or any(selected.intersection(path.parents) for path in paths):
         raise ValueError("capture sources overlap")
-    if include_installed:
+    if include_lock and any(path.parts[0].casefold() == "node_modules" for path in paths):
+        raise ValueError("archive capture requires application sources without node_modules")
+    if include_installed or include_lock:
         if any(path.parts[0] == "node_modules" and len(path.parts) > 1 for path in paths):
             raise ValueError("select the entire node_modules directory or omit it with --verify-installed-cache")
-        for required in ("package.json", locked.lock_name(directory), "node_modules"):
+        required_inputs = ["package.json", locked.lock_name(directory)]
+        if include_installed:
+            required_inputs.append("node_modules")
+        for required in required_inputs:
             if PurePosixPath(required) not in selected:
                 paths.append(PurePosixPath(required))
     files: dict[str, str | dict[str, str]] = {}
@@ -403,7 +424,7 @@ def capture_project(directory: Path, contract_path: Path, *,
     def capture(parent: int, path: PurePosixPath) -> None:
         nonlocal remaining
         name = relative_path(str(path))
-        if include_installed and path.parts[0] != "node_modules" and any(
+        if (include_lock or (include_installed and path.parts[0] != "node_modules")) and any(
                 part.casefold() == "node_modules" for part in path.parts):
             raise ValueError(f"unverified dependency tree outside root node_modules: {name}")
         before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
@@ -430,17 +451,10 @@ def capture_project(directory: Path, contract_path: Path, *,
                 data = source.read(before.st_size + 1)
                 if len(data) != before.st_size or identity(os.fstat(fd)) != identity(before):
                     raise ValueError(f"project file changed during capture: {name}")
-            try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError:
-                text = None
-            if text is None or "\x00" in text:
-                files[name] = {"base64": base64.b64encode(data).decode("ascii")}
-            else:
-                files[name] = text
+            files[name] = captured_content(data)
             remaining -= len(data)
         elif stat.S_ISLNK(before.st_mode):
-            if include_installed:
+            if include_installed or include_lock:
                 raise ValueError(f"verified npm capture cannot include a package link: {name}")
             raw = os.readlink(path.name, dir_fd=parent)
             target = posixpath.normpath(posixpath.join(str(path.parent), raw))
@@ -472,6 +486,14 @@ def capture_project(directory: Path, contract_path: Path, *,
     return validate_corpus({"schema_version": SCHEMA, "cases": [case]})
 
 
+def check_locked_inputs(files: dict, checked: dict) -> None:
+    if set(files).intersection(locked.LOCK_NAMES) != {checked["lock"]}:
+        raise ValueError("captured lock differs from the verified installation")
+    for name, key in (("package.json", "manifest_sha256"), (checked["lock"], "lock_sha256")):
+        if name not in files or hashlib.sha256(content_bytes(files[name], name)).hexdigest() != checked[key]:
+            raise ValueError(f"captured {name} differs from the verified installation")
+
+
 def verify_installed_capture(case: dict, directory: Path, cache: Path,
                              cancellation: Cancellation, *, omit_dev: bool = False,
                              omit_optional: bool = False, no_bin_links: bool = False) -> dict:
@@ -486,15 +508,45 @@ def verify_installed_capture(case: dict, directory: Path, cache: Path,
     check_application_search_paths(directory, files)
     checked = locked.install(directory, cache, [], checkpoint, verify_only=True, omit_dev=omit_dev,
                              omit_optional=omit_optional, no_bin_links=no_bin_links)
-    if set(files).intersection(locked.LOCK_NAMES) != {checked["lock"]}:
-        raise ValueError("captured lock differs from the verified installation")
-    for name, key in (("package.json", "manifest_sha256"), (checked["lock"], "lock_sha256")):
-        if name not in files or hashlib.sha256(content_bytes(files[name], name)).hexdigest() != checked[key]:
-            raise ValueError(f"captured {name} differs from the verified installation")
+    check_locked_inputs(files, checked)
     if (case.get("package_links") or case.get("node_modules_sha256") != checked["tree_sha256"]
             or locked.tree_digest(captured_modules(files)) != checked["tree_sha256"]):
         raise ValueError("captured node_modules differs from the verified installation")
     return locked.verification_summary(checked, scope="captured_npm_manifest_lock_and_installed_files")
+
+
+def assemble_cached_project(corpus: dict, directory: Path, cache: Path, source: str,
+                            cancellation: Cancellation, *, omit_dev: bool = False,
+                            omit_optional: bool = False, no_bin_links: bool = False) -> tuple[dict, dict]:
+    """Freeze a single application and its lock-selected packages without an installation."""
+    deadline = time.monotonic() + 120
+
+    def checkpoint() -> None:
+        if cancellation.signum is not None or time.monotonic() >= deadline:
+            raise ValueError("archive assembly cancelled or timed out")
+
+    checkpoint()
+    if len(corpus["cases"]) != 1:
+        raise ValueError("archive assembly requires one captured project")
+    case = corpus["cases"][0]
+    files = case["files"]
+    if "node_modules_sha256" in case or case.get("package_links") or captured_modules(files):
+        raise ValueError("archive assembly cannot overlay captured dependencies")
+    check_application_search_paths(directory, files)
+    remaining = MAX_PROJECT_BYTES - sum(len(content_bytes(data, name)) for name, data in files.items())
+    tree, checked = locked.read_cached_tree(directory, cache, checkpoint, source=source, omit_dev=omit_dev,
+                                            omit_optional=omit_optional, no_bin_links=no_bin_links,
+                                            tree_budget=(MAX_FILES - len(files), remaining))
+    check_locked_inputs(files, checked)
+    staged = dict(files)
+    for path, data in tree.items():
+        checkpoint()
+        staged["node_modules/" + path] = captured_content(data)
+    frozen = {**case, "files": staged, "node_modules_sha256": checked["tree_sha256"]}
+    assembled = validate_corpus({**corpus, "cases": [frozen]})
+    checkpoint()
+    summary = locked.verification_summary(checked, scope="captured_npm_manifest_lock_and_cached_archives")
+    return assembled, {**summary, "archive_source": source}
 
 
 def executable(name: str) -> Path:
@@ -2241,7 +2293,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
         "output_grants_sha256": report.get("output_grants_sha256"),
         "staged_output_dirs_sha256": report.get("staged_output_dirs_sha256"),
     }
-    for field in ("installed_dependencies", "native_receipt_required", "frozen_modules_requested",
+    for field in ("installed_dependencies", "archive_dependencies", "expected_npm_tree_sha256",
+                  "native_receipt_required", "frozen_modules_requested",
                   "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph",
                   "scan_installed", "audit_native_worker", "verify_native_replay", "output_scope_sha256"):
         if field in report:
@@ -2483,6 +2536,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                wall_time_ms: int = 10000, max_output_bytes: int = 1024 * 1024,
                cancellation: Cancellation | None = None,
                installed_project: tuple[Path, Path] | None = None,
+               archive_project: tuple[Path, Path, str] | None = None,
+               expected_npm_tree_sha256: str | None = None,
                omit_dev: bool = False, omit_optional: bool = False, no_bin_links: bool = False,
                expected_corpus_sha256: str | None = None,
                expected_selection_sha256: str | None = None,
@@ -2513,11 +2568,24 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         revision = {"schema_version": "franken-node/source-revision/v1",
                     "franken_node_commit": expected_source[0],
                     "franken_engine_commit": expected_source[1]}
+    cancellation = cancellation or Cancellation()
+    archives = None
+    if archive_project is not None:
+        if installed_project is not None:
+            raise ValueError("choose either an installed tree or an archive source")
+        corpus, archives = assemble_cached_project(corpus, *archive_project, cancellation, omit_dev=omit_dev,
+                                                    omit_optional=omit_optional, no_bin_links=no_bin_links)
     corpus_sha256 = digest(encoded(corpus))
     if expected_corpus_sha256 is not None and not hmac.compare_digest(
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
         raise ValueError("corpus digest does not match --expect-corpus-sha256")
     cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
+    if expected_npm_tree_sha256 is not None:
+        if (len(cases) != 1 or "node_modules_sha256" not in cases[0]
+                or not isinstance(expected_npm_tree_sha256, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", expected_npm_tree_sha256)
+                or not hmac.compare_digest(expected_npm_tree_sha256, cases[0]["node_modules_sha256"])):
+            raise ValueError("--expect-npm-tree-sha256 requires one npm project matching the reviewed tree digest")
     if output_scope_file is not None:
         if grant_outputs or stage_output_dirs or grant_output_roots:
             raise ValueError("--output-scope cannot be combined with individual grants or staged directories")
@@ -2528,14 +2596,9 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         raise ValueError("--scan-installed requires a captured npm installation for every selected case")
     if frozen_module_graph_hash is not None and len(cases) != 1:
         raise ValueError("--frozen-module-graph-hash requires one selected case")
-    cancellation = cancellation or Cancellation()
     installation = None
-    if omit_dev and installed_project is None:
-        raise ValueError("--omit-dev requires --verify-installed-cache")
-    if omit_optional and installed_project is None:
-        raise ValueError("--omit-optional requires --verify-installed-cache")
-    if no_bin_links and installed_project is None:
-        raise ValueError("--no-bin-links requires --verify-installed-cache")
+    if installed_project is None and archive_project is None:
+        locked.check_uncached_options(omit_dev, omit_optional, no_bin_links)
     if installed_project is not None:
         if len(corpus["cases"]) != 1:
             raise ValueError("installed dependency verification requires one captured project")
@@ -2568,9 +2631,10 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     artifacts = artifacts.resolve()
     if any("node_modules_sha256" in case for case in cases):
         check_staging_ancestors(artifacts)
-        if installed_project and any(artifacts.is_relative_to(path.resolve()) for path in installed_project):
+        inputs = installed_project or (archive_project[:2] if archive_project else ())
+        if any(artifacts.is_relative_to(path.resolve()) for path in inputs):
             raise ValueError("choose --artifacts-dir outside the project and offline cache")
-    artifacts.mkdir(mode=0o700 if verify_native_replay else 0o777, parents=True, exist_ok=False)
+    artifacts.mkdir(mode=0o700 if verify_native_replay or archives else 0o777, parents=True, exist_ok=False)
     (artifacts / "corpus.json").write_bytes(encoded(corpus))
     report: dict[str, Any] = {
         "schema_version": MATRIX_REPORT_SCHEMA if policy == "all" else REPORT_SCHEMA,
@@ -2596,6 +2660,11 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     report.update(scope)
     if installation is not None:
         report["installed_dependencies"] = installation
+    if expected_npm_tree_sha256 is not None:
+        report["expected_npm_tree_sha256"] = expected_npm_tree_sha256
+    if archives is not None:
+        report["archive_dependencies"] = archives
+        report["claim_scope"] += "; staged from verified offline archives, local installation not inspected"
     if scan_installed:
         report["scan_installed"] = True
         report["claim_scope"] += "; offline init scan of package metadata without revocation refresh"
@@ -2744,14 +2813,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     inputs.add_argument("--corpus-dir", type=Path, help="all JSON project manifests in this directory")
     inputs.add_argument("--project-dir", type=Path, help="capture selected inputs from this project on disk")
     parser.add_argument("--project-contract", type=Path, help="capture contract with sources, entry and expected observations")
-    parser.add_argument("--verify-installed-cache", type=Path, metavar="DIR",
-                        help="include the full installed npm tree and verify its bytes against this offline cache before execution")
-    parser.add_argument("--omit-dev", action="store_true",
-                        help="verify the complete tree produced by the installer's --omit-dev mode")
-    parser.add_argument("--omit-optional", action="store_true",
-                        help="verify the complete tree produced by the installer's --omit-optional mode")
-    parser.add_argument("--no-bin-links", action="store_true",
-                        help="verify a library-only tree produced by the installer's --no-bin-links mode")
+    locked.add_cache_options(parser)
     parser.add_argument("--scan-installed", action="store_true",
                         help="run offline init --scan for each native policy on captured npm installations")
     parser.add_argument("--bin", default=os.environ.get(
@@ -2760,6 +2822,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--node-current", help="additional Node reference from a newer major release")
     parser.add_argument("--bun", help="optional Bun reference; disagreements make the case inconclusive")
     parser.add_argument("--expect-corpus-sha256", help="require this digest when rerunning a retained corpus")
+    parser.add_argument("--expect-npm-tree-sha256", action="append", metavar="HEX",
+                        help="require one project with the reviewed tree_sha256 from the scanner or installer")
     parser.add_argument("--expect-selection-sha256", help="require exactly these ordered case IDs and contents")
     parser.add_argument("--expect-output-grants-sha256",
                         help="require this digest of requested native permissions, or 'none' for no requests")
@@ -2817,20 +2881,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             scope_file = (Path(path), pin)
         if (args.project_dir is None) != (args.project_contract is None):
             raise ValueError("--project-dir and --project-contract must be supplied together")
-        if args.omit_dev and args.verify_installed_cache is None:
-            raise ValueError("--omit-dev requires --verify-installed-cache")
-        if args.omit_optional and args.verify_installed_cache is None:
-            raise ValueError("--omit-optional requires --verify-installed-cache")
-        if args.no_bin_links and args.verify_installed_cache is None:
-            raise ValueError("--no-bin-links requires --verify-installed-cache")
         installed_project = None
+        archive_project = None
         if args.verify_installed_cache is not None:
             if args.project_dir is None:
                 raise ValueError("--verify-installed-cache requires --project-dir and --project-contract")
             installed_project = (args.project_dir, args.verify_installed_cache)
+        elif cache := locked.archive_option(args):
+            if args.project_dir is None:
+                raise ValueError("archive capture requires --project-dir and --project-contract")
+            archive_project = (args.project_dir, *cache)
+        else:
+            locked.check_uncached_options(args.omit_dev, args.omit_optional, args.no_bin_links)
+        if args.expect_npm_tree_sha256 and len(args.expect_npm_tree_sha256) != 1:
+            raise ValueError("supply --expect-npm-tree-sha256 only once")
         if args.project_dir is not None:
             corpus_value = capture_project(args.project_dir, args.project_contract,
-                                           include_installed=installed_project is not None)
+                                           include_installed=installed_project is not None,
+                                           include_lock=archive_project is not None)
         elif args.corpus_dir is not None:
             corpus_value = load_corpus_directory(args.corpus_dir)
         else:
@@ -2852,7 +2920,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
                 grant_output_roots=args.grant_output_root,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
-                installed_project=installed_project, omit_dev=args.omit_dev,
+                installed_project=installed_project, archive_project=archive_project, omit_dev=args.omit_dev,
+                expected_npm_tree_sha256=args.expect_npm_tree_sha256[0] if args.expect_npm_tree_sha256 else None,
                 omit_optional=args.omit_optional, no_bin_links=args.no_bin_links,
                 expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
                 expected_selection_sha256=args.expect_selection_sha256,

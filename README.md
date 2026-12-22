@@ -4869,6 +4869,54 @@ Replay from `/tmp/answer-comparison/corpus.json` with `--corpus` and supply
 the original report's `corpus_sha256` to `--expect-corpus-sha256` to verify
 the frozen inputs and expectations before the next run.
 
+#### Run a locked npm project directly from cached archives
+
+For a clean checkout, list just the application inputs in the capture
+contract. The scanner and runner can read npm v2 or v3 lockfiles and
+assemble the dependency tree in memory. Both use the
+[offline installer's](#install-locked-application-dependencies-offline)
+archive checks and package restrictions. Choose one cache source.
+
+- `--from-locked-cache DIR` reads the installer's SHA-512 named archives.
+- `--from-npm-cache DIR` reads npm content objects under
+  `DIR/_cacache/content-v2/sha512`. Pass the cache root, usually `$HOME/.npm`.
+
+Both modes ignore the checkout's root `node_modules`. They leave the source
+and cache untouched during assembly. A missing or corrupt object stops the
+comparison. No package manager, registry lookup or lifecycle script is
+involved in assembly. **Only execute applications and packages you trust.**
+The reference runtimes can access files and the network.
+
+First inspect the migration findings and dependency selection without
+executing the guest.
+
+```bash
+trial="$(mktemp -d)"
+python3 scripts/project_scanner.py ./app --from-npm-cache "$HOME/.npm" \
+  --franken-node "$PWD/target/release/franken-node" --json > "$trial/scan.json"
+jq '{summary, archive_dependencies}' "$trial/scan.json"
+```
+
+After review, pin the selected package paths and file bytes for the run.
+This example checks the native source graph and worker evidence.
+
+```bash
+tree="$(jq -er '.archive_dependencies.tree_sha256' "$trial/scan.json")" &&
+python3 scripts/project_compat_runner.py --project-dir ./app --project-contract ./case.json \
+  --from-npm-cache "$HOME/.npm" --expect-npm-tree-sha256 "$tree" --verify-native-graph \
+  --bin ./target/release/franken-node --node node --bun bun --artifacts-dir "$trial/run"
+```
+
+The tree pin also works with an installed capture or a frozen corpus.
+It covers one selected dependency tree. To pin the application source,
+manifest, lockfile and expectations together, use `--expect-corpus-sha256`
+with a previously reviewed corpus. The scanner retains risk findings for
+omitted packages. Use the same `--omit-dev`, `--omit-optional` and
+`--no-bin-links` selections for both commands. The runner's 256-file
+and 1 MiB limits include dependencies. Each runtime receives a fresh copy.
+Archive checks appear under `archive_dependencies` in the scan, run report
+and observations. A later corpus replay makes no fresh archive claim.
+
 #### Compare a verified offline npm installation
 
 For an application prepared with the [offline installer](#install-locked-application-dependencies-offline),
@@ -4891,8 +4939,8 @@ even when the installed bytes match the lock. Check the strict candidate's
 The runner never imports your trust database or refreshes revocations.
 
 Add `--scan-installed` to run `init --scan` offline in each fresh native
-project. This works with `--verify-installed-cache` or a replay containing
-the full captured npm tree. The runner checks the scan's project, profile
+project. This works with either cache source, a verified installation or a
+replay containing the full captured npm tree. The runner checks the scan's project, profile
 and item counts, then requires a native execution receipt. Inspect
 `setup.trust_scan` in each observation for card, lockfile and warning counts.
 The scan covers manifest and lockfile metadata, including development and

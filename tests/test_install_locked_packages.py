@@ -410,6 +410,158 @@ def project_request(tmp_path, entry="main.js", sources=None):
     return path
 
 
+@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("omit_dev,omit_optional", [(False, False), (True, False), (False, True), (True, True)])
+def test_archive_capture_matches_a_separate_installation_byte_for_byte(tmp_path, version, omit_dev, omit_optional):
+    project, cache, archives = v2_fixture(tmp_path) if version == 2 else fixture(tmp_path, development=True)
+    chosen = archives[:(4 if omit_optional else 5)] if omit_dev else archives[:6] if omit_optional else archives
+    flags = (["--omit-dev"] if omit_dev else []) + (["--omit-optional"] if omit_optional else [])
+    request = project_request(tmp_path, "main.mjs")
+    npm = tmp_path / "npm"
+    seed_npm_cache(npm, chosen)
+    # A content object is the only allowed npm input. This index cannot resolve packages.
+    (npm / "_cacache/index-v5").write_bytes(b"not an index")
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    application = runner.capture_project(project, request, include_lock=True)
+    frozen, summary = runner.assemble_cached_project(application, project, npm, "npm", runner.Cancellation(),
+                                                     omit_dev=omit_dev, omit_optional=omit_optional)
+    assert summary["archive_source"] == "npm"
+    assert not (project / "node_modules").exists() and not cache.exists()
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    assert "node_modules_sha256" not in application["cases"][0]
+    installed = invoke(project, cache, chosen, *flags)
+    assert summary["package_count"] == len(installed["packages"])
+    assert summary["tree_sha256"] == installed["tree_sha256"]
+    assert runner.captured_modules(frozen["cases"][0]["files"]) == read_tree(project)
+    assert runner.capture_project(project, request, include_installed=True) == frozen
+    second, info = runner.assemble_cached_project(application, project, cache, "installer", runner.Cancellation(),
+                                                 omit_dev=omit_dev, omit_optional=omit_optional)
+    assert second == frozen and info == {**summary, "archive_source": "installer"}
+
+
+@pytest.mark.parametrize("source", ["installer", "npm"])
+def test_archive_capture_requires_authentic_objects_from_the_selected_cache(tmp_path, source, capsys):
+    project, cache, archives = fixture(tmp_path)
+    request = project_request(tmp_path)
+    cache.mkdir()
+    # Even a complete installation and valid objects of the other format
+    # must not supply a missing or corrupt object.
+    invoke(project, tmp_path / "installed", archives)
+    paths = [cache / (hashlib.sha512(p.read_bytes()).hexdigest() + ".tgz") for p in archives]
+    seed_npm_cache(cache, archives if source == "installer" else archives[1:])
+    for i, path in enumerate(paths):
+        if i or source == "npm":
+            path.write_bytes(archives[i].read_bytes())
+    flag = "--from-locked-cache" if source == "installer" else "--from-npm-cache"
+    dest = tmp_path / "blocked"
+    options = ["--project-dir", str(project), "--project-contract", str(request), flag, str(cache),
+               "--bin", sys.executable, "--artifacts-dir", str(dest)]
+    for code in ("cache_miss", "integrity_mismatch"):
+        assert runner.main(options) == 2
+        assert json.loads(capsys.readouterr().out)["detail"].startswith(code + ":")
+        scan = subprocess.run([sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project),
+                               flag, str(cache), "--json"], capture_output=True, timeout=15, check=False)
+        assert scan.returncode == 2 and json.loads(scan.stdout)["error"].startswith(code + ":")
+        assert not dest.exists()
+        if code == "cache_miss":
+            missing = paths[0] if source == "installer" else npm_object(cache, archives[0])
+            missing.parent.mkdir(parents=True, exist_ok=True)
+            missing.write_bytes(archives[1].read_bytes())
+
+
+@pytest.mark.parametrize("limit", ["MAX_FILES", "MAX_PROJECT_BYTES"])
+def test_archive_capture_charges_dependency_placements_against_remaining_space(tmp_path, monkeypatch, limit):
+    project, cache, archives = v2_fixture(tmp_path)
+    seed_npm_cache(cache, archives)
+    application = runner.capture_project(project, project_request(tmp_path), include_lock=True)
+    installed = invoke(project, tmp_path / "installed", archives)
+    inputs = application["cases"][0]["files"]
+    required = (len(inputs) + installed["file_count"] if limit == "MAX_FILES" else
+                sum(len(value.encode()) for value in inputs.values()) + sum(map(len, read_tree(project).values())))
+    monkeypatch.setattr(runner, limit, required)
+    exact, _ = runner.assemble_cached_project(application, project, cache, "npm", runner.Cancellation())
+    assert runner.captured_modules(exact["cases"][0]["files"]) == read_tree(project)
+    monkeypatch.setattr(runner, limit, required - 1)
+    with pytest.raises(installer.Refusal, match="expanded tree budget"):
+        runner.assemble_cached_project(application, project, cache, "npm", runner.Cancellation())
+
+
+def test_archive_capture_stops_on_ambiguous_stale_or_cancelled_inputs(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    seed_npm_cache(cache, archives)
+    request = project_request(tmp_path)
+    initial = runner.capture_project(project, request, include_lock=True)
+    cancelled = runner.Cancellation()
+    cancelled.request(15)
+    with pytest.raises(ValueError, match="cancelled"):
+        runner.assemble_cached_project(initial, project, cache, "npm", cancelled)
+    with pytest.raises(ValueError, match="without node_modules"):
+        runner.capture_project(project, project_request(tmp_path, sources=["main.js", "node_modules"]), include_lock=True)
+    with pytest.raises(installer.Refusal, match="outside the project"):
+        runner.assemble_cached_project(initial, project, project / "cache", "npm", runner.Cancellation())
+    (project / "src/node_modules").mkdir(parents=True)
+    (project / "src/main.js").write_text("require('leaf');")
+    nested = runner.capture_project(project, project_request(tmp_path, "src/main.js"), include_lock=True)
+    with pytest.raises(ValueError, match="unverified dependency tree"):
+        runner.assemble_cached_project(nested, project, cache, "npm", runner.Cancellation())
+    lock = project / "package-lock.json"
+    lock.write_bytes(lock.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="captured package-lock.json differs"):
+        runner.assemble_cached_project(initial, project, cache, "npm", runner.Cancellation())
+    assert not (project / "node_modules").exists()
+
+
+def test_archive_scanner_keeps_omitted_risks_and_runner_rejects_a_different_selection(tmp_path, capsys):
+    project, cache, archives = v2_fixture(tmp_path)
+    seed_npm_cache(cache, archives)
+    scan = [sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project)]
+    before = json.loads(subprocess.check_output([*scan, "--json"], timeout=15))
+    selected = ["--from-npm-cache", str(cache), "--omit-dev", "--omit-optional"]
+    report = json.loads(subprocess.check_output([*scan, *selected, "--json"], timeout=15))
+    assert report["dependencies"] == before["dependencies"]
+    assert report["summary"] == before["summary"]
+    assert "installed_dependencies" not in report
+    verified = report["archive_dependencies"]
+    assert verified["archive_source"] == "npm"
+    assert verified["omitted_dev_count"] == 2 and verified["omitted_optional_count"] == 1
+    assert verified["package_count"] == 5
+    human = subprocess.check_output([*scan, *selected], text=True, timeout=15)
+    assert "Read npm cache without inspecting the installed tree" in human
+    assert "Omitted 1 optional placement from the archive selection" in human
+    assert verified["tree_sha256"] in human
+    dest = tmp_path / "blocked"
+    args = ["--project-dir", str(project), "--project-contract", str(project_request(tmp_path)),
+            "--bin", sys.executable, "--artifacts-dir", str(dest), "--expect-npm-tree-sha256", verified["tree_sha256"]]
+    for flags in (selected[:-1], [*selected, "--expect-npm-tree-sha256", "0" * 64]):
+        assert runner.main([*args, *flags]) == 2
+        assert "--expect-npm-tree-sha256" in json.loads(capsys.readouterr().out)["detail"]
+        assert not dest.exists()
+    assert not (project / "node_modules").exists()
+
+
+@pytest.mark.parametrize("source", ["installer", "npm"])
+def test_archive_capture_empty_tree_and_artifact_boundaries(tmp_path, source):
+    project = tmp_path / "app"
+    project.mkdir()
+    cache = tmp_path / "absent"
+    (project / "main.js").write_text("console.log('no dependencies');")
+    (project / "package.json").write_text("{}")
+    (project / "npm-shrinkwrap.json").write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+    application = runner.capture_project(project, project_request(tmp_path), include_lock=True)
+    frozen, summary = runner.assemble_cached_project(application, project, cache, source, runner.Cancellation())
+    assert summary["package_count"] == summary["file_count"] == 0
+    assert summary["lock"] == "npm-shrinkwrap.json"
+    assert "node_modules_sha256" in frozen["cases"][0]
+    with pytest.raises(ValueError, match="cannot overlay"):
+        runner.assemble_cached_project(frozen, project, cache, source, runner.Cancellation())
+    for parent in (project, cache):
+        with pytest.raises(ValueError, match="outside the project"):
+            runner.run_corpus(application, Path(sys.executable), runner.executable("node"), parent / "run",
+                              archive_project=(project, cache, source))
+        assert not (parent / "run").exists()
+    assert not cache.exists() and not (project / "node_modules").exists()
+
+
 def command_fixture(base, *, version=3, lock_bin="bin/run.js", manifest_bin="./bin/run.js",
                     extra_manifest=None, additional_files=()):
     """A scoped package imported through an alias, with an unused CLI."""
@@ -553,6 +705,62 @@ def test_no_bin_links_scanner_and_capture_require_fresh_selection_and_complete_b
     refuse(["--verify-installed-cache", str(cache), "--omit-dev"], "unsupported_metadata")
     (project / "node_modules/print-alias/bin/run.js").write_bytes(b"changed")
     refuse(verify, "tree_conflict")
+
+
+@pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for real npm execution")
+@pytest.mark.parametrize("flag,entry", [("--from-npm-cache", "print.cjs"), ("--from-locked-cache", "main.mjs")])
+def test_native_archive_capture_pins_dependencies_and_replays_without_cache(tmp_path, capsys, flag, entry):
+    project, cache, archives = command_fixture(tmp_path, additional_files=[("data.bin", "\0é")])
+    request = project_request(tmp_path, entry)
+    if flag == "--from-npm-cache":
+        seed_npm_cache(cache, archives[:6])
+    else:
+        cache.mkdir()
+        for path in archives[:6]:
+            data = path.read_bytes()
+            (cache / (hashlib.sha512(data).hexdigest() + ".tgz")).write_bytes(data)
+    # A stale checkout dependency must be ignored and preserved, even if a
+    # dependency of the same name is present in the selected archives.
+    stale = project / "node_modules/leaf/index.js"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("throw Error('wrong dependency');\n")
+    before = {p: p.read_bytes() for root in (project, cache) for p in root.rglob("*") if p.is_file()}
+    dest = tmp_path / "captured"
+    binary = runner.executable(os.environ["FRANKEN_NODE_BIN"])
+    scan = json.loads(subprocess.check_output(
+        [sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project), flag, str(cache),
+         "--franken-node", str(binary), "--json", "--omit-dev", "--no-bin-links"], timeout=20))
+    pin = scan["archive_dependencies"]["tree_sha256"]
+    status = runner.main(["--project-dir", str(project), "--project-contract", str(request),
+                          flag, str(cache), "--omit-dev", "--no-bin-links", "--verify-native-replay",
+                          "--expect-npm-tree-sha256", pin, "--bin", str(binary), "--artifacts-dir", str(dest)])
+    checked = json.loads(capsys.readouterr().out)
+    assert status == 0 and checked["verdict"] == "PASS", checked.get("results", checked)
+    assert {p: p.read_bytes() for root in (project, cache) for p in root.rglob("*") if p.is_file()} == before
+    assert not dest.stat().st_mode & 0o077
+    row = json.loads((dest / "observations.jsonl").read_bytes())
+    info = checked["archive_dependencies"]
+    assert row["archive_dependencies"] == info
+    assert row["expected_npm_tree_sha256"] == checked["expected_npm_tree_sha256"] == info["tree_sha256"] == pin
+    assert "installed_dependencies" not in row and "installed_dependencies" not in checked
+    assert info["archive_source"] == ("npm" if flag == "--from-npm-cache" else "installer")
+    assert info["no_bin_links"] and info["omitted_bin_link_count"] == 1
+    assert info["omit_dev"] and info["omitted_dev_count"] == 2
+    assert row["candidate"]["native_replay"]["status"] == "matched"
+    assert str(cache) not in json.dumps(row)
+    frozen = runner.load_corpus(dest / "corpus.json")
+    for role in ("candidate", "reference"):
+        staged = dest / "installed-project" / role / "project"
+        assert read_tree(staged) == runner.captured_modules(frozen["cases"][0]["files"])
+        assert (staged / "node_modules/print-alias/data.bin").read_bytes() == b"\0\xc3\xa9"
+        assert not (staged / "node_modules/.bin").exists()
+        assert not (staged / "node_modules/print-alias/bin/run.js").stat().st_mode & 0o111
+    replay = runner.run_corpus(frozen, binary, runner.executable("node"), tmp_path / "replay",
+                               expected_corpus_sha256=checked["corpus_sha256"], expected_npm_tree_sha256=pin,
+                               verify_native_graph=True)
+    assert replay["verdict"] == "PASS"
+    assert "archive_dependencies" not in replay and "installed_dependencies" not in replay
+    assert "archive_dependencies" not in json.loads((tmp_path / "replay/observations.jsonl").read_bytes())
 
 
 @pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for real npm execution")
@@ -1479,6 +1687,27 @@ def test_verify_only_refuses_unexpected_installed_content(tmp_path, kind):
         (tmp_path / "shared").hardlink_to(entry)
     before = read_tree(project)
     invoke(project, cache, (), "--verify-only", error="tree_conflict")
+    assert read_tree(project) == before
+
+
+@pytest.mark.parametrize("lock_target", ["project", "cache"])
+def test_offline_readers_can_overlap_but_still_exclude_installers(tmp_path, lock_target):
+    project, cache, archives = fixture(tmp_path)
+    original = invoke(project, cache, archives)
+    target = project if lock_target == "project" else cache
+    scanner = [sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project),
+               "--from-locked-cache", str(cache), "--json"]
+    before = read_tree(project)
+    with installer.locked_directory(target, read_only=True):
+        scanned = json.loads(subprocess.check_output(scanner, timeout=15))
+        assert scanned["archive_dependencies"]["tree_sha256"] == original["tree_sha256"]
+        assert invoke(project, cache, (), "--verify-only")["tree_sha256"] == original["tree_sha256"]
+        invoke(project, cache, error="busy")
+    with installer.locked_directory(target):
+        busy = subprocess.run(scanner, capture_output=True, timeout=15, check=False)
+        assert busy.returncode == 2 and "busy" in json.loads(busy.stdout)["error"]
+        invoke(project, cache, (), "--verify-only", error="busy")
+        invoke(project, cache, error="busy")
     assert read_tree(project) == before
 
 

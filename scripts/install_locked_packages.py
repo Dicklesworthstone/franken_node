@@ -526,7 +526,8 @@ def read_npm_archive(root, digest, limit, location):
         raise
 
 
-def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None, no_bin_links=False):
+def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None, no_bin_links=False,
+             tree_budget=None):
     expected = {value["sha512"] for value in locations.values()}
     supplied = {}
     remaining = MAX_INPUT
@@ -544,6 +545,12 @@ def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None
     decoded = {}
     seen = set()
     expanded = installed = MAX_TREE
+    file_limit = MAX_FILES
+    if tree_budget is not None:
+        # A consumer such as the project runner may have less room than
+        # the installer. Stop at the first package that exceeds its budget.
+        file_limit = min(file_limit, tree_budget[0])
+        installed = min(installed, tree_budget[1])
     path_budget = MAX_PATH_BYTES
     for path, target in locations.items():
         checkpoint()
@@ -558,7 +565,8 @@ def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None
                     raw = read_file(cached, limit)
                 elif npm_cache is not None:
                     raw = read_npm_archive(npm_cache, digest, limit, path)
-                    supplied[digest] = (raw, "npm_cache")
+                    if cache is not None:
+                        supplied[digest] = (raw, "npm_cache")
                 else:
                     raise Refusal("cache_miss", f"missing {digest}.tgz for {path}")
                 remaining -= len(raw)
@@ -588,7 +596,7 @@ def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None
             full = path.removeprefix("node_modules/") + "/" + name
             installed -= len(data)
             path_budget -= len(full.encode())
-            require(installed >= 0 and path_budget >= 0 and len(tree) < MAX_FILES and full.count("/") < MAX_DEPTH
+            require(installed >= 0 and path_budget >= 0 and len(tree) < file_limit and full.count("/") < MAX_DEPTH
                     and len(full.encode()) <= 3072, "limit", "expanded tree budget exceeded")
             require(full.casefold() not in seen, "invalid_layout", f"duplicate path {full}")
             seen.add(full.casefold())
@@ -651,13 +659,14 @@ def verify_tree(root, tree, directories, checkpoint, *, require_nonexecutable=Fa
 
 
 @contextmanager
-def locked_directory(path):
+def locked_directory(path, *, read_only=False):
     import fcntl
     with open_directory(path) as fd:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if read_only else fcntl.LOCK_EX
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise Refusal("busy", f"another installation owns {path.name}") from exc
+            raise Refusal("busy", f"conflicting package operation on {path.name}") from exc
         yield fd
 
 
@@ -709,22 +718,22 @@ def tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links):
 
 
 def read_cached_tree(project, cache, checkpoint, *, source, omit_dev=False, omit_optional=False,
-                     no_bin_links=False):
+                     no_bin_links=False, tree_budget=None):
     """Resolve exactly one offline archive source without touching the installed tree or importing objects."""
     project, cache = project_and_cache(project, cache)
     require(source in ("installer", "npm"), "invalid_option", "unknown archive source")
     checkpoint()
-    with locked_directory(project):
+    with locked_directory(project, read_only=True):
         inputs = capture(project)
         locations, lock, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev, omit_optional=omit_optional,
                                                no_bin_links=no_bin_links)
         require(not locations or cache.is_dir(), "cache_miss", "offline cache directory missing")
         # npm content objects are read through no-follow descriptors. Do not
         # lock npm's directory or consult a neighboring installer cache.
-        with locked_directory(cache) if locations and source == "installer" else nullcontext():
+        with locked_directory(cache, read_only=True) if locations and source == "installer" else nullcontext():
             tree, _, _ = assemble(locations, lock["packages"], cache if source == "installer" else None,
                                   (), checkpoint, npm_cache=cache if source == "npm" else None,
-                                  no_bin_links=no_bin_links)
+                                  no_bin_links=no_bin_links, tree_budget=tree_budget)
         checkpoint()
         require(capture(project) == inputs, "input_changed", "project changed during cache assembly")
         return tree, tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links)
@@ -742,7 +751,7 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
         for root in (project, cache):
             require(not root.is_relative_to(npm_cache) and not npm_cache.is_relative_to(root),
                     "invalid_layout", "keep the npm cache separate from the project and installer cache")
-    with locked_directory(project):
+    with locked_directory(project, read_only=verify_only):
         inputs = capture(project)
         locations, lock, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev, omit_optional=omit_optional,
                                                no_bin_links=no_bin_links)
@@ -750,7 +759,7 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
             cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         require(not locations or cache.is_dir(), "cache_miss", "offline cache directory missing")
         # A dependency-free lock needs no cache, even on a read-only verification.
-        with locked_directory(cache) if locations else nullcontext():
+        with locked_directory(cache, read_only=verify_only) if locations else nullcontext():
             tree, directories, supplied = assemble(locations, lock["packages"], cache, archives, checkpoint,
                                                    npm_cache=npm_cache, no_bin_links=no_bin_links)
             destination = project / "node_modules"
@@ -758,7 +767,7 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
             require(present or not verify_only, "missing_tree", "node_modules is absent")
             if present:
                 verify_tree(destination, tree, directories, checkpoint, require_nonexecutable=no_bin_links)
-            imported, npm_imported = store_archives(cache, supplied, checkpoint)
+            imported, npm_imported = (0, 0) if verify_only else store_archives(cache, supplied, checkpoint)
             report = tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links)
             report.update(cache_imports=imported, npm_cache_imports=npm_imported,
                           outcome="verified_existing" if present else "installed")
@@ -794,6 +803,39 @@ def verification_summary(report, *, scope):
     if report.get("no_bin_links"):
         summary.update(no_bin_links=True, omitted_bin_link_count=report["omitted_bin_link_count"])
     return summary
+
+
+def add_cache_options(parser):
+    """Keep offline source selection identical in the scanner and project runner."""
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument("--verify-installed-cache", type=Path, metavar="DIR",
+                       help="verify the complete installed npm tree against the installer archive cache")
+    cache.add_argument("--from-locked-cache", type=Path, metavar="DIR",
+                       help="read locked packages from the installer archive cache, ignoring local node_modules")
+    cache.add_argument("--from-npm-cache", type=Path, metavar="DIR",
+                       help="read locked packages from npm's content-v2 cache, ignoring local node_modules")
+    parser.add_argument("--omit-dev", action="store_true",
+                        help="use the installer's production dependency selection")
+    parser.add_argument("--omit-optional", action="store_true",
+                        help="omit optional-only dependencies with the installer's selection rules")
+    parser.add_argument("--no-bin-links", action="store_true",
+                        help="use the installer's library-only mode without command links")
+
+
+def archive_option(args):
+    if args.from_locked_cache is not None:
+        return args.from_locked_cache, "installer"
+    if args.from_npm_cache is not None:
+        return args.from_npm_cache, "npm"
+    return None
+
+
+def check_uncached_options(omit_dev, omit_optional, no_bin_links):
+    for enabled, flag in ((omit_dev, "--omit-dev"), (omit_optional, "--omit-optional"),
+                          (no_bin_links, "--no-bin-links")):
+        if enabled:
+            raise inventory.InventoryError(
+                f"{flag} requires --verify-installed-cache, --from-locked-cache or --from-npm-cache")
 
 
 def main():
