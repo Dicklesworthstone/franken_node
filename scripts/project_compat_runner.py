@@ -100,6 +100,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
+from urllib.parse import quote
 
 try:
     from scripts import install_locked_packages as locked
@@ -1479,6 +1480,7 @@ import {createRequire, isBuiltin} from 'node:module';
 import {isAbsolute, relative, resolve, sep} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 const parent = pathToFileURL(resolve('probe/parent.mjs')).href;
+const workspace = pathToFileURL(process.cwd() + sep).href;
 if (import.meta.resolve('./child.mjs', parent) !== new URL('./child.mjs', parent).href)
     throw new Error('Node ignored the importer URL');
 const requests = JSON.parse(readFileSync(0, 'utf8'));
@@ -1487,6 +1489,19 @@ const answers = requests.map(([mode, importer, name]) => {
         const from = resolve(importer);
         const target = mode === 'require' ? createRequire(from).resolve(name)
                                           : import.meta.resolve(name, pathToFileURL(from).href);
+        if (mode === 'import_meta_resolve') {
+            // A URL answer need not name a loadable file. Preserve trailing
+            // slashes and even empty query or fragment delimiters.
+            if (target.startsWith('node:')) return ['absolute_url', target];
+            if (!target.startsWith('file:')) return ['unsupported'];
+            // Decoding would equate observably different answers such as
+            // missing-%61.js and missing-a.js. Strip only the staging root.
+            if (!target.startsWith(workspace)) return ['outside'];
+            const href = target.slice(workspace.length);
+            const suffix = href.search(/[?#]/);
+            return ['file_url', suffix < 0 ? href : href.slice(0, suffix),
+                    suffix < 0 ? '' : href.slice(suffix)];
+        }
         if (isBuiltin(target)) return ['builtin', target.replace(/^node:/, '')];
         let file = target;
         if (mode === 'import') {
@@ -1507,17 +1522,52 @@ console.log(JSON.stringify(answers));
 """
 
 
+def native_resolution_url(edge: dict, root: PurePosixPath) -> list[str] | None:
+    """Translate a URL answer without interpreting it as an imported module."""
+    if edge["target"] is not None:
+        return None
+    result = edge.get("resolved_url")
+    if edge["state"] == "unresolved" and result is None and native_terminal_request(edge):
+        return ["error", edge["error"]["code"]]
+    if edge["state"] != "resolved" or edge["error"] is not None or not isinstance(result, dict):
+        return None
+    if result.get("kind") == "absolute" and set(result) == {"kind", "url"}:
+        url = result["url"]
+        return ["absolute_url", url] if isinstance(url, str) and url.startswith("node:") else None
+    if result.get("kind") != "file" or set(result) != {"kind", "id"}:
+        return None
+    target = result["id"]
+    if not isinstance(target, dict) or set(target) != {"path", "url_suffix"}:
+        return None
+    path, suffix = target["path"], target["url_suffix"]
+    if (not isinstance(path, str) or not isinstance(suffix, str)
+            or (suffix and not suffix.startswith(("?", "#")))):
+        return None
+    if path.startswith("/") or len(path.encode()) > 1024:
+        return None
+    if path:
+        # Check the components but retain empty URL segments verbatim.
+        relative_path("/".join(part for part in path.split("/") if part))
+    prefix = "" if root == PurePosixPath(".") else str(root) + "/"
+    # module_engine_resolver builds a file URL from decoded segments with
+    # url 2.5.8, then appends the already serialized query and fragment.
+    return ["file_url", quote(prefix + path, safe="/!$&'()*+,;=@[]^|"), suffix]
+
+
 def node_lookup(edge: dict, root: PurePosixPath, files: dict) -> tuple[list[str], list[str]] | None:
     """Translate a literal file lookup without guessing at alternate resolution bases."""
     # Additional fields may describe a transformed request, a different
     # search base, or URL metadata. None can be treated as a plain lookup.
-    if edge.keys() - {"importer", "site", "kind", "deferred_or_conditional", "specifier", "conditions",
-                      "state", "target", "error", "mappings"}:
+    extra = edge.keys() - {"importer", "site", "kind", "deferred_or_conditional", "specifier", "conditions",
+                           "state", "target", "error", "mappings"}
+    if extra and (edge["kind"] != "import_meta_resolve" or extra != {"resolved_url"}):
         return None
     if edge["kind"] in ("require", "require_resolve"):
         mode = "require"
     elif edge["kind"] in ("static_import", "reexport", "dynamic_import"):
         mode = "import"
+    elif edge["kind"] == "import_meta_resolve":
+        mode = "import_meta_resolve"
     else:
         return None
     name = edge["specifier"]
@@ -1530,6 +1580,9 @@ def node_lookup(edge: dict, root: PurePosixPath, files: dict) -> tuple[list[str]
         if relative == ".." or relative.startswith("../"):
             return None
     request = [mode, importer, name]
+    if mode == "import_meta_resolve":
+        answer = native_resolution_url(edge, root)
+        return (request, answer) if answer else None
     if edge["state"] == "runtime_required":
         return request, ["builtin", name.removeprefix("node:")]
     if edge["state"] == "unresolved":
@@ -1559,6 +1612,7 @@ def compare_node_resolution(graph: dict, case: dict, references: dict[str, Path]
         return {"status": "request_limit"}
     checks = {}
     summary = {"status": "incomplete", "requests_sha256": digest(data), "edges": len(requests),
+               "url_requests": sum(mode == "import_meta_resolve" for mode, _, _ in requests),
                "expected_sha256": digest(encoded(expected)), "references": checks}
     roles = ["reference", "node_current"] if "node_current" in references else ["reference"]
     for role in roles:

@@ -920,6 +920,80 @@ def test_native_node_resolution_distinguishes_equal_output_routes_and_bounds_obs
     assert not limited["references"]["reference"]["observation"]["output_complete"]
 
 
+def test_native_node_resolution_checks_urls_without_loading_targets(tmp_path, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    (project / "main.js").write_text('throw new Error("resolved file was evaluated");')
+    (project / "main.mjs").write_text(
+        'import.meta.resolve("./main.js");\n'
+        'import.meta.resolve("@fixture/dual");\n'
+        'import.meta.resolve("fs");\n'
+        'import.meta.resolve("node:path");\n'
+        'import.meta.resolve("./missing%20file.js?rev=1#view");\n'
+        'import.meta.resolve("./node_modules/");\n'
+        'if (false) import.meta.resolve("uninstalled-package");\n'
+        'import.meta.resolve("./assets//missing.css?rev=2#");\n'
+        'import.meta.resolve("./");\n'
+        'import.meta.resolve("./missing%3Fpart%23one");\n'
+        'console.log("import");\n')
+    request = project_request(tmp_path, "main.mjs", ["main.mjs", "main.js"])
+    inputs = runner.capture_project(project, request, include_installed=True)
+    case, = inputs["cases"]
+    node = runner.executable("node")
+    dest = tmp_path / "comparison"
+    report = runner.run_corpus(inputs, native_scanner_binary, node, dest, verify_native_replay=True,
+                               verify_node_resolution=True)
+    row, = report["results"]
+    assert report["verdict"] == "PASS", row
+    assert row["candidate"]["native_replay"]["status"] == "matched"
+    review = row["module_graph_review"]
+    assert review["modules"] == 1
+    assert review["node_resolution"]["url_requests"] == 10
+    assert review["node_resolution"]["references"]["reference"]["matched"] == 10
+    graph_dir = dest / case["id"] / "graph-review"
+    assert runner.read_manifest(graph_dir / "reference-resolution/execution/stdout.log") == [
+        ["file_url", "main.js", ""], ["file_url", "node_modules/@fixture/dual/main.mjs", ""],
+        ["absolute_url", "node:fs"], ["absolute_url", "node:path"],
+        ["file_url", "missing%20file.js", "?rev=1#view"], ["file_url", "node_modules/", ""],
+        ["error", "ERR_MODULE_NOT_FOUND"], ["file_url", "assets//missing.css", "?rev=2#"],
+        ["file_url", "", ""], ["file_url", "missing%3Fpart%23one", ""]]
+    graph = runner.read_manifest(graph_dir / "replay/execution/stdout.log")
+    # The module bytes and expected guest output are unchanged. Compare the
+    # actual Node answers again with a different suffix and directory spelling.
+    graph["edges"][4]["resolved_url"]["id"]["url_suffix"] = "?rev=2#view"
+    graph["edges"][5]["resolved_url"]["id"]["path"] = "node_modules"
+    stale = runner.compare_node_resolution(graph, case, {"reference": node}, tmp_path / "stale",
+                                            {"cancellation": runner.Cancellation(), "wall_time_ms": 10000}, ())
+    check = stale["references"]["reference"]
+    assert stale["status"] == "mismatch" and check["first_mismatch"] == 4 and check["matched"] == 8
+    edge = graph["edges"][0]
+    for fields in ({"target": edge["resolved_url"]["id"]}, {"kind": "static_import"},
+                   {"resolved_url": None}, {"resolution_base": "other.mjs"},
+                   {"resolved_url": {"kind": "absolute", "url": "https://example.invalid/"}}):
+        assert runner.node_lookup({**edge, **fields}, Path("."), case["files"]) is None
+
+
+def test_native_node_resolution_preserves_observable_url_escapes_before_any_guest(tmp_path, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    (project / "main.mjs").write_text(
+        'console.log(import.meta.resolve("./no-%61.js").endsWith("/no-%61.js"));\n')
+    inputs = runner.capture_project(project, project_request(tmp_path, "main.mjs"), include_installed=True)
+    case, = inputs["cases"]
+    case["expected"]["stdout"] = "true\n"
+    dest = tmp_path / "comparison"
+    report = runner.run_corpus(inputs, native_scanner_binary, runner.executable("node"), dest,
+                               verify_node_resolution=True)
+    row, = report["results"]
+    folder = dest / case["id"]
+    assert row["verdict"] == "ERROR" and row["module_graph_review"]["status"] == "node_resolution_mismatch"
+    graph = runner.read_manifest(folder / "graph-review/replay/execution/stdout.log")
+    assert graph["edges"][0]["resolved_url"]["id"]["path"] == "no-a.js"
+    assert runner.read_manifest(folder / "graph-review/reference-resolution/execution/stdout.log") == [
+        ["file_url", "no-%61.js", ""]]
+    assert not (folder / "reference").exists() and not (folder / "candidate").exists()
+
+
 def test_node_resolution_rejects_empty_unsupported_or_unbound_graphs_before_any_guest(
         tmp_path, native_scanner_binary):
     project, cache, archives = fixture(tmp_path)
@@ -930,7 +1004,7 @@ def test_node_resolution_rejects_empty_unsupported_or_unbound_graphs_before_any_
         runner.run_corpus(runner.capture_project(project, request), native_scanner_binary, node, tmp_path / "plain",
                           verify_node_resolution=True)
     for kind, source in [("no_edges", 'console.log("import");'),
-                         ("unsupported_edge", 'import.meta.resolve("./main.js"); console.log("import");')]:
+                         ("unsupported_edge", 'import.meta.resolve("data:text/plain,hello"); console.log("import");')]:
         (project / "main.mjs").write_text(source)
         corpus = runner.capture_project(project, request, include_installed=True)
         dest = tmp_path / kind

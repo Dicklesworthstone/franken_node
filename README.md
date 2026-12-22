@@ -4914,15 +4914,23 @@ conditions and global search paths disabled. Node must support
 Bun still compares application behavior only.
 
 The check covers reported literal file requests, builtins and supported
-lookup errors. It cannot discover omitted edges or tell whether execution
-takes a conditional branch. An empty graph, an unsupported request such
-as a custom search path or URL metadata lookup, an incomplete probe or
-a mismatch stops that case before its guests run. Use the flag at
-comparison time, including with `--prepared-project`. Preparation itself
-never starts Node.
+lookup errors. For literal `import.meta.resolve()` requests the runner
+compares the URL result separately. It removes the staging directory and
+checks the serialized file URL, including percent escapes, repeated or
+trailing slashes, query strings and fragments. It compares `node:` URLs
+exactly. A URL may point to a directory or missing file.
+Resolving it never loads that target or proves that it can be imported.
+Ordinary imports still require a matching file or supported resolution error.
+
+The check cannot discover omitted edges or tell whether execution takes a
+conditional branch. An empty graph, an unsupported request such as a custom
+search path or external URL, an incomplete probe or a mismatch stops that
+case before its guests run. Use the flag at comparison time, including with
+`--prepared-project`. Preparation itself never starts Node.
 
 See `module_graph_review.node_resolution` in the report or
-`observations.jsonl`. A reference's `first_mismatch` is a zero-based index
+`observations.jsonl`. Its `url_requests` count is included in `edges`.
+A reference's `first_mismatch` is a zero-based index
 into the native graph's `edges` and the corresponding answer array in
 `<case>/graph-review/reference-resolution/execution/stdout.log`. The
 optional second Node uses `node_current-resolution`.
