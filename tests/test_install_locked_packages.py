@@ -796,7 +796,7 @@ def test_no_bin_links_cancellation_and_retry_do_not_publish_partial_commands(tmp
     project, cache, archives = command_fixture(tmp_path)
 
     def interrupt():
-        if next(cache.glob(".franken-install-*/print-alias/bin/run.js"), None):
+        if next(project.glob(".franken-install-*/print-alias/bin/run.js"), None):
             raise installer.Refusal("cancelled", "interrupt after writing command")
 
     with pytest.raises(installer.Refusal, match="interrupt after writing command"):
@@ -1376,7 +1376,7 @@ def test_omit_dev_refuses_to_prune_a_full_tree_and_preserves_a_cancelled_retry(t
         (app / name).write_bytes((project / name).read_bytes())
 
     def interrupt():
-        if any(cache.glob(".franken-install-*/**/package.json")):
+        if any(app.glob(".franken-install-*/**/package.json")):
             raise installer.Refusal("cancelled", "interrupted during staging")
 
     with pytest.raises(installer.Refusal, match="during staging"):
@@ -2213,13 +2213,45 @@ def test_integrity_alone_cannot_admit_an_unsupported_archive(tmp_path, mutation,
     assert not list(cache.iterdir())
 
 
+def test_complete_cache_stays_read_only_until_project_local_publication(tmp_path):
+    source, cache, archives = fixture(tmp_path)
+    original = invoke(source, cache, archives)
+    before = {path.name: path.read_bytes() for path in cache.iterdir()}
+    app = tmp_path / "deploy"
+    app.mkdir()
+    for name in ("package.json", "package-lock.json"):
+        shutil.copyfile(source / name, app / name)
+    target = app / "node_modules"
+    staged = set()
+
+    def inspect_stage():
+        assert not target.exists()
+        assert {path.name for path in cache.iterdir()} == set(before)
+        for stage in app.glob(".franken-install-*"):
+            assert stage.is_dir() and not stage.stat().st_mode & 0o077
+            staged.add(stage.stat().st_ino)
+
+    mode = cache.stat().st_mode & 0o777
+    cache.chmod(0o555)
+    try:
+        installed = installer.install(app, cache, (), inspect_stage)
+        assert installed["outcome"] == "installed" and installed["cache_imports"] == 0
+        assert staged == {target.stat().st_ino} and not list(app.glob(".franken-install-*"))
+        assert installed["tree_sha256"] == original["tree_sha256"]
+        assert read_tree(app) == read_tree(source)
+        assert invoke(app, cache, (), "--verify-only")["outcome"] == "verified_existing"
+        assert {path.name: path.read_bytes() for path in cache.iterdir()} == before
+    finally:
+        cache.chmod(mode)
+
+
 def test_cancellation_between_files_and_retry_from_cache(tmp_path):
     project, cache, archives = fixture(tmp_path)
     invoke(project, cache, archives, "--timeout", "0", error="deadline")
     assert not cache.exists()
 
     def cancel_after_first_write():
-        if any(cache.glob(".franken-install-*/**/package.json")):
+        if any(project.glob(".franken-install-*/**/package.json")):
             raise installer.Refusal("cancelled", "cancel during staging")
 
     with pytest.raises(installer.Refusal, match="cancel during staging"):
@@ -2285,7 +2317,7 @@ def test_writer_contention_and_input_change_before_rename(tmp_path):
 
     def change_during_staging():
         nonlocal modified
-        if not modified and any(cache.glob(".franken-install-*/**/package.json")):
+        if not modified and any(project.glob(".franken-install-*/**/package.json")):
             assert not (project / "node_modules").exists()
             modified = True
             with (project / "package.json").open("a") as out:

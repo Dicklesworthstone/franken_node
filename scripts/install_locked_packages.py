@@ -782,8 +782,9 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
                           outcome="verified_existing" if present else "installed")
             if not present:
                 checkpoint()
-                stage_parent = cache if locations and cache.stat().st_dev == project.stat().st_dev else project
-                stage = Path(tempfile.mkdtemp(prefix=".franken-install-", dir=stage_parent))
+                # Stage beside node_modules. A complete cache can be read-only,
+                # and equal device IDs do not imply rename across bind mounts.
+                stage = Path(tempfile.mkdtemp(prefix=".franken-install-", dir=project))
                 for directory in sorted(directories):
                     checkpoint()
                     (stage / directory).mkdir(mode=0o700)

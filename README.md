@@ -7079,6 +7079,10 @@ store, using the lock digests. It ignores the npm index. A missing object
 fails the install unless you supply that archive explicitly. Corrupt
 installer cache entries fail even when npm has a valid copy.
 
+An installer cache containing every selected archive can be mounted
+read-only. Importing missing objects still needs a writable installer
+cache. The project directory must be writable for a new installation.
+
 You can also supply individual archives, alone or with `--npm-cache`.
 
 ```bash
@@ -7197,8 +7201,10 @@ per installed placement, including multiple names for one file.
   include 2,000 placements, 50,000 files, 16 MiB per compressed archive,
   64 MiB per expanded archive and 256 MiB for the installed file contents.
 - Use an operator-controlled workspace and cache. Cooperating writers take
-  advisory locks. The installer verifies the staged files, rechecks the
-  manifest and lock, then publishes by one directory rename. It verifies
+  advisory locks. The installer stages in a private `.franken-install-*`
+  directory beside the destination, even when the cache is on another
+  mount. It verifies the staged files, rechecks the manifest and lock,
+  then publishes by one directory rename. It verifies
   an existing tree in place and refuses any mismatch. To change versions,
   install into a fresh application directory. Interruptions before publication
   can leave private staging directories and verified cache objects. A retry
