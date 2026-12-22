@@ -75,6 +75,52 @@ class OfflinePackageProbeTests(unittest.TestCase):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_worker_timing_preserves_the_control_race_and_rejects_bad_ordering(self):
+        worker = {"supervisor_pid": 101, "worker_pid": 102, "control_observed_ms": 8,
+                  "deadline_observed_ms": None, "reaped_before_control": False,
+                  "cancel_sent_ms": 10, "forced_cleanup_requested_ms": 16,
+                  "reaped_ms": 18, "outcome_observed_ms": 20}
+        view = {"worker_lifecycle": worker, "outcome_kind": "interrupted", "cancel_to_reap_ms": 8,
+                "process_observation": "worker_reaped"}
+        timing = runner.worker_timing(view, 101)
+        self.assertEqual(timing["cancel_to_reap_ms"], 8)
+        self.assertNotIn("worker_pid", timing)
+        self.assertNotIn("supervisor_pid", timing)
+        self.assertIsNone(runner.worker_timing(view, 102))
+        # Exercise only the redaction of a failed command. No diagnostic
+        # can turn the failed audit into a completed worker observation.
+        journal = {"session_nonce": "session", "indeterminate_provider_calls": 1,
+                   "admitted_provider_calls": 2, "returned_provider_calls": 1}
+        failed = dict(view, schema_version="franken-node/runtime-worker-audit-cli/v1",
+                      command="runtime.supervision-audit", source="authenticated_native_session",
+                      ok=False, session_nonce="session", external_outcomes="not_established",
+                      incomplete_reasons=["terminal_effects_unproven", "outstanding_provider_calls"],
+                      provider_journal=journal, detail="private operator detail")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.json"
+            path.write_bytes(runner.encoded(failed))
+            summary = runner.incomplete_worker_observation(path, "supervision-audit", "session", 101)
+            self.assertEqual(summary, dict(timing, external_outcomes="not_established", indeterminate_provider_calls=1))
+            self.assertEqual(runner.incomplete_worker_observation(path, "supervision-audit", "other", 101), {})
+            journal["returned_provider_calls"] = 2
+            path.write_bytes(runner.encoded(failed))
+            summary = runner.incomplete_worker_observation(path, "supervision-audit", "session", 101)
+            self.assertNotIn("indeterminate_provider_calls", summary)
+        for field, value in (("deadline_observed_ms", 9), ("reaped_before_control", True),
+                             ("cancel_sent_ms", 7), ("forced_cleanup_requested_ms", 19),
+                             ("forced_cleanup_requested_ms", 9), ("reaped_ms", None),
+                             ("outcome_observed_ms", 17), ("outcome_observed_ms", 2**32 - 1)):
+            with self.subTest(field=field, value=value), patch.dict(worker, {field: value}):
+                self.assertIsNone(runner.worker_timing(view, 101))
+        view["outcome_kind"] = "control_stopped"
+        self.assertIsNone(runner.worker_timing(view, 101))
+        worker["forced_cleanup_requested_ms"] = None
+        self.assertEqual(runner.worker_timing(view, 101)["reaped_ms"], 18)
+        worker.update(reaped_before_control=True, cancel_sent_ms=None, control_observed_ms=18)
+        self.assertIsNone(runner.worker_timing(view, 101))
+        view["cancel_to_reap_ms"] = None
+        self.assertIsNone(runner.worker_timing(view, 101)["cancel_sent_ms"])
+
     def test_bun_consumes_only_an_immediate_separator_after_the_entry(self):
         value = case()
         value["conditions"] = ["development"]
@@ -708,21 +754,72 @@ else:
             path = base / "worker-audit" / name / "stdout.log"
             observations[name] = runner.read_manifest(path)
             self.assertEqual(summary["stdout_sha256"], runner.digest(path.read_bytes()))
-        session, = observations.pop("inventory")["records"]
+        inventory = observations.pop("inventory")
+        session, = inventory["records"]
+        discovery = observations.pop("incident-sessions")
+        retained, = discovery["records"]
         admission, outcome = session["admission"], session["outcome"]
+        self.assertEqual(audit["retained_session_status"], "matched")
+        self.assertEqual((retained["admission"], retained["outcome"]), (admission, outcome))
+        self.assertFalse(retained["outcome_recovered_from_receipt"])
+        self.assertEqual(retained["status"], "terminal_observation")
+        self.assertEqual(audit["external_outcomes"], "not_established")
+        self.assertLessEqual(audit["reaped_ms"], audit["outcome_observed_ms"])
+        self.assertIsNone(audit["cancel_to_reap_ms"])
         self.assertEqual(audit["session_sha256"], runner.digest(admission["session_nonce"].encode()))
-        self.assertNotIn(admission["session_nonce"], json.dumps(row))
+        for private in (admission["session_nonce"], admission["product_root_key_id"],
+                        retained["outcome_receipt_path"], str(self.root)):
+            self.assertNotIn(private, json.dumps(row))
         self.assertEqual(set(observations), {"supervision-audit", "region-quiescence-audit"})
         for view in observations.values():
             self.assertEqual(view["session_nonce"], admission["session_nonce"])
             self.assertEqual(view["worker_lifecycle"]["supervisor_pid"], pid)
+            self.assertEqual(view["worker_lifecycle"]["reaped_ms"], audit["reaped_ms"])
+            self.assertEqual(view["worker_lifecycle"]["outcome_observed_ms"], audit["outcome_observed_ms"])
             self.assertEqual(view["provider_journal"]["returned_provider_calls"], audit["returned_provider_calls"])
+            self.assertEqual(view["provider_journal"]["head_record_sha256"],
+                             retained["durable_journal"]["head_record_sha256"])
             self.assertFalse(view["quiescence_certified"])
             self.assertEqual(view["external_outcomes"], "not_established")
         self.assertFalse(runner.worker_views_match(observations, admission, outcome, pid + 1))
+        for field, value in (("effect_count", outcome["effects"]["effect_count"] + 7),
+                             ("failed_count", False), ("allowed_count", -1),
+                             ("ledger_sha256", "unavailable"), ("chain_head_hash", "")):
+            with self.subTest(field=field), patch.dict(outcome["effects"], {field: value}), \
+                    patch.dict(retained["outcome"]["effects"], {field: value}):
+                self.assertEqual(runner.retained_worker_status(inventory, discovery), "mismatch")
+                self.assertFalse(runner.worker_views_match(observations, admission, outcome, pid))
+        for doc, key, value, status in (
+                (inventory, "total_stored_sessions", 2, "mismatch"),
+                (inventory, "terminal_sessions", True, "invalid"),
+                (inventory, "untracked_identity_captures", ["unaccounted"], "incomplete"),
+                (discovery, "source_errors", ["missing_outcome"], "incomplete"),
+                (discovery, "records", [], "mismatch"),
+                (discovery, "records", [retained, retained], "mismatch"),
+                (discovery, "session_filter", admission["session_nonce"], "mismatch"),
+                (discovery, "quiescence_certified", True, "mismatch"),
+                (retained, "outcome_recovered_from_receipt", True, "recovered"),
+                (retained, "outcome", None, "mismatch"),
+                (retained, "durable_journal", None, "incomplete"),
+                (retained["admission"], "security_epoch", False, "mismatch")):
+            with self.subTest(field=key), patch.dict(doc, {key: value}):
+                self.assertEqual(runner.retained_worker_status(inventory, discovery), status)
         for key, value in (("session_nonce", "unrelated"), ("source", "synthetic_self_test_fixture"),
+                           ("cancel_to_reap_ms", 0), ("restart_window", 10),
                            ("historical_completeness", True), ("incomplete_reasons", ["missing_signed_outcome"])):
             with self.subTest(field=key), patch.dict(observations["region-quiescence-audit"], {key: value}):
+                self.assertFalse(runner.worker_views_match(observations, admission, outcome, pid))
+        # A common producer can return identical but inconsistent views.
+        for field, key, value in (("worker_lifecycle", "reaped_ms", None),
+                                  ("worker_lifecycle", "deadline_observed_ms", 1),
+                                  ("worker_lifecycle", "cancel_sent_ms", 0),
+                                  ("worker_lifecycle", "reaped_before_control", True),
+                                  ("provider_journal", "record_count", 1),
+                                  ("provider_journal", "event_count", 0),
+                                  ("provider_journal", "replay_certified", True),
+                                  ("provider_journal", "trailing_partial_record", True)):
+            with self.subTest(field=key), patch.dict(observations["supervision-audit"][field], {key: value}), \
+                    patch.dict(observations["region-quiescence-audit"][field], {key: value}):
                 self.assertFalse(runner.worker_views_match(observations, admission, outcome, pid))
         for view in observations.values():
             view["provider_journal"]["indeterminate_provider_calls"] = 1
@@ -744,6 +841,51 @@ else:
         self.assertEqual((audit["status"], audit["outcome_kind"]), ("matched", "execution_failed"))
         self.assertIn("native_execution_failure", row["candidate"]["differences"])
         self.assertNotIn("worker_audit", row["candidate"]["differences"])
+        self.assertEqual(audit["retained_session_status"], "matched")
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real worker audits")
+    def test_native_worker_audit_rejects_mixed_retained_history_after_matching_execution(self):
+        binary = runner.executable(NATIVE_BIN)
+        first = self.root / "first"
+        report = runner.run_corpus(corpus(), binary, self.node, first, audit_native_worker=True)
+        self.assertEqual(report["verdict"], "PASS", report["results"])
+        read = runner.read_manifest
+        previous = read(first / "answer/candidate/worker-audit/incident-sessions/stdout.log")["records"][0]
+
+        def altered_discovery(path):
+            doc = read(path)
+            if fault == "ledger" and path.parent.name in ("inventory", "incident-sessions"):
+                doc["records"][0]["outcome"]["effects"]["effect_count"] += 7
+                return doc
+            if path.parent.name == "incident-sessions":
+                record, = doc["records"]
+                if fault == "mixed":
+                    record["admission"] = previous["admission"]
+                elif fault == "missing":
+                    record["outcome"] = None
+                elif fault == "partial":
+                    record["durable_journal"]["trailing_partial_record"] = True
+                elif fault == "malformed":
+                    raise ValueError("unreadable discovery")
+                else:
+                    record["durable_journal"]["head_record_sha256"] = previous["durable_journal"]["head_record_sha256"]
+            return doc
+
+        for fault, status in (("mixed", "mismatch"), ("missing", "mismatch"), ("ledger", "mismatch"),
+                              ("malformed", "invalid"),
+                              ("partial", "journal_mismatch"), ("journal", "journal_mismatch")):
+            with self.subTest(fault=fault), patch.object(runner, "read_manifest", altered_discovery):
+                dest = self.root / fault
+                result = runner.run_corpus(corpus(), binary, self.node, dest, audit_native_worker=True)
+                self.assertEqual(result["verdict"], "FAIL", result["results"])
+                row = json.loads((dest / "observations.jsonl").read_bytes())
+                self.assertEqual((row["verdict"], row["phase"]), ("ERROR", "candidate_observation"))
+                self.assertEqual(row["candidate"]["differences"], ["worker_audit"])
+                audit = row["candidate"]["worker_audit"]
+                self.assertEqual(audit["retained_session_status"], status)
+                self.assertEqual(set(audit["observations"]), {
+                    "inventory", "incident-sessions", "supervision-audit", "region-quiescence-audit"})
+                self.assertNotIn(previous["admission"]["session_nonce"], json.dumps(row))
 
     def test_inconsistent_offline_scan_stops_native_setup(self):
         project = case()
@@ -894,7 +1036,8 @@ else:
         for name in (copy, denied):
             audit = rows[name]["candidate"]["worker_audit"]
             self.assertTrue(audit["capsule_matched"])
-            self.assertEqual(set(audit["observations"]), {"inventory", "supervision-audit", "region-quiescence-audit"})
+            self.assertEqual(set(audit["observations"]), {
+                "inventory", "incident-sessions", "supervision-audit", "region-quiescence-audit"})
         # A provider may eventually avoid its failed probes. Until then an
         # exact filesystem match must still leave the case unverified.
         for name in ("supervision-audit", "region-quiescence-audit"):
@@ -905,6 +1048,8 @@ else:
                 self.assertEqual(rows[copy]["verdict"], "ERROR")
                 self.assertEqual(audit["status"], "incomplete")
                 self.assertEqual(audit["observations"][name]["failed_effect_count"], view["failed_effect_count"])
+                self.assertEqual(audit["observations"][name]["external_outcomes"], "not_established")
+                self.assertEqual(audit["observations"][name]["reaped_ms"], view["worker_lifecycle"]["reaped_ms"])
             else:
                 self.assertEqual(rows[copy]["verdict"], "PASS")
 

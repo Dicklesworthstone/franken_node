@@ -4942,21 +4942,31 @@ the embedded product and engine revisions separately.
 
 #### Check what happened to the native worker
 
-Add `--audit-native-worker` to require the execution receipt and the two
-runtime audits for the same guest invocation. The runner reads
-`fleet sessions --project` in the candidate's isolated state directory.
-It requires one admission for that project, checks the time window and
-supervisor PID against the launch, and asks both `runtime supervision-audit`
-and `runtime region-quiescence-audit` about that session. For frozen runs it
-also checks the retained source capsule's graph hash against the receipt.
+Add `--audit-native-worker` to check a guest invocation against its execution
+receipt and retained supervisor observations. In the candidate's isolated
+state directory the runner compares `fleet sessions --project` with
+`incident sessions --project`. Both must identify the same single admission
+and terminal outcome. The runner checks the launch time window and supervisor
+PID, then compares the retained provider journal with both
+`runtime supervision-audit` and `runtime region-quiescence-audit`. For frozen
+runs it also checks the retained source capsule's graph hash against the receipt.
 
 Look under `candidate.worker_audit` in the report or transcript. A
 `matched` result accounts for the direct worker and local provider calls.
 An execution failure still fails the comparison. A policy denial before
-launch can leave the inventory empty, recorded as `missing`. Inspect the
-raw observations under `candidate/worker-audit/` for incomplete results.
-The two audits read the same retained history. They cannot establish
-external outcomes, restart behavior or full region quiescence.
+launch can leave both inventories empty, recorded as `missing`.
+`retained_session_status` distinguishes a recovered outcome, an incomplete
+record, and conflicting evidence. None can qualify the worker as matched.
+
+Inspect `observations` for each command's exit status and output digests.
+When available, refused audits report the observed cancellation, forced
+cleanup request and reap times in milliseconds. The `failed_effect_count`
+field counts failures in the terminal ledger. The `indeterminate_provider_calls`
+field counts calls without a recorded return. A denied effect can occur
+before a provider call, and a provider return cannot confirm the external
+outcome. Raw reports stay under `candidate/worker-audit/`. These views share
+one supervisor history and cannot establish restart behavior or full region
+quiescence.
 
 #### Require the reviewed native module graph
 

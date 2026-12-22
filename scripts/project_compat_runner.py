@@ -22,8 +22,8 @@ Use --scan-installed to run init --scan offline in each fresh native project
 with a captured npm installation. This does not refresh revocation data.
 Use --require-native-receipt on capture and replay to check the native run
 against a fresh execution receipt in the initialized project's state store.
-Use --audit-native-worker to also check both live runtime audits for the
-supervised process and its local provider calls in the isolated state store.
+Use --audit-native-worker to compare the fleet inventory, retained incident
+records and both runtime audits for the worker and its local provider calls.
 Use --frozen-modules to run the native resolver on a captured source graph.
 Use --verify-module-graph to review each case before any guest executes,
 then require that exact graph for every selected native policy.
@@ -1376,11 +1376,103 @@ def offline_scan_summary(setup: dict, workspace: Path, policy: str) -> dict:
     return {"status": "completed", **{key: scan[key] for key in counts}, "warning_count": len(scan["warnings"])}
 
 
+def valid_terminal_ledger(effects: dict) -> bool:
+    # A denied effect can terminate before a provider is called. Reconcile
+    # these counts within the ledger, independently of the provider journal.
+    counts = ("effect_count", "allowed_count", "denied_count", "failed_count")
+    return (effects["kind"] == "final_ledger_observed"
+            and all(type(effects[k]) is int and 0 <= effects[k] < 2**64 for k in counts)
+            and effects["effect_count"] == sum(effects[k] for k in counts[1:])
+            and re.fullmatch(r"sha256:[a-f0-9]{64}", effects["chain_head_hash"]) is not None
+            and re.fullmatch(r"[a-f0-9]{64}", effects["ledger_sha256"]) is not None)
+
+
+def retained_worker_status(inventory: dict, retained: dict | None) -> str:
+    """Reconcile the fresh database projection with signed incident discovery."""
+    if retained is None:
+        return "incomplete"
+    if (retained["schema_version"] != "franken-node/native-session-forensic-inventory/v1"
+            or retained["command"] != "incident.sessions" or retained["session_filter"] is not None
+            or retained["scope"] != "authenticated_local_supervisor_observation"
+            or retained["coverage"] != "retained_observations_only_not_historical_completeness"
+            or retained["replay_certified"] is not False or retained["quiescence_certified"] is not False
+            or inventory["quiescence_certified"] is not False
+            or inventory["scope"] != "local_supervisor_observation"
+            or inventory["coverage"] != "sessions_admitted_by_inventory_aware_supervisors_only"
+            or retained["project_root"] != inventory["project_root"]
+            or retained["database_path"] != inventory["database_path"]):
+        return "mismatch"
+    if (retained["source_errors"] != [] or retained["untracked_identity_captures"] != []
+            or inventory["untracked_identity_captures"] != []):
+        return "incomplete"
+    # Each candidate gets a new isolated state directory. A selector must
+    # never hide a second session, even if it belongs to another project.
+    records = retained["records"]
+    if not isinstance(records, list) or len(records) != len(inventory["records"]) or len(records) > 1:
+        return "mismatch"
+    if records and records[0]["outcome_recovered_from_receipt"] is not False:
+        return "recovered" if records[0]["outcome_recovered_from_receipt"] is True else "invalid"
+    if (not isinstance(inventory["store_present"], bool)
+            or retained["store_present"] is not inventory["store_present"]
+            or (records and not inventory["store_present"])):
+        return "mismatch"
+    counts = ("total_stored_sessions", "terminal_sessions", "pending_sessions",
+              "unknown_effect_sessions", "unproven_process_sessions")
+    if any(type(inventory[k]) is not int or inventory[k] < 0 for k in counts):
+        return "invalid"
+    if not records:
+        return "missing" if all(inventory[k] == 0 for k in counts) else "mismatch"
+    record, = records
+    # Compare JSON types too. Python equality alone considers true equal to 1.
+    if encoded({k: record[k] for k in ("admission", "outcome")}) != encoded(inventory["records"][0]):
+        return "mismatch"
+    if (record["status"] != "terminal_observation" or record["outcome"] is None
+            or not record.get("durable_journal") or inventory["pending_sessions"]
+            or inventory["unproven_process_sessions"] or inventory["unknown_effect_sessions"]):
+        return "incomplete"
+    effects = record["outcome"]["effects"]
+    if (inventory["total_stored_sessions"] != 1 or inventory["terminal_sessions"] != 1
+            or record["outcome"]["process"] != "worker_reaped"
+            or not valid_terminal_ledger(effects) or effects["failed_count"] != 0):
+        return "mismatch"
+    return "matched"
+
+
+def worker_timing(view: dict, pid: int) -> dict | None:
+    """Keep ordered supervisor timings without disclosing either process ID."""
+    worker = view["worker_lifecycle"]
+    if (type(pid) is not int or pid <= 0 or worker["supervisor_pid"] != pid
+            or any(type(worker[k]) is not int or worker[k] <= 0 for k in ("supervisor_pid", "worker_pid"))
+            or worker["worker_pid"] == pid or view["process_observation"] != "worker_reaped"):
+        return None
+    fields = ("control_observed_ms", "deadline_observed_ms", "cancel_sent_ms", "forced_cleanup_requested_ms",
+              "reaped_ms", "outcome_observed_ms")
+    times = {key: worker[key] for key in fields}
+    ordered = [t for t in times.values() if t is not None]
+    control, deadline = times["control_observed_ms"], times["deadline_observed_ms"]
+    sent, forced = times["cancel_sent_ms"], times["forced_cleanup_requested_ms"]
+    reap = times["reaped_ms"]
+    if (reap is None or times["outcome_observed_ms"] is None
+            or any(type(t) is not int or not 0 <= t < 2**32 - 1 for t in ordered)
+            or ordered != sorted(ordered) or not isinstance(worker["reaped_before_control"], bool)
+            or (deadline is not None and (control is not None or forced is None))
+            or (sent is not None and control is None)
+            or (worker["reaped_before_control"] and (control != reap or sent is not None or forced is not None))
+            or encoded(view["cancel_to_reap_ms"]) != encoded(None if sent is None else reap - sent)):
+        return None
+    # A final response can race with a control stop. It cannot certify an
+    # interrupted worker after a deadline or a forced cleanup request.
+    if view["outcome_kind"] != "interrupted" and (
+            forced is not None or (control is not None) != (view["outcome_kind"] == "control_stopped")):
+        return None
+    return {**times, "cancel_to_reap_ms": view["cancel_to_reap_ms"]}
+
+
 def worker_views_match(views: dict, admission: dict, outcome: dict, pid: int) -> bool:
     """Only direct worker observations can match. The two views share one producer."""
     first = views["supervision-audit"]
     if (outcome["kind"] not in ("completed", "execution_failed", "control_stopped")
-            or outcome["process"] != "worker_reaped" or outcome["effects"]["kind"] != "final_ledger_observed"
+            or outcome["process"] != "worker_reaped" or not valid_terminal_ledger(outcome["effects"])
             or outcome["effects"]["failed_count"] != 0
             or not re.fullmatch(r"[a-f0-9]{64}", first["admission_sha256"])):
         return False
@@ -1393,7 +1485,7 @@ def worker_views_match(views: dict, admission: dict, outcome: dict, pid: int) ->
                 or view["evidence_class"] != "retained_supervisor_observations"
                 or view["scope"] != "direct_native_worker_and_local_provider_calls"
                 or view["inventory_projection"] != "matched" or view["incomplete_reasons"] != []
-                or view["external_outcomes"] != "not_established"
+                or view["external_outcomes"] != "not_established" or view["restart_window"] is not None
                 or any(view[k] is not False for k in ("restart_policy_verified", "quiescence_certified",
                                                        "historical_completeness"))
                 or any(view[k] != admission[k] for k in ("session_nonce", "product_root_key_id", "admitted_at"))
@@ -1405,42 +1497,59 @@ def worker_views_match(views: dict, admission: dict, outcome: dict, pid: int) ->
                     and view["containment_empty_observed"] is not True)
                 or view["effect_observation"] != outcome["effects"]["kind"]
                 or type(view["failed_effect_count"]) is not int or view["failed_effect_count"] != 0
-                or any(view[k] != first[k] for k in ("admission_sha256", "worker_lifecycle", "provider_journal"))):
+                or any(encoded(view[k]) != encoded(first[k]) for k in
+                       ("admission_sha256", "worker_lifecycle", "cancel_to_reap_ms", "provider_journal"))):
             return False
     worker = first["worker_lifecycle"]
     journal = first["provider_journal"]
-    return (type(pid) is int and pid > 0 and worker["supervisor_pid"] == pid
-            and all(type(worker[k]) is int and worker[k] >= 0 for k in
-                    ("worker_pid", "supervisor_pid", "reaped_ms", "outcome_observed_ms", "reconciled_provider_calls"))
-            and worker["worker_pid"] > 0 and worker["worker_pid"] != pid
-            and worker["reaped_ms"] <= worker["outcome_observed_ms"] < 2**32 - 1
+    return (worker_timing(first, pid) is not None
+            and type(worker["reconciled_provider_calls"]) is int and worker["reconciled_provider_calls"] >= 0
             and journal["schema_version"] == "franken-node/native-effect-journal-record/v1"
             and journal["scope"] == "host_io_provider_calls"
             and all(journal[k] == first[k] for k in ("session_nonce", "product_root_key_id", "admission_sha256"))
             and journal["trailing_partial_record"] is False
+            and all(journal[k] is False for k in ("replay_certified", "quiescence_certified", "historical_completeness"))
+            and re.fullmatch(r"[a-f0-9]{64}", journal["head_record_sha256"]) is not None
             and all(type(journal[k]) is int for k in
-                    ("admitted_provider_calls", "returned_provider_calls", "indeterminate_provider_calls"))
+                    ("record_count", "event_count", "admitted_provider_calls", "returned_provider_calls",
+                     "indeterminate_provider_calls"))
+            and journal["record_count"] == 1 + journal["event_count"]
+            and journal["event_count"] == journal["admitted_provider_calls"] + journal["returned_provider_calls"]
             and journal["indeterminate_provider_calls"] == 0
             and journal["admitted_provider_calls"] == journal["returned_provider_calls"]
             == worker["reconciled_provider_calls"])
 
 
-def failed_worker_effects(path: Path, name: str, session: str) -> dict:
-    """Keep the CLI's failed effect count without exporting free-form error text."""
+def incomplete_worker_observation(path: Path, name: str, session: str, pid: int) -> dict:
+    """Retain bounded diagnostics from a refused audit. It still cannot match."""
     try:
         view = read_manifest(path)
-    except (OSError, ValueError, RecursionError):
+        if (view["ok"] is not False or view["schema_version"] != "franken-node/runtime-worker-audit-cli/v1"
+                or view["command"] != "runtime." + name or view["source"] != "authenticated_native_session"
+                or not hmac.compare_digest(view["session_nonce"], session)
+                or view["external_outcomes"] != "not_established"
+                or not isinstance(view["incomplete_reasons"], list)
+                or "terminal_effects_unproven" not in view["incomplete_reasons"]):
+            return {}
+        timing = worker_timing(view, pid)
+        if timing is None:
+            return {}
+        result = {**timing, "external_outcomes": view["external_outcomes"]}
+        failed = view.get("failed_effect_count")
+        if type(failed) is int and 0 < failed < 2**64:
+            result["failed_effect_count"] = failed
+        journal = view.get("provider_journal")
+        if (isinstance(journal, dict) and isinstance(journal.get("session_nonce"), str)
+                and hmac.compare_digest(journal["session_nonce"], session)):
+            pending = journal.get("indeterminate_provider_calls")
+            admitted, returned = journal.get("admitted_provider_calls"), journal.get("returned_provider_calls")
+            if (all(type(v) is int and 0 <= v < 2**64 for v in (pending, admitted, returned))
+                    and pending > 0 and admitted - returned == pending
+                    and "outstanding_provider_calls" in view["incomplete_reasons"]):
+                result["indeterminate_provider_calls"] = pending
+        return result
+    except (KeyError, OSError, TypeError, ValueError, RecursionError, OverflowError):
         return {}
-    if (isinstance(view, dict) and view.get("ok") is False
-            and view.get("schema_version") == "franken-node/runtime-worker-audit-cli/v1"
-            and view.get("command") == "runtime." + name
-            and view.get("source") == "authenticated_native_session"
-            and view.get("session_nonce") == session
-            and isinstance(view.get("incomplete_reasons"), list)
-            and "terminal_effects_unproven" in view["incomplete_reasons"]
-            and type(view.get("failed_effect_count")) is int and view["failed_effect_count"] > 0):
-        return {"failed_effect_count": view["failed_effect_count"]}
-    return {}
 
 
 def audit_worker(case: dict, binary: Path, candidate: Path, env: dict, limits: dict,
@@ -1462,19 +1571,30 @@ def audit_worker(case: dict, binary: Path, candidate: Path, env: dict, limits: d
             return None
         if receipt["outcome"] != "completed" or receipt["runtime_exit_code"] != 0:
             if session and receipt["outcome"] == "runtime_failed" and receipt["runtime_exit_code"] == 1:
-                observations[name].update(failed_worker_effects(Path(receipt["stdout_path"]), name, session))
+                observations[name].update(incomplete_worker_observation(
+                    Path(receipt["stdout_path"]), name, session, leg["runtime_pid"]))
             return None
         return read_manifest(Path(receipt["stdout_path"]))
 
     try:
         inventory = probe("inventory", "fleet", "sessions", "--project", str(project))
-        if inventory is None:
-            return {**result, "status": "incomplete"}
+        # Query by project, without a nonce filter, so missing projections,
+        # untracked captures and competing admissions cannot disappear.
+        try:
+            retained = probe("incident-sessions", "incident", "sessions", "--project", str(project))
+            if inventory is None:
+                return {**result, "status": "incomplete"}
+            retained_status = retained_worker_status(inventory, retained)
+        except (KeyError, OSError, TypeError, ValueError, RecursionError, OverflowError):
+            # A malformed discovery report must not suppress the two runtime
+            # views when the launch can still be identified.
+            retained_status = "invalid"
+        result["retained_session_status"] = retained_status
         if (inventory["schema_version"] != "franken-node/native-session-inventory/v1"
                 or inventory["project_root"] != str(project) or not isinstance(inventory["records"], list)):
             return result
         if not inventory["records"]:
-            return {**result, "status": "missing"}
+            return {**result, "status": retained_status}
         record, = inventory["records"]
         admission, outcome = record["admission"], record["outcome"]
         nonce = admission["session_nonce"]
@@ -1499,15 +1619,27 @@ def audit_worker(case: dict, binary: Path, candidate: Path, env: dict, limits: d
             if (not graph or graph["status"] != "matched"
                     or admission["source_capsule"]["graph_input_hash"] != graph["graph_input_hash"]):
                 return {**result, "status": "mismatch"}
+        if retained_status != "matched":
+            return {**result, "status": "incomplete" if retained_status == "recovered" else retained_status}
         if outcome is None or None in views.values():
             return {**result, "status": "incomplete"}
         if (not receipt_time_ns(admission["admitted_at"]) <= receipt_time_ns(outcome["observed_at"]) <= window_ns[1]
                 or not worker_views_match(views, admission, outcome, leg["runtime_pid"])):
             return {**result, "status": "mismatch"}
         view = views["supervision-audit"]
+        # Incident discovery exposes the journal without the three identity
+        # fields that the session-specific runtime views bind above.
+        journal = view["provider_journal"]
+        projection = {k: v for k, v in journal.items()
+                      if k not in ("session_nonce", "product_root_key_id", "admission_sha256")}
+        if encoded(projection) != encoded(retained["records"][0]["durable_journal"]):
+            return {**result, "status": "mismatch", "retained_session_status": "journal_mismatch"}
+        worker = view["worker_lifecycle"]
         return {**result, "status": "matched", "session_sha256": digest(nonce.encode()),
                 "scope": view["scope"], "outcome_kind": view["outcome_kind"],
-                "returned_provider_calls": view["provider_journal"]["returned_provider_calls"]}
+                "reaped_ms": worker["reaped_ms"], "outcome_observed_ms": worker["outcome_observed_ms"],
+                "cancel_to_reap_ms": view["cancel_to_reap_ms"], "external_outcomes": view["external_outcomes"],
+                "returned_provider_calls": journal["returned_provider_calls"]}
     except (KeyError, OSError, TypeError, ValueError, RecursionError, OverflowError):
         return result
 
@@ -2251,7 +2383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="export and replay a private source capsule before guest execution, pin its graph "
                              "and check every worker admission. Implies --audit-native-worker.")
     parser.add_argument("--audit-native-worker", action="store_true",
-                        help="require a fresh receipt and both runtime audits for the observed native worker")
+                        help="require a fresh receipt, matching fleet and incident records and both runtime audits")
     parser.add_argument("--frozen-module-graph-hash", metavar="SHA256",
                         help="pin the native graph before execution for one selected case. Implies --frozen-modules.")
     parser.add_argument("--frozen-module-symlinks", action="store_true",

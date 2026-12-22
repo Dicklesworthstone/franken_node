@@ -1076,13 +1076,18 @@ def test_native_installed_offline_scan_preserves_graph_and_strict_refusal(tmp_pa
             assert b"revocation freshness" in (base / "candidate/execution/stderr.log").read_bytes()
             assert row["candidate"]["native_receipt"]["status"] == "missing"
             assert worker["status"] == "missing"
-            assert set(worker["observations"]) == {"inventory"}
+            assert worker["retained_session_status"] == "missing"
+            assert set(worker["observations"]) == {"inventory", "incident-sessions"}
+            discovery = runner.read_manifest(base / "candidate/worker-audit/incident-sessions/stdout.log")
+            assert discovery["records"] == discovery["source_errors"] == discovery["untracked_identity_captures"] == []
         else:
             assert row["verdict"] == "PASS", row
             assert row["candidate"]["native_module_graph"]["graph_input_hash"] == graph["input_hash"]
             assert row["candidate"]["native_receipt"]["status"] == "matched"
             assert worker["status"] == "matched"
-            assert set(worker["observations"]) == {"inventory", "supervision-audit", "region-quiescence-audit"}
+            assert worker["retained_session_status"] == "matched"
+            assert set(worker["observations"]) == {
+                "inventory", "incident-sessions", "supervision-audit", "region-quiescence-audit"}
 
     replay = runner.run_corpus(runner.load_corpus(dest / "corpus.json"), binary, runner.executable("node"),
                                tmp_path / "replay", expected_corpus_sha256=report["corpus_sha256"],
