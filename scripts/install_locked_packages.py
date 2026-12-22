@@ -718,10 +718,12 @@ def tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links):
 
 
 def read_cached_tree(project, cache, checkpoint, *, source, omit_dev=False, omit_optional=False,
-                     no_bin_links=False, tree_budget=None):
-    """Resolve exactly one offline archive source without touching the installed tree or importing objects."""
+                     no_bin_links=False, tree_budget=None, verify_installed=False):
+    """Resolve one archive source and optionally compare its bytes to the installation."""
     project, cache = project_and_cache(project, cache)
     require(source in ("installer", "npm"), "invalid_option", "unknown archive source")
+    require(not verify_installed or source == "installer", "invalid_option",
+            "--verify-only only reads the installer cache")
     checkpoint()
     with locked_directory(project, read_only=True):
         inputs = capture(project)
@@ -731,43 +733,50 @@ def read_cached_tree(project, cache, checkpoint, *, source, omit_dev=False, omit
         # npm content objects are read through no-follow descriptors. Do not
         # lock npm's directory or consult a neighboring installer cache.
         with locked_directory(cache, read_only=True) if locations and source == "installer" else nullcontext():
-            tree, _, _ = assemble(locations, lock["packages"], cache if source == "installer" else None,
-                                  (), checkpoint, npm_cache=cache if source == "npm" else None,
-                                  no_bin_links=no_bin_links, tree_budget=tree_budget)
-        checkpoint()
-        require(capture(project) == inputs, "input_changed", "project changed during cache assembly")
+            tree, directories, _ = assemble(
+                locations, lock["packages"], cache if source == "installer" else None,
+                (), checkpoint, npm_cache=cache if source == "npm" else None,
+                no_bin_links=no_bin_links, tree_budget=tree_budget)
+            if verify_installed:
+                destination = project / "node_modules"
+                require(os.path.lexists(destination), "missing_tree", "node_modules is absent")
+                verify_tree(destination, tree, directories, checkpoint, require_nonexecutable=no_bin_links)
+            checkpoint()
+            require(capture(project) == inputs, "input_changed", "project changed during cache assembly")
+            checkpoint()
         return tree, tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links)
 
 
 def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cache=None, omit_dev=False,
             omit_optional=False, no_bin_links=False):
+    if verify_only:
+        require(not archives and npm_cache is None, "invalid_option", "--verify-only only reads the installer cache")
+        _, report = read_cached_tree(project, cache, checkpoint, source="installer", verify_installed=True,
+                                     omit_dev=omit_dev, omit_optional=omit_optional, no_bin_links=no_bin_links)
+        return {**report, "cache_imports": 0, "npm_cache_imports": 0, "outcome": "verified_existing"}
     project, cache = project_and_cache(project, cache)
     checkpoint()
-    require(not (verify_only and (archives or npm_cache is not None)),
-            "invalid_option", "--verify-only only reads the installer cache")
     if npm_cache is not None:
         require(not npm_cache.is_symlink(), "invalid_layout", "npm cache root cannot be a symlink")
         npm_cache = npm_cache.resolve()
         for root in (project, cache):
             require(not root.is_relative_to(npm_cache) and not npm_cache.is_relative_to(root),
                     "invalid_layout", "keep the npm cache separate from the project and installer cache")
-    with locked_directory(project, read_only=verify_only):
+    with locked_directory(project):
         inputs = capture(project)
         locations, lock, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev, omit_optional=omit_optional,
                                                no_bin_links=no_bin_links)
         if (archives or npm_cache is not None) and locations:
             cache.mkdir(mode=0o700, parents=True, exist_ok=True)
         require(not locations or cache.is_dir(), "cache_miss", "offline cache directory missing")
-        # A dependency-free lock needs no cache, even on a read-only verification.
-        with locked_directory(cache, read_only=verify_only) if locations else nullcontext():
+        with locked_directory(cache) if locations else nullcontext():
             tree, directories, supplied = assemble(locations, lock["packages"], cache, archives, checkpoint,
                                                    npm_cache=npm_cache, no_bin_links=no_bin_links)
             destination = project / "node_modules"
             present = os.path.lexists(destination)
-            require(present or not verify_only, "missing_tree", "node_modules is absent")
             if present:
                 verify_tree(destination, tree, directories, checkpoint, require_nonexecutable=no_bin_links)
-            imported, npm_imported = (0, 0) if verify_only else store_archives(cache, supplied, checkpoint)
+            imported, npm_imported = store_archives(cache, supplied, checkpoint)
             report = tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links)
             report.update(cache_imports=imported, npm_cache_imports=npm_imported,
                           outcome="verified_existing" if present else "installed")

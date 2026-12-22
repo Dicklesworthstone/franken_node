@@ -7,7 +7,7 @@ risks, and migration readiness. Produces a structured JSON report.
 
 Usage:
     python3 scripts/project_scanner.py <project_dir> [--json] [--franken-node /absolute/path/to/franken-node]
-        [--verify-installed-cache DIR | --from-locked-cache DIR | --from-npm-cache DIR]
+        [--verify-installed-cache DIR | --from-locked-cache DIR | --from-npm-cache DIR] [--scan-package-sources]
     python3 scripts/project_scanner.py --self-test [--json]
 """
 
@@ -81,6 +81,7 @@ MAX_SOURCE_DIRECTORIES = 20_000
 MAX_SOURCE_DEPTH = 64
 MAX_SOURCE_PATH_BYTES = 8 * 1024 * 1024
 MAX_SOURCE_SECONDS = 30.0
+MAX_COMBINED_SITES = 65_536
 NATIVE_SCHEMA = "franken-node/migrate-scan-sources/v1"
 
 
@@ -92,6 +93,17 @@ class _SourceBudget:
     def check(self):
         if time.monotonic() >= self.deadline:
             raise InventoryError("source inventory deadline exceeded")
+
+    def begin_file(self):
+        self.check()
+        self.files += 1
+        if self.files > MAX_SOURCE_FILES:
+            raise InventoryError("source inventory file limit exceeded")
+
+    def account_bytes(self, count, file_size):
+        self.bytes += count
+        if file_size > MAX_SOURCE_BYTES or self.bytes > MAX_TOTAL_SOURCE_BYTES:
+            raise InventoryError("source inventory byte limit exceeded")
 
 
 def _source_identity(metadata):
@@ -106,10 +118,7 @@ def _read_source(filepath, budget, *, directory=None, expected=None, exact=False
     identity. Standalone scan_file callers retain the same no-follow leaf
     check. Neither path executes source code or follows an installed package.
     """
-    budget.check()
-    budget.files += 1
-    if budget.files > MAX_SOURCE_FILES:
-        raise InventoryError("source inventory file limit exceeded")
+    budget.begin_file()
     target = filepath if directory is None else filepath.name
     before = expected if expected is not None else filepath.lstat()
     if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_SOURCE_BYTES:
@@ -126,9 +135,7 @@ def _read_source(filepath, budget, *, directory=None, expected=None, exact=False
             if not chunk:
                 break
             length += len(chunk)
-            budget.bytes += len(chunk)
-            if length > MAX_SOURCE_BYTES or budget.bytes > MAX_TOTAL_SOURCE_BYTES:
-                raise InventoryError("source inventory byte limit exceeded")
+            budget.account_bytes(len(chunk), length)
             chunks.append(chunk)
         after = os.stat(target, dir_fd=directory, follow_symlinks=False)
         if (length != before.st_size or _source_identity(before) != _source_identity(os.fstat(fd))
@@ -149,7 +156,7 @@ def _read_source(filepath, budget, *, directory=None, expected=None, exact=False
 def _native_inventory(binary, batch, budget):
     """Scan only captured bytes. Never discover an executable in the project."""
     budget.check()
-    payload = b"[" + b",".join(record for _, _, record in batch) + b"]"
+    payload = b"[" + b",".join(record for _, _, record, _ in batch) + b"]"
     try:
         run = subprocess.run(
             [str(binary), "migrate", "scan-sources", "--json"], cwd=ROOT, input=payload,
@@ -162,7 +169,7 @@ def _native_inventory(binary, batch, budget):
             or report.get("executed") is not False or not isinstance(report.get("sources"), list)
             or len(report["sources"]) != len(batch)):
         raise InventoryError("incomplete native inventory or unsupported scanner version")
-    for (path, digest, _), row in zip(batch, report["sources"], strict=True):
+    for (path, digest, _, placement), row in zip(batch, report["sources"], strict=True):
         if (not isinstance(row, dict) or row.get("sha256") != digest
                 or row.get("extension") != path.suffix[1:] or not isinstance(row.get("operations"), list)):
             raise InventoryError(f"{path}: native scanner returned a different source")
@@ -170,11 +177,14 @@ def _native_inventory(binary, batch, budget):
             if (not isinstance(operation, dict) or operation.get("risk_level") not in ("low", "medium", "high", "critical")
                     or not isinstance(operation.get("api_family"), str) or not isinstance(operation.get("api_name"), str)):
                 raise InventoryError(f"{path}: invalid native operation")
-            yield {**operation, "source_file": str(path)}
+            finding = {**operation, "source_file": str(path)}
+            if placement is not None:
+                finding.update(package_path=placement, source_sha256=digest)
+            yield finding
     budget.check()
 
 
-def _scan_sources(project, registry, binary=None):
+def _scan_sources(project, registry, binary=None, *, package_files=None):
     """One deterministic, bounded walk; prune before descending.
 
     Held directory descriptors prevent parent-symlink replacement from
@@ -194,16 +204,22 @@ def _scan_sources(project, registry, binary=None):
         raise InventoryError("supply an absolute path to a trusted franken-node executable")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
-    def enqueue(path, text):
+    def flush_batch():
+        for finding in _native_inventory(binary, batch, budget):
+            if package_files is not None and len(results) >= MAX_COMBINED_SITES:
+                raise InventoryError("combined application and package operation limit exceeded")
+            results.append(finding)
+        batch.clear()
+
+    def enqueue(path, text, placement=None):
         nonlocal batch_bytes
         record = json.dumps({"extension": path.suffix[1:], "text": text}, ensure_ascii=False).encode()
         if len(record) + 2 > 8 * 1024 * 1024:
             raise InventoryError(f"{path}: encoded source exceeds scanner batch limit")
         if batch and (len(batch) == 128 or batch_bytes + len(record) + 1 > 8 * 1024 * 1024):
-            results.extend(_native_inventory(binary, batch, budget))
-            batch.clear()
+            flush_batch()
             batch_bytes = 2
-        batch.append((path, hashlib.sha256(text.encode()).hexdigest(), record))
+        batch.append((path, hashlib.sha256(text.encode()).hexdigest(), record, placement))
         batch_bytes += len(record) + 1
 
     def list_children(fd, relative):
@@ -257,8 +273,19 @@ def _scan_sources(project, registry, binary=None):
         visit(root, Path(), 0)
     finally:
         os.close(root)
+    # Use the exact bytes that passed archive verification. These logical
+    # paths may be absent from the checkout or contain unrelated local files.
+    if package_files:
+        for path, (placement, raw) in sorted(package_files.items()):
+            budget.begin_file()
+            budget.account_bytes(len(raw), len(raw))
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise InventoryError(f"{path}: source is not UTF-8") from error
+            enqueue(path, text, placement)
     if batch:
-        results.extend(_native_inventory(binary, batch, budget))
+        flush_batch()
     return results
 
 
@@ -362,7 +389,8 @@ def compute_readiness(risk_dist: dict) -> str:
     return "ready"
 
 
-def _verified_dependencies(project_dir, cache, *, archive_source, omit_dev, omit_optional, no_bin_links):
+def _verified_dependencies(project_dir, cache, *, archive_source, omit_dev, omit_optional, no_bin_links,
+                           scan_package_sources):
     """Reconcile the independent lock inventory with the selected, byte-verified tree."""
     deadline = time.monotonic() + 120
 
@@ -373,13 +401,10 @@ def _verified_dependencies(project_dir, cache, *, archive_source, omit_dev, omit
     try:
         before = locked.capture(project_dir)
         dependencies = scan_dependencies(project_dir)
-        if archive_source is None:
-            observed = locked.install(project_dir, cache, [], checkpoint, verify_only=True, omit_dev=omit_dev,
-                                      omit_optional=omit_optional, no_bin_links=no_bin_links)
-        else:
-            _, observed = locked.read_cached_tree(project_dir, cache, checkpoint, source=archive_source,
-                                                  omit_dev=omit_dev, omit_optional=omit_optional,
-                                                  no_bin_links=no_bin_links)
+        tree, observed = locked.read_cached_tree(
+            project_dir, cache, checkpoint, source="installer" if archive_source is None else archive_source,
+            verify_installed=archive_source is None, omit_dev=omit_dev, omit_optional=omit_optional,
+            no_bin_links=no_bin_links)
     except locked.Refusal as error:
         raise InventoryError(f"{error.code}: {error}") from error
     placements = [dep for dep in dependencies
@@ -399,35 +424,62 @@ def _verified_dependencies(project_dir, cache, *, archive_source, omit_dev, omit
             or hashlib.sha256(before[1]).hexdigest() != observed["manifest_sha256"]
             or hashlib.sha256(before[2]).hexdigest() != observed["lock_sha256"]):
         raise InventoryError("verified package inventory disagrees with captured lock")
+    package_files = None
+    if scan_package_sources:
+        package_files = {}
+        roots = {Path(pkg["path"]) for pkg in observed["packages"]}
+        for name, raw in tree.items():
+            checkpoint()
+            path = Path("node_modules") / name
+            if path.suffix not in JS_EXTENSIONS:
+                continue
+            placement = next((parent for parent in path.parents if parent in roots), None)
+            if placement is None:
+                raise InventoryError(f"{path}: no verified package placement")
+            package_files[path] = (str(placement), raw)
     if archive_source is not None:
         summary = locked.verification_summary(observed, scope="cached_archives_and_lock_placements")
-        return dependencies, {**summary, "archive_source": archive_source}
-    return dependencies, locked.verification_summary(observed, scope="locked_archive_bytes_and_placements")
+        summary["archive_source"] = archive_source
+    else:
+        summary = locked.verification_summary(observed, scope="locked_archive_bytes_and_placements")
+    return dependencies, summary, package_files
 
 
 def scan_project(project_dir: Path, *, franken_node: Path | None = None,
                  verify_installed_cache: Path | None = None, omit_dev: bool = False,
                  omit_optional: bool = False, no_bin_links: bool = False,
-                 archive_cache: tuple[Path, str] | None = None) -> dict:
+                 archive_cache: tuple[Path, str] | None = None, scan_package_sources: bool = False) -> dict:
     """Full project scan producing a report."""
     if archive_cache is not None and verify_installed_cache is not None:
         raise InventoryError("choose either an installed tree or an archive source")
     cache, source = archive_cache if archive_cache is not None else (verify_installed_cache, None)
+    if scan_package_sources and (cache is None or franken_node is None):
+        raise InventoryError("--scan-package-sources requires --franken-node and a verified package cache")
     project_dir = Path(project_dir)
     registry = load_registry() if franken_node is None else None
     timestamp = datetime.now(timezone.utc).isoformat()
 
     verification = {}
+    package_files = None
     if cache is None:
         locked.check_uncached_options(omit_dev, omit_optional, no_bin_links)
         dependencies = scan_dependencies(project_dir)
     else:
-        dependencies, checked = _verified_dependencies(
+        dependencies, checked, package_files = _verified_dependencies(
             project_dir, cache, archive_source=source, omit_dev=omit_dev,
-            omit_optional=omit_optional, no_bin_links=no_bin_links)
+            omit_optional=omit_optional, no_bin_links=no_bin_links, scan_package_sources=scan_package_sources)
         verification["archive_dependencies" if source is not None else "installed_dependencies"] = checked
 
-    api_usage = _scan_sources(project_dir, registry, franken_node)
+    api_usage = _scan_sources(project_dir, registry, franken_node, package_files=package_files)
+    if package_files is not None:
+        verification["package_sources"] = {
+            "scope": "static_selected_package_sources", "executed": False,
+            "tree_sha256": checked["tree_sha256"], "extensions": sorted(JS_EXTENSIONS),
+            "source_files": len(package_files), "other_files": checked["file_count"] - len(package_files),
+            "sites": sum("package_path" in item for item in api_usage),
+            "unresolved_sites": sum("package_path" in item and item["api_family"] == "unresolved"
+                                    for item in api_usage),
+        }
 
     # Compute risk distribution
     risk_dist = {"low": 0, "medium": 0, "high": 0, "critical": 0}
@@ -549,12 +601,15 @@ def main():
     parser.add_argument("project_dir", type=Path)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--franken-node", type=Path, help="Absolute path to the trusted native scanner binary")
+    parser.add_argument("--scan-package-sources", action="store_true",
+                        help="include static JS/TS findings from verified packages, including unused files")
     locked.add_cache_options(parser)
     args = parser.parse_args()
     project_dir = args.project_dir
     try:
         report = scan_project(project_dir, franken_node=args.franken_node,
                               archive_cache=locked.archive_option(args),
+                              scan_package_sources=args.scan_package_sources,
                               verify_installed_cache=args.verify_installed_cache, omit_dev=args.omit_dev,
                               omit_optional=args.omit_optional, no_bin_links=args.no_bin_links)
     except (InventoryError, OSError) as error:
@@ -586,6 +641,10 @@ def main():
             if args.no_bin_links:
                 count = checked["omitted_bin_link_count"]
                 print(f"Verified library-only tree without bin links ({count} command{'s' if count != 1 else ''})")
+        if sources := report.get("package_sources"):
+            print(f"Included {sources['source_files']} package sources, {sources['other_files']} other files excluded")
+            print(f"Static package sites: {sources['sites']} ({sources['unresolved_sites']} unresolved). "
+                  "Includes potentially unused code. No guest executed.")
         print(f"Unresolved sites: {s['unresolved_sites']}")
         print(f"APIs detected: {s['total_apis_detected']}")
         print(f"Risk: low={s['risk_distribution']['low']} medium={s['risk_distribution']['medium']} "
