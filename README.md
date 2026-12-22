@@ -4880,7 +4880,7 @@ can also differ.
 ```bash
 python3 scripts/project_compat_runner.py --project-dir ./app \
   --project-contract ./commonjs.json --project-contract ./module.json \
-  --verify-installed-cache ./offline-cache --verify-native-replay \
+  --verify-installed-cache ./offline-cache --verify-node-resolution --verify-native-replay \
   --bin ./target/release/franken-node --node node --bun bun \
   --artifacts-dir /tmp/both-entries
 ```
@@ -4893,6 +4893,33 @@ and its own observations. Each copy counts toward the 4 MiB limit on
 only some of them. Cases run in contract order. Retain `selection_sha256`
 alongside the corpus digest and use `--expect-selection-sha256` to require
 the same ordered subset on a later run.
+
+#### Check which package files Node selects
+
+Two installations can print identical output while loading different
+versions of a dependency. Add `--verify-node-resolution` to an npm
+comparison to check the paths before running the application. This implies
+`--verify-native-graph`. After reconstructing the native source capsule,
+the runner passes the ordered requests and importer paths to each Node
+reference in a separate copy of the captured project. It uses
+`createRequire(...).resolve()` and `import.meta.resolve()` with the case's
+conditions and global search paths disabled. Node must support
+`--experimental-import-meta-resolve` and honor an explicit parent URL.
+Bun still compares application behavior only.
+
+The check covers reported literal file requests, builtins and supported
+lookup errors. It cannot discover omitted edges or tell whether execution
+takes a conditional branch. An empty graph, an unsupported request such
+as a custom search path or URL metadata lookup, an incomplete probe or
+a mismatch stops that case before its guests run. Use the flag at
+comparison time, including with `--prepared-project`. Preparation itself
+never starts Node.
+
+See `module_graph_review.node_resolution` in the report or
+`observations.jsonl`. A reference's `first_mismatch` is a zero-based index
+into the native graph's `edges` and the corresponding answer array in
+`<case>/graph-review/reference-resolution/execution/stdout.log`. The
+optional second Node uses `node_current-resolution`.
 
 #### Run a locked npm project directly from cached archives
 

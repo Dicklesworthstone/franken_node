@@ -45,6 +45,9 @@ then require that exact graph for every selected native policy.
 Alternatively, --verify-native-graph exports and replays a private source
 capsule before guest execution. It accepts engine-validated builtin and
 sealed error routes and checks the capsule against each worker admission.
+On captured npm projects, --verify-node-resolution also asks each Node
+reference to resolve the reported requests before any application code runs.
+It checks the reported edges only, not completeness or dynamic execution.
 Use --verify-native-replay to retain sensitive replay inputs as well and
 require an authenticated replay of the completed guest and original policy.
 For a single selected project, --frozen-module-graph-hash also pins that graph
@@ -1461,9 +1464,130 @@ def replay_native_graph(graph: dict, binary: Path, capsule: Path, limits: dict) 
                         "graph_input_hash": graph["input_hash"]}}
 
 
+# Keep package names and paths in stdin. Node receives no native answers and
+# never imports the requested modules. The second parent argument to
+# import.meta.resolve needs --experimental-import-meta-resolve on Node 25/26.
+NODE_RESOLUTION = """
+import {readFileSync, statSync} from 'node:fs';
+import {createRequire, isBuiltin} from 'node:module';
+import {isAbsolute, relative, resolve, sep} from 'node:path';
+import {fileURLToPath, pathToFileURL} from 'node:url';
+const parent = pathToFileURL(resolve('probe/parent.mjs')).href;
+if (import.meta.resolve('./child.mjs', parent) !== new URL('./child.mjs', parent).href)
+    throw new Error('Node ignored the importer URL');
+const requests = JSON.parse(readFileSync(0, 'utf8'));
+const answers = requests.map(([mode, importer, name]) => {
+    try {
+        const from = resolve(importer);
+        const target = mode === 'require' ? createRequire(from).resolve(name)
+                                          : import.meta.resolve(name, pathToFileURL(from).href);
+        if (isBuiltin(target)) return ['builtin', target.replace(/^node:/, '')];
+        let file = target;
+        if (mode === 'import') {
+            const url = new URL(target);
+            if (url.protocol !== 'file:' || url.search || url.hash) return ['unsupported'];
+            file = fileURLToPath(url);
+        }
+        const path = relative(process.cwd(), file);
+        if (isAbsolute(path) || path === '..' || path.startsWith('..' + sep)) return ['outside'];
+        // import.meta.resolve can return a URL for a nonexistent file.
+        if (!statSync(file).isFile()) return ['not_file'];
+        return ['file', path.split(sep).join('/')];
+    } catch (error) {
+        return ['error', error.code];
+    }
+});
+console.log(JSON.stringify(answers));
+"""
+
+
+def node_lookup(edge: dict, root: PurePosixPath, files: dict) -> tuple[list[str], list[str]] | None:
+    """Translate a literal file lookup without guessing at alternate resolution bases."""
+    # Additional fields may describe a transformed request, a different
+    # search base, or URL metadata. None can be treated as a plain lookup.
+    if edge.keys() - {"importer", "site", "kind", "deferred_or_conditional", "specifier", "conditions",
+                      "state", "target", "error", "mappings"}:
+        return None
+    if edge["kind"] in ("require", "require_resolve"):
+        mode = "require"
+    elif edge["kind"] in ("static_import", "reexport", "dynamic_import"):
+        mode = "import"
+    else:
+        return None
+    name = edge["specifier"]
+    importer = str(root / relative_path(edge["importer"]["path"]))
+    if (importer not in files or edge["importer"]["url_suffix"] or not isinstance(name, str)
+            or not name or "\\" in name or name.startswith("/") or (":" in name and not name.startswith("node:"))):
+        return None
+    if name.startswith("."):
+        relative = posixpath.normpath(posixpath.join(posixpath.dirname(importer), name))
+        if relative == ".." or relative.startswith("../"):
+            return None
+    request = [mode, importer, name]
+    if edge["state"] == "runtime_required":
+        return request, ["builtin", name.removeprefix("node:")]
+    if edge["state"] == "unresolved":
+        return request, ["error", edge["error"]["code"]]
+    if edge["state"] != "resolved" or not edge["target"] or edge["target"]["url_suffix"]:
+        return None
+    target = str(root / relative_path(edge["target"]["path"]))
+    return (request, ["file", target]) if target in files else None
+
+
+def compare_node_resolution(graph: dict, case: dict, references: dict[str, Path], directory: Path,
+                            limits: dict, output_dirs: Sequence[str]) -> dict:
+    """Resolve the same ordered requests in fresh copies, without evaluating the guest."""
+    root, _ = graph_operands(case)
+    requests, expected = [], []
+    for index, edge in enumerate(graph["edges"]):
+        lookup = node_lookup(edge, root, case["files"])
+        if lookup is None:
+            return {"status": "unsupported_edge", "edge_index": index}
+        request, answer = lookup
+        requests.append(request)
+        expected.append(answer)
+    if not requests:
+        return {"status": "no_edges"}
+    data = encoded(requests)
+    if len(data) > MAX_MANIFEST_BYTES:
+        return {"status": "request_limit"}
+    checks = {}
+    summary = {"status": "incomplete", "requests_sha256": digest(data), "edges": len(requests),
+               "expected_sha256": digest(encoded(expected)), "references": checks}
+    roles = ["reference", "node_current"] if "node_current" in references else ["reference"]
+    for role in roles:
+        if role not in references or limits["cancellation"].signum is not None:
+            return summary
+        folder = directory / (role + "-resolution")
+        workspace = folder / "project"
+        stage(case, workspace, output_dirs)
+        command = [str(references[role]), "--no-global-search-paths", "--experimental-import-meta-resolve",
+                   *(f"--conditions={name}" for name in case.get("conditions", [])),
+                   "--input-type=module", "--eval", NODE_RESOLUTION]
+        receipt = supervise(command, folder / "execution", cwd=workspace, stdin_data=data, **limits)
+        check = checks[role] = {"status": "incomplete", "observation": transcript_leg(observation(receipt))}
+        if (receipt["outcome"] != "completed" or receipt["runtime_exit_code"] != 0
+                or not receipt["output_complete"] or not receipt["stdin_delivery_complete"]):
+            continue
+        try:
+            observed = read_manifest(Path(receipt["stdout_path"]))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(observed, list) or len(observed) != len(expected):
+            continue
+        different = [i for i, answer in enumerate(observed) if answer != expected[i]]
+        check.update(status="mismatch" if different else "matched", matched=len(expected) - len(different),
+                     observed_sha256=digest(encoded(observed)))
+        if different:
+            check["first_mismatch"] = different[0]
+    if all(check["status"] != "incomplete" for check in checks.values()):
+        summary["status"] = "matched" if all(c["status"] == "matched" for c in checks.values()) else "mismatch"
+    return summary
+
+
 def review_module_graph(case: dict, binary: Path, directory: Path, limits: dict,
                         output_dirs: Sequence[str], contained: bool, pin: str | None,
-                        *, native: bool = False) -> dict:
+                        *, native: bool = False, node_references: dict[str, Path] | None = None) -> dict:
     workspace = directory / "project"
     stage(case, workspace, output_dirs)
     root, entry = graph_operands(case)
@@ -1494,6 +1618,11 @@ def review_module_graph(case: dict, binary: Path, directory: Path, limits: dict,
             if "status" in result:
                 return result
         result.update(check_source_graph(graph, case, contained, pin, output_dirs, native_closure=native))
+        if result["status"] == "matched" and node_references is not None:
+            resolution = compare_node_resolution(graph, case, node_references, directory, limits, output_dirs)
+            result["node_resolution"] = resolution
+            if resolution["status"] != "matched":
+                result["status"] = "node_resolution_" + resolution["status"]
     except (KeyError, OSError, TypeError, ValueError, RecursionError):
         result["status"] = "invalid"
     if (result["status"] != "unresolved"
@@ -2502,7 +2631,7 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
     for field in ("installed_dependencies", "archive_dependencies", "expected_npm_tree_sha256",
                   "expected_install_sha256", "prepared_input",
                   "native_receipt_required", "frozen_modules_requested",
-                  "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph",
+                  "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph", "verify_node_resolution",
                   "scan_installed", "npm_trust_refresh", "audit_native_worker", "verify_native_replay", "output_scope_sha256"):
         if field in report:
             binding[field] = report[field]
@@ -2550,8 +2679,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
 
 def validate_graph_review_options(verify_module_graph: bool, verify_native_graph: bool) -> None:
     if verify_module_graph and verify_native_graph:
-        raise ValueError("--verify-module-graph and native graph review (including --verify-native-replay) "
-                         "are mutually exclusive")
+        raise ValueError("--verify-module-graph and native graph review (including --verify-native-replay "
+                         "and --verify-node-resolution) are mutually exclusive")
 
 
 def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
@@ -2563,8 +2692,10 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              verify_module_graph: bool = False, scan_installed: bool = False,
              refresh_scope: dict[str, str] | None = None,
              audit_native_worker: bool = False, verify_native_graph: bool = False,
-             verify_native_replay: bool = False, prepared_capsule: dict | None = None) -> dict[str, Any]:
-    verify_native_graph = verify_native_graph or prepared_capsule is not None or verify_native_replay
+             verify_native_replay: bool = False, verify_node_resolution: bool = False,
+             prepared_capsule: dict | None = None) -> dict[str, Any]:
+    verify_native_graph = (verify_native_graph or prepared_capsule is not None
+                           or verify_native_replay or verify_node_resolution)
     compare_filesystem = compare_filesystem or verify_native_replay
     validate_graph_review_options(verify_module_graph, verify_native_graph)
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
@@ -2576,7 +2707,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
         review = result["module_graph_review"] = review_module_graph(
             case, binary, directory / "graph-review", limits, output_dirs,
             frozen_module_symlinks and bool(case.get("package_links")), frozen_module_graph_hash,
-            native=verify_native_graph)
+            native=verify_native_graph, node_references=references if verify_node_resolution else None)
         if (prepared_capsule is not None and review["status"] == "matched"
                 and review.get("capsule") != prepared_capsule):
             review["status"] = "prepared_capsule_mismatch"
@@ -2739,6 +2870,7 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 verify_module_graph=report.get("verify_module_graph", False),
                 verify_native_graph=report.get("verify_native_graph", False),
                 verify_native_replay=report.get("verify_native_replay", False),
+                verify_node_resolution=report.get("verify_node_resolution", False),
                 scan_installed=report.get("scan_installed", False),
                 refresh_scope=refresh_scope,
                 prepared_capsule=report.get("prepared_input", {}).get("capsule"),
@@ -2843,7 +2975,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
                verify_module_graph: bool = False, scan_installed: bool = False,
                refresh_npm_trust: str | None = None,
                audit_native_worker: bool = False, verify_native_graph: bool = False,
-               verify_native_replay: bool = False,
+               verify_native_replay: bool = False, verify_node_resolution: bool = False,
                output_scope_file: tuple[Path, str] | None = None,
                grant_outputs: Sequence[Sequence[str]] = (),
                stage_output_dirs: Sequence[Sequence[str]] = (),
@@ -2890,14 +3022,14 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         verify_native_graph = True
     if prepare_only:
         if (scan_installed or refresh_npm_trust is not None or compare_filesystem or require_native_receipt
-                or audit_native_worker or verify_native_replay or policy != "balanced"
+                or audit_native_worker or verify_native_replay or verify_node_resolution or policy != "balanced"
                 or baseline_report is not None or reference_change is not None):
             raise ValueError("--prepare-only cannot perform trust setup, policy runs or comparison checks")
         verify_native_graph = True
     elif node is None:
         raise ValueError("project comparison requires a Node reference")
     scan_installed = scan_installed or refresh_npm_trust is not None
-    verify_native_graph = verify_native_graph or verify_native_replay
+    verify_native_graph = verify_native_graph or verify_native_replay or verify_node_resolution
     compare_filesystem = compare_filesystem or verify_native_replay
     validate_graph_review_options(verify_module_graph, verify_native_graph)
     audit_native_worker = audit_native_worker or verify_native_graph
@@ -2951,6 +3083,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
             path, pin, corpus_sha256, selection_sha256)
     if scan_installed and any("node_modules_sha256" not in case for case in cases):
         raise ValueError("--scan-installed requires a captured npm installation for every selected case")
+    if verify_node_resolution and any("node_modules_sha256" not in case for case in cases):
+        raise ValueError("--verify-node-resolution requires a captured npm installation for every selected case")
     if frozen_module_graph_hash is not None and len(cases) != 1:
         raise ValueError("--frozen-module-graph-hash requires one selected case")
     installation = None
@@ -3064,6 +3198,9 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
     if verify_native_graph:
         report["verify_native_graph"] = True
         report["claim_scope"] += "; source capsule replay and native admission comparison"
+    if verify_node_resolution:
+        report["verify_node_resolution"] = True
+        report["claim_scope"] += "; Node resolution of reported npm project edges only"
     if verify_native_replay:
         report["verify_native_replay"] = True
         report["claim_scope"] += "; private incident re-execution and policy comparison for each matched run only"
@@ -3254,6 +3391,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     review.add_argument("--verify-native-graph", action="store_true",
                         help="export and replay a private source capsule before guest execution, pin its graph "
                              "and check every worker admission. Implies --audit-native-worker.")
+    parser.add_argument("--verify-node-resolution", action="store_true",
+                        help="compare all reported npm project edges with Node resolution before guest execution. "
+                             "Implies --verify-native-graph.")
     parser.add_argument("--verify-native-replay", action="store_true",
                         help="retain private guest inputs, export an incident and require authenticated guest "
                              "and policy replay. Implies --verify-native-graph and --compare-filesystem.")
@@ -3323,7 +3463,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 require_native_receipt=args.require_native_receipt,
                 frozen_modules=args.frozen_modules, frozen_module_graph_hash=args.frozen_module_graph_hash,
                 verify_module_graph=args.verify_module_graph, verify_native_graph=args.verify_native_graph,
-                verify_native_replay=args.verify_native_replay,
+                verify_native_replay=args.verify_native_replay, verify_node_resolution=args.verify_node_resolution,
                 scan_installed=args.scan_installed,
                 refresh_npm_trust=args.refresh_npm_trust[0] if args.refresh_npm_trust else None,
                 audit_native_worker=args.audit_native_worker,

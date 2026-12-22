@@ -608,7 +608,8 @@ def test_native_repeated_contracts_compare_both_entries_and_prepare_only_the_sel
                "--project-contract", str(module), "--omit-dev"]
     archive = tmp_path / "archive"
     assert runner.main([*capture, "--from-npm-cache", str(npm), "--artifacts-dir", str(archive),
-                        "--verify-native-replay", "--case", "use-import", "--case", "use-require"]) == 0
+                        "--verify-native-replay", "--verify-node-resolution",
+                        "--case", "use-import", "--case", "use-require"]) == 0
     comparison = json.loads(capsys.readouterr().out)
     assert comparison["selected_case_count"] == comparison["passing_cases"] == 2
     assert [row["id"] for row in comparison["results"]] == ["use-require", "use-import"]
@@ -617,6 +618,17 @@ def test_native_repeated_contracts_compare_both_entries_and_prepare_only_the_sel
     records = [json.loads(line) for line in (archive / "observations.jsonl").read_bytes().splitlines()]
     assert [row["id"] for row in records] == ["use-require", "use-import"]
     assert records[0]["module_graph_review"]["input_hash"] != records[1]["module_graph_review"]["input_hash"]
+    for row, expected in zip(records, [
+        ["@fixture/dual/main.cjs", "leaf/index.js", "extra/index.js",
+         "@fixture/dual/node_modules/leaf/index.js", "peer/index.js"],
+        ["@fixture/dual/main.mjs"],
+    ], strict=True):
+        proof = row["module_graph_review"]["node_resolution"]
+        assert row["verify_node_resolution"] and proof["status"] == "matched"
+        assert proof["references"]["reference"]["matched"] == len(expected)
+        assert str(tmp_path) not in json.dumps(proof)
+        answers = archive / row["id"] / "graph-review/reference-resolution/execution/stdout.log"
+        assert sorted(json.loads(answers.read_bytes())) == sorted(["file", "node_modules/" + p] for p in expected)
     for row, output in zip(records, [b"require:inner:peer:outer:optional\n", b"import\n"], strict=True):
         assert row["archive_dependencies"]["install_sha256"] == installed["install_sha256"]
         assert row["candidate"]["native_replay"]["status"] == "matched"
@@ -646,6 +658,73 @@ def test_native_repeated_contracts_compare_both_entries_and_prepare_only_the_sel
     assert [row["id"] for row in result["results"]] == ["use-import"]
     assert result["selection"] == review["selection"] and not (dest / "use-require").exists()
     assert result["native_replay_counts"]["balanced"]["matched"] == 1
+
+
+def test_native_node_resolution_distinguishes_equal_output_routes_and_bounds_observation(
+        tmp_path, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    manifest = json.loads((project / "package.json").read_bytes())
+    manifest["imports"] = {"#impl": {"custom": "./custom.mjs", "default": "./ordinary.mjs"}}
+    (project / "package.json").write_text(json.dumps(manifest))
+    (project / "src").mkdir()
+    (project / "src/entry.mjs").write_text('import "./load.mjs";\n')
+    (project / "src/load.mjs").write_text('import "#impl";\n')
+    for name in ("ordinary.mjs", "custom.mjs"):
+        (project / name).write_text('console.log("same");\n')
+    request = project_request(tmp_path, "src/entry.mjs", ["src", "ordinary.mjs", "custom.mjs"])
+    inputs = runner.capture_project(project, request, include_installed=True)
+    case, = inputs["cases"]
+    case["conditions"] = ["custom"]
+    case["expected"]["stdout"] = "same\n"
+    node = runner.executable("node")
+    output = tmp_path / "comparison"
+    report = runner.run_corpus(inputs, native_scanner_binary, node, output, verify_node_resolution=True)
+    row, = report["results"]
+    assert report["verdict"] == "PASS", row
+    assert report["verify_native_graph"] and row["candidate"]["worker_audit"]["capsule_matched"]
+    graph_dir = output / case["id"] / "graph-review"
+    graph = runner.read_manifest(graph_dir / "replay/execution/stdout.log")
+    assert [edge["target"]["path"] for edge in graph["edges"]] == ["src/load.mjs", "custom.mjs"]
+    # Independently measure the alternate branch. Ordinary stdout parity
+    # would miss the fact that the second request selects another file.
+    plain = subprocess.run([str(node), "--no-global-search-paths", "src/entry.mjs"], cwd=project,
+                           capture_output=True, check=True, timeout=10)
+    assert plain.stdout == (output / case["id"] / "reference/execution/stdout.log").read_bytes() == b"same\n"
+    limits = {"cancellation": runner.Cancellation(), "wall_time_ms": 10000}
+    stale = runner.compare_node_resolution(graph, {**case, "conditions": []}, {"reference": node},
+                                            tmp_path / "stale", limits, ())
+    check = stale["references"]["reference"]
+    assert stale["status"] == "mismatch" and check["first_mismatch"] == 1 and check["matched"] == 1
+    assert runner.read_manifest(tmp_path / "stale/reference-resolution/execution/stdout.log") == [
+        ["file", "src/load.mjs"], ["file", "ordinary.mjs"]]
+    limited = runner.compare_node_resolution(graph, case, {"reference": node}, tmp_path / "short",
+                                              {**limits, "max_output_bytes": 4}, ())
+    assert limited["status"] == "incomplete"
+    assert not limited["references"]["reference"]["observation"]["output_complete"]
+
+
+def test_node_resolution_rejects_empty_unsupported_or_unbound_graphs_before_any_guest(
+        tmp_path, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    node = runner.executable("node")
+    request = project_request(tmp_path, "main.mjs", ["main.mjs", "main.js"])
+    with pytest.raises(ValueError, match="captured npm"):
+        runner.run_corpus(runner.capture_project(project, request), native_scanner_binary, node, tmp_path / "plain",
+                          verify_node_resolution=True)
+    for kind, source in [("no_edges", 'console.log("import");'),
+                         ("unsupported_edge", 'import.meta.resolve("./main.js"); console.log("import");')]:
+        (project / "main.mjs").write_text(source)
+        corpus = runner.capture_project(project, request, include_installed=True)
+        dest = tmp_path / kind
+        report = runner.run_corpus(corpus, native_scanner_binary, node, dest, verify_node_resolution=True)
+        row, = report["results"]
+        assert report["verdict"] == "FAIL" and row["verdict"] == "ERROR"
+        assert row["module_graph_review"]["status"] == "node_resolution_" + kind
+        assert not (dest / row["id"] / "reference").exists() and not (dest / row["id"] / "candidate").exists()
+        record = json.loads((dest / "observations.jsonl").read_bytes())
+        assert record["phase"] == "module_graph_review" and record["references"] == {}
 
 
 @pytest.mark.parametrize("version", [2, 3])
@@ -1095,7 +1174,8 @@ def test_prepare_only_rejects_execution_options_and_partial_inputs(tmp_path, cap
     args = ["--project-dir", str(project), "--project-contract", str(project_request(tmp_path)),
             "--from-npm-cache", str(cache), "--prepare-only", "--bin", sys.executable,
             "--node", str(tmp_path / "no-node"), "--artifacts-dir", str(dest)]
-    for opts in (["--verify-native-replay"], ["--refresh-npm-trust", "0" * 64], ["--policy", "all"],
+    for opts in (["--verify-native-replay"], ["--verify-node-resolution"],
+                 ["--refresh-npm-trust", "0" * 64], ["--policy", "all"],
                  ["--scan-installed"], ["--require-native-receipt"], ["--audit-native-worker"]):
         assert runner.main([*args, *opts]) == 2
         error = json.loads(capsys.readouterr().out)
@@ -1534,6 +1614,7 @@ console.log(require("@fixture/dual") + ":" + extra);
     dest = tmp_path / "verified"
     status = runner.main(["--project-dir", str(project), "--project-contract", str(request),
                           "--verify-installed-cache", str(cache), *options, "--verify-native-graph",
+                          "--verify-node-resolution",
                           "--bin", os.environ["FRANKEN_NODE_BIN"], "--artifacts-dir", str(dest)])
     checked = json.loads(capsys.readouterr().out)
     assert status == 0 and checked["verdict"] == "PASS", checked["results"]
@@ -1547,6 +1628,9 @@ console.log(require("@fixture/dual") + ":" + extra);
     graph = runner.read_manifest(path / "graph-review/replay/execution/stdout.log")
     edge, = [e for e in graph["edges"] if e["specifier"] == "extra"]
     assert edge["target"] is None and edge["error"]["code"] == "MODULE_NOT_FOUND"
+    answers = runner.read_manifest(path / "graph-review/reference-resolution/execution/stdout.log")
+    assert answers[graph["edges"].index(edge)] == ["error", "MODULE_NOT_FOUND"]
+    assert row["module_graph_review"]["node_resolution"]["status"] == "matched"
     for role in ("candidate", "reference"):
         assert (path / role / "execution/stdout.log").read_bytes() == b"require:inner:peer:fallback\n"
         assert read_tree(path / role / "project") == read_tree(project)
