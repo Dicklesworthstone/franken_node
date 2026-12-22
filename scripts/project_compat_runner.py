@@ -14,6 +14,11 @@ ids or an invalid manifest reject the collection before any runtime starts.
 Use --project-dir with --project-contract to capture selected files and
 installed packages from a local project. The saved corpus.json can be replayed
 without access to the original project.
+Use --prepare-only to freeze a single project, export the native source
+capsule and reconstruct it offline without starting any guest or reference.
+This produces preparation.json and corpus.json, with no comparison verdict.
+Use --prepared-project DIR SHA256 to run that corpus after checking the
+independently retained preparation digest and reconstructing its native graph.
 For a locked npm installation, add --verify-installed-cache DIR to include the
 root manifest, lock and entire node_modules tree. To assemble the staged
 tree directly from locked archives, use --from-locked-cache DIR or
@@ -58,7 +63,8 @@ assertions authorize a write. To repeat a reviewed set of these requests,
 use --output-scope FILE SHA256 with its exact byte digest and the same
 corpus and case selection. The runner never discovers permissions in a project.
 
-The artifact directory must be new. Exit 0 means every selected case passed;
+The artifact directory must be new. Exit 0 means every selected case passed
+or the requested preparation completed without guest execution;
 1 means a case/setup/reference failure or inconclusive reference disagreement;
 2 means invalid input or missing prerequisites. Individual case failures retain
 all completed runtime observations and do not stop later cases.
@@ -113,6 +119,7 @@ CAPTURE_SCHEMA = "franken-node/project-compat-capture/v1"
 OUTPUT_SCOPE_SCHEMA = "franken-node/project-output-scope/v1"
 REPORT_SCHEMA = "franken-node/project-compat-report/v1"
 MATRIX_REPORT_SCHEMA = "franken-node/project-compat-matrix-report/v1"
+PREPARATION_SCHEMA = "franken-node/project-preparation/v1"
 TRANSCRIPT_SCHEMA = "franken-node/project-compat-observation/v1"
 POLICIES = ("balanced", "strict", "legacy-risky")
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
@@ -131,6 +138,11 @@ VIRTUAL_STORE_PACKAGE = re.compile(
 
 def digest(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def matches_sha256(observed: str, expected: object) -> bool:
+    return (isinstance(expected, str) and SHA256_PIN.fullmatch(expected) is not None
+            and hmac.compare_digest(observed, expected))
 
 
 def encoded(value: Any) -> bytes:
@@ -1521,15 +1533,14 @@ def observe_native_receipt(workspace: Path, entry: str, policy: str, exit_code: 
         return {"status": "invalid"}
 
 
-def npm_refresh_scope(cases: list[dict], pin: str, cancellation: Cancellation) -> dict[str, str]:
-    """Derive the exact disclosures from the pinned lock, including omitted packages."""
-    if len(cases) != 1 or "node_modules_sha256" not in cases[0]:
-        raise ValueError("--refresh-npm-trust requires one captured npm project")
-    files = cases[0]["files"]
+def npm_refresh_inventory(case: dict, cancellation: Cancellation, pin: str | None = None) -> dict:
+    """Derive proposed disclosures from all lock placements, including omitted packages."""
+    files = case["files"]
     name = next(key for key in locked.LOCK_NAMES if key in files)
     raw = content_bytes(files[name], name)
-    if (not isinstance(pin, str) or not re.fullmatch(r"[a-f0-9]{64}", pin)
-            or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), pin)):
+    lock_sha256 = hashlib.sha256(raw).hexdigest()
+    if pin is not None and (not isinstance(pin, str) or not re.fullmatch(r"[a-f0-9]{64}", pin)
+                            or not hmac.compare_digest(lock_sha256, pin)):
         raise ValueError("--refresh-npm-trust requires the reviewed lock_sha256")
 
     def checkpoint():
@@ -1538,14 +1549,29 @@ def npm_refresh_scope(cases: list[dict], pin: str, cancellation: Cancellation) -
 
     checkpoint()
     inputs = (name, content_bytes(files["package.json"], "package.json"), raw)
-    placements, _, _, _ = locked.plan(inputs, checkpoint, no_bin_links=True)
-    if not placements:
-        raise ValueError("--refresh-npm-trust needs a nonempty lock")
-    packages = {}
+    placements, _, routes, _ = locked.plan(inputs, checkpoint, no_bin_links=True)
+    versions = {}
     for package in placements.values():
-        if packages.setdefault(package["name"], package["version"]) != package["version"]:
-            raise ValueError("--refresh-npm-trust cannot cover multiple versions of one npm package")
-    return packages
+        versions.setdefault(package["name"], set()).add(package["version"])
+    missing = [route for route in routes if route["to"] is None]
+    return {"lock": name, "lock_sha256": lock_sha256,
+            "versions": {key: sorted(versions[key]) for key in sorted(versions)},
+            "missing_optional_requests": len(missing),
+            "missing_optional_names": sorted({route["name"] for route in missing}),
+            "multiple_versions": any(len(values) > 1 for values in versions.values())}
+
+
+def npm_refresh_scope(cases: list[dict], pin: str, cancellation: Cancellation) -> dict[str, str]:
+    if len(cases) != 1 or "node_modules_sha256" not in cases[0]:
+        raise ValueError("--refresh-npm-trust requires one captured npm project")
+    if pin is None:
+        raise ValueError("--refresh-npm-trust requires the reviewed lock_sha256")
+    inventory = npm_refresh_inventory(cases[0], cancellation, pin)
+    if not inventory["versions"]:
+        raise ValueError("--refresh-npm-trust needs a nonempty lock")
+    if inventory["multiple_versions"]:
+        raise ValueError("--refresh-npm-trust cannot cover multiple versions of one npm package")
+    return {key: versions[0] for key, versions in inventory["versions"].items()}
 
 
 def offline_scan_summary(setup: dict, workspace: Path, policy: str,
@@ -2388,7 +2414,7 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
         "output_grants_sha256": report.get("output_grants_sha256"),
         "staged_output_dirs_sha256": report.get("staged_output_dirs_sha256"),
     }
-    for field in ("installed_dependencies", "archive_dependencies", "expected_npm_tree_sha256",
+    for field in ("installed_dependencies", "archive_dependencies", "expected_npm_tree_sha256", "prepared_input",
                   "native_receipt_required", "frozen_modules_requested",
                   "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph",
                   "scan_installed", "npm_trust_refresh", "audit_native_worker", "verify_native_replay", "output_scope_sha256"):
@@ -2451,8 +2477,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              verify_module_graph: bool = False, scan_installed: bool = False,
              refresh_scope: dict[str, str] | None = None,
              audit_native_worker: bool = False, verify_native_graph: bool = False,
-             verify_native_replay: bool = False) -> dict[str, Any]:
-    verify_native_graph = verify_native_graph or verify_native_replay
+             verify_native_replay: bool = False, prepared_capsule: dict | None = None) -> dict[str, Any]:
+    verify_native_graph = verify_native_graph or prepared_capsule is not None or verify_native_replay
     compare_filesystem = compare_filesystem or verify_native_replay
     validate_graph_review_options(verify_module_graph, verify_native_graph)
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
@@ -2465,6 +2491,9 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             case, binary, directory / "graph-review", limits, output_dirs,
             frozen_module_symlinks and bool(case.get("package_links")), frozen_module_graph_hash,
             native=verify_native_graph)
+        if (prepared_capsule is not None and review["status"] == "matched"
+                and review.get("capsule") != prepared_capsule):
+            review["status"] = "prepared_capsule_mismatch"
         if review["status"] != "matched" or limits["cancellation"].signum is not None:
             # Like staging failures, this shared failure applies to every policy.
             result["verdict"] = "CANCELLED" if limits["cancellation"].signum is not None else "ERROR"
@@ -2610,6 +2639,7 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 verify_native_replay=report.get("verify_native_replay", False),
                 scan_installed=report.get("scan_installed", False),
                 refresh_scope=refresh_scope,
+                prepared_capsule=report.get("prepared_input", {}).get("capsule"),
                 audit_native_worker=report.get("audit_native_worker", False),
             )
         except (OSError, ValueError) as error:
@@ -2619,7 +2649,85 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
         publish_report(artifacts / "report.json", report)
 
 
-def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path, *,
+def prepare_project(case: dict, artifacts: Path, report: dict, limits: dict,
+                    revision: dict | None, graph_pin: str | None) -> dict:
+    """Freeze and replay the private source capsule. No guest or reference admission."""
+    path = artifacts / "preparation.json"
+    candidate = report["candidate"]
+    binary = Path(candidate["path"])
+    cancellation = limits["cancellation"]
+    report.update(schema_version=PREPARATION_SCHEMA, verdict="PREPARING", execution_performed=False,
+                  claim_scope="captured inputs and offline native source graph only")
+    publish_report(path, report)
+    try:
+        if "node_modules_sha256" in case:
+            report["npm_tree_sha256"] = case["node_modules_sha256"]
+            report["npm_refresh_inventory"] = npm_refresh_inventory(case, cancellation)
+        probe_runtimes(report, path, {"candidate": candidate}, limits, revision, None, None)
+        if cancellation.signum is None and not report["provenance_errors"]:
+            contained = report["frozen_module_symlinks_requested"] and bool(case.get("package_links"))
+            dirs = report.get("staged_output_dirs", {}).get(case["id"], ())
+            review = report["module_graph_review"] = review_module_graph(
+                case, binary, artifacts / "graph-review", limits, dirs, contained, graph_pin, native=True)
+            if review["status"] != "matched":
+                report["detail"] = "native graph review " + review["status"]
+            if fingerprint(binary) != candidate:
+                report["provenance_errors"].append("candidate binary changed during preparation")
+            saved = locked.read_file(artifacts / "corpus.json", MAX_MANIFEST_BYTES)
+            if not matches_sha256(digest(saved), report["corpus_sha256"]):
+                report["detail"] = "frozen corpus changed during preparation"
+    except (OSError, ValueError, locked.Refusal) as error:
+        report["detail"] = str(error)
+    if cancellation.signum is not None:
+        report["verdict"] = "CANCELLED"
+    elif report["provenance_errors"] or "detail" in report or "module_graph_review" not in report:
+        report["verdict"] = "ERROR"
+    else:
+        report["verdict"] = "PREPARED"
+    report["finished_at"] = datetime.now(timezone.utc).isoformat()
+    if report["verdict"] == "PREPARED" and len(encoded(report)) > MAX_MANIFEST_BYTES:
+        report.update(verdict="ERROR", detail="preparation exceeds the replay manifest size limit")
+    publish_report(path, report)
+    return report
+
+
+def load_prepared_project(directory: Path, pin: str) -> tuple[dict, dict]:
+    """Consume only fixed local files. The preparation never selects executables or grants."""
+    if not SHA256_PIN.fullmatch(pin):
+        raise ValueError("--prepared-project requires sha256: and 64 lowercase hex digits")
+    if directory.is_symlink() or (directory / "graph-review").is_symlink():
+        raise ValueError("prepared project directories cannot be symlinks")
+    raw = locked.read_file(directory / "preparation.json", MAX_MANIFEST_BYTES)
+    if not hmac.compare_digest(digest(raw), pin):
+        raise ValueError("preparation.json differs from the reviewed digest")
+    report = json.loads(raw, object_pairs_hook=unique_pairs)
+    if (not isinstance(report, dict) or report.get("schema_version") != PREPARATION_SCHEMA
+            or report.get("verdict") != "PREPARED" or report.get("execution_performed") is not False
+            or report.get("provenance_errors") != [] or type(report.get("frozen_module_symlinks_requested")) is not bool):
+        raise ValueError("expected a completed, source-only preparation")
+    data = locked.read_file(directory / "corpus.json", MAX_MANIFEST_BYTES)
+    if not matches_sha256(digest(data), report.get("corpus_sha256")):
+        raise ValueError("corpus.json differs from the prepared input")
+    corpus = validate_corpus(json.loads(data, object_pairs_hook=unique_pairs))
+    cases, selection, selection_hash = select_cases(corpus, (), None)
+    if (len(cases) != 1 or encoded(corpus) != data or selection != report.get("selection")
+            or not matches_sha256(selection_hash, report.get("selection_sha256"))
+            or cases[0].get("node_modules_sha256") != report.get("npm_tree_sha256")):
+        raise ValueError("prepared project selection mismatch")
+    review = report.get("module_graph_review")
+    if (not isinstance(review, dict) or review.get("status") != "matched"
+            or review.get("capsule_closure_verified") is not True
+            or not isinstance(review.get("input_hash"), str) or not SHA256_PIN.fullmatch(review["input_hash"])):
+        raise ValueError("missing verified native graph in preparation")
+    commitment, size = capsule_commitment(directory / "graph-review/source.capsule")
+    capsule = {"capsule_digest": commitment, "capsule_bytes": size, "graph_input_hash": review["input_hash"]}
+    if review.get("capsule") != capsule:
+        raise ValueError("source capsule differs from preparation")
+    return corpus, {"preparation_sha256": pin, "capsule": capsule, "report": report}
+
+
+def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifacts: Path, *,
+               prepare_only: bool = False, prepared: dict | None = None,
                bun: Path | None = None, node_current: Path | None = None,
                policy: str = "balanced", selected: Sequence[str] = (),
                frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
@@ -2648,6 +2756,38 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                reference_change: str | None = None) -> dict[str, Any]:
     validate_corpus(corpus)
     reject_runtime_overrides()
+    if prepared is not None:
+        if prepare_only or archive_project is not None or installed_project is not None:
+            raise ValueError("--prepared-project cannot be combined with preparation or capture")
+        previous = prepared["report"]
+        graph_pin = prepared["capsule"]["graph_input_hash"]
+        if frozen_module_graph_hash is not None and frozen_module_graph_hash != graph_pin:
+            raise ValueError("requested graph differs from preparation")
+        frozen_module_graph_hash = graph_pin
+        if frozen_module_symlinks != previous["frozen_module_symlinks_requested"]:
+            raise ValueError("repeat the reviewed --frozen-module-symlinks setting")
+        if previous.get("candidate_source_binding") == "matched_embedded_revisions":
+            probe = previous.get("source_probe")
+            source = probe.get("expected") if isinstance(probe, dict) else None
+            if not isinstance(source, dict) or probe.get("matched") is not True:
+                raise ValueError("missing prepared source revisions")
+            pins = [source.get("franken_node_commit"), source.get("franken_engine_commit")]
+            if expected_source is not None and list(expected_source) != pins:
+                raise ValueError("requested source revisions differ from preparation")
+            expected_source = pins
+        elif previous.get("candidate_source_binding") != "not_established_by_this_runner" or "source_probe" in previous:
+            raise ValueError("invalid prepared source binding")
+        verify_native_graph = True
+    if prepare_only:
+        if len(corpus["cases"]) != 1:
+            raise ValueError("--prepare-only requires one project in the input corpus")
+        if (scan_installed or refresh_npm_trust is not None or compare_filesystem or require_native_receipt
+                or audit_native_worker or verify_native_replay or policy != "balanced"
+                or baseline_report is not None or reference_change is not None):
+            raise ValueError("--prepare-only cannot perform trust setup, policy runs or comparison checks")
+        verify_native_graph = True
+    elif node is None:
+        raise ValueError("project comparison requires a Node reference")
     scan_installed = scan_installed or refresh_npm_trust is not None
     verify_native_graph = verify_native_graph or verify_native_replay
     compare_filesystem = compare_filesystem or verify_native_replay
@@ -2664,7 +2804,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     revision = None
     if expected_source is not None:
         if (len(expected_source) != 2
-                or any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in expected_source)):
+                or any(not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in expected_source)):
             raise ValueError("--expect-source requires full lowercase product and engine Git SHAs")
         revision = {"schema_version": "franken-node/source-revision/v1",
                     "franken_node_commit": expected_source[0],
@@ -2710,6 +2850,13 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                                                 omit_optional=omit_optional, no_bin_links=no_bin_links)
     scope = output_scope(cases, grant_outputs, stage_output_dirs, grant_output_roots,
                          expected_output_grants_sha256, expected_staged_output_dirs_sha256)
+    if prepared is not None:
+        if (not matches_sha256(corpus_sha256, previous["corpus_sha256"])
+                or not matches_sha256(selection_sha256, previous["selection_sha256"])):
+            raise ValueError("prepared project input changed")
+        for field in ("output_grants_sha256", "staged_output_dirs_sha256"):
+            if scope.get(field) != previous.get(field):
+                raise ValueError("repeat the exact reviewed output grants and staged directories")
     if output_scope_file is not None:
         if not scope:
             raise ValueError("--output-scope contains no requests")
@@ -2725,30 +2872,38 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
             raise ValueError("--reference-change needs a baseline and a nonempty reason")
     baseline = (load_reference_baseline(baseline_report, bun is not None, node_current is not None)
                 if baseline_report else None)
-    references = {"reference": node}
-    if node_current is not None:
-        references["node_current"] = node_current
-    if bun is not None:
-        references["bun"] = bun
+    references = {}
+    if not prepare_only:
+        references["reference"] = node
+        if node_current is not None:
+            references["node_current"] = node_current
+        if bun is not None:
+            references["bun"] = bun
     identities = runtime_identities(binary, references)
+    if prepared is not None:
+        candidate = previous.get("candidate")
+        if (not isinstance(candidate, dict)
+                or not matches_sha256(identities["candidate"]["sha256"], candidate.get("sha256"))):
+            raise ValueError("candidate binary differs from preparation")
     artifacts = artifacts.resolve()
     if any("node_modules_sha256" in case for case in cases):
         check_staging_ancestors(artifacts)
         inputs = installed_project or (archive_project[:2] if archive_project else ())
         if any(artifacts.is_relative_to(path.resolve()) for path in inputs):
             raise ValueError("choose --artifacts-dir outside the project and offline cache")
-    artifacts.mkdir(mode=0o700 if verify_native_replay or archives or refresh_scope else 0o777,
+    artifacts.mkdir(mode=0o700 if prepare_only or prepared or verify_native_replay or archives or refresh_scope else 0o777,
                     parents=True, exist_ok=False)
-    (artifacts / "corpus.json").write_bytes(encoded(corpus))
+    if prepare_only or prepared is not None:
+        publish_report(artifacts / "corpus.json", corpus)
+    else:
+        (artifacts / "corpus.json").write_bytes(encoded(corpus))
+    limits = {"wall_time_ms": wall_time_ms, "max_output_bytes": max_output_bytes,
+              "cancellation": cancellation}
     report: dict[str, Any] = {
-        "schema_version": MATRIX_REPORT_SCHEMA if policy == "all" else REPORT_SCHEMA,
-        "verdict": "RUNNING", "policy": policy,
         "frozen_module_symlinks_requested": frozen_module_symlinks,
-        "oracle": oracle_name(bun is not None, node_current is not None),
         "corpus_sha256": corpus_sha256, "corpus_case_count": len(corpus["cases"]),
         "selection_sha256": selection_sha256, "selection": selection,
         "selected_case_count": len(cases), "candidate": identities["candidate"],
-        "reference": identities["reference"], "results": [],
         "runner": fingerprint(Path(__file__)),
         "watchdog": fingerprint(Path(supervise.__code__.co_filename)),
         "started_at": datetime.now(timezone.utc).isoformat(),
@@ -2759,7 +2914,6 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         "runtime_versions": {}, "provenance_errors": [],
         "limits": {"wall_time_ms": wall_time_ms, "max_output_bytes_per_stream": max_output_bytes},
         "environment_scope": "inherited; loader overrides rejected; not a hermetic environment replay",
-        "claim_scope": "selected project cases only; not the micro-corpus compatibility score",
     }
     report.update(scope)
     if installation is not None:
@@ -2768,6 +2922,15 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         report["expected_npm_tree_sha256"] = expected_npm_tree_sha256
     if archives is not None:
         report["archive_dependencies"] = archives
+    if prepare_only:
+        return prepare_project(cases[0], artifacts, report, limits, revision, frozen_module_graph_hash)
+    if prepared is not None:
+        report["prepared_input"] = {key: prepared[key] for key in ("preparation_sha256", "capsule")}
+    report.update(schema_version=MATRIX_REPORT_SCHEMA if policy == "all" else REPORT_SCHEMA,
+                  verdict="RUNNING", policy=policy, oracle=oracle_name(bun is not None, node_current is not None),
+                  reference=identities["reference"], results=[],
+                  claim_scope="selected project cases only; not the micro-corpus compatibility score")
+    if archives is not None:
         report["claim_scope"] += "; staged from verified offline archives, local installation not inspected"
     if scan_installed:
         report["scan_installed"] = True
@@ -2822,8 +2985,6 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     if policy == "all":
         report["policies"] = list(POLICIES)
         report["headline_policy"] = "balanced"
-    limits = {"wall_time_ms": wall_time_ms, "max_output_bytes": max_output_bytes,
-              "cancellation": cancellation}
     report_path = artifacts / "report.json"
     publish_report(report_path, report)
     probe_runtimes(report, report_path, identities, limits, revision, baseline, reference_change)
@@ -2921,8 +3082,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--corpus", type=Path, help="one project manifest (the default corpus when omitted)")
     inputs.add_argument("--corpus-dir", type=Path, help="all JSON project manifests in this directory")
+    inputs.add_argument("--prepared-project", nargs=2, action="append", metavar=("DIR", "SHA256"),
+                        help="run a prepared corpus using the independently retained sha256: digest of "
+                             "preparation.json. Recheck the binary, source capsule and output scope.")
     inputs.add_argument("--project-dir", type=Path, help="capture selected inputs from this project on disk")
     parser.add_argument("--project-contract", type=Path, help="capture contract with sources, entry and expected observations")
+    parser.add_argument("--prepare-only", action="store_true",
+                        help="freeze one project and verify a native source capsule offline. "
+                             "No reference binaries are resolved and no guest is run.")
     locked.add_cache_options(parser)
     parser.add_argument("--scan-installed", action="store_true",
                         help="run offline init --scan for each native policy on captured npm installations")
@@ -2994,6 +3161,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             scope_file = (Path(path), pin)
         if (args.project_dir is None) != (args.project_contract is None):
             raise ValueError("--project-dir and --project-contract must be supplied together")
+        if (args.prepare_only and args.project_dir is not None
+                and args.artifacts_dir.resolve().is_relative_to(args.project_dir.resolve())):
+            raise ValueError("choose --artifacts-dir outside the project for --prepare-only")
         installed_project = None
         archive_project = None
         if args.verify_installed_cache is not None:
@@ -3010,7 +3180,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("supply --expect-npm-tree-sha256 only once")
         if args.refresh_npm_trust and len(args.refresh_npm_trust) != 1:
             raise ValueError("supply --refresh-npm-trust only once")
-        if args.project_dir is not None:
+        prepared = None
+        if args.prepared_project:
+            if len(args.prepared_project) != 1 or args.prepare_only:
+                raise ValueError("use --prepared-project once, separately from --prepare-only")
+            directory, pin = args.prepared_project[0]
+            if args.artifacts_dir.resolve().is_relative_to(Path(directory).resolve()):
+                raise ValueError("choose --artifacts-dir outside the prepared project")
+            corpus_value, prepared = load_prepared_project(Path(directory), pin)
+        elif args.project_dir is not None:
             corpus_value = capture_project(args.project_dir, args.project_contract,
                                            include_installed=installed_project is not None,
                                            include_lock=archive_project is not None)
@@ -3020,9 +3198,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             corpus_value = load_corpus(args.corpus or DEFAULT_CORPUS)
         with cancellation_signals() as cancellation:
             report = run_corpus(
-                corpus_value, executable(args.bin), executable(args.node), args.artifacts_dir,
-                bun=executable(args.bun) if args.bun else None,
-                node_current=executable(args.node_current) if args.node_current else None,
+                corpus_value, executable(args.bin), None if args.prepare_only else executable(args.node),
+                args.artifacts_dir, prepare_only=args.prepare_only, prepared=prepared,
+                bun=executable(args.bun) if args.bun and not args.prepare_only else None,
+                node_current=executable(args.node_current) if args.node_current and not args.prepare_only else None,
                 policy=args.policy, selected=args.selected, wall_time_ms=args.wall_time_ms,
                 frozen_module_symlinks=args.frozen_module_symlinks, compare_filesystem=args.compare_filesystem,
                 require_native_receipt=args.require_native_receipt,
@@ -3044,13 +3223,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_output_grants_sha256=args.expect_output_grants_sha256,
                 expected_staged_output_dirs_sha256=args.expect_staged_output_dirs_sha256,
                 baseline_report=args.baseline_report, reference_change=args.reference_change)
-    except (OSError, ValueError, locked.Refusal) as error:
+    except (OSError, ValueError, RecursionError, locked.Refusal) as error:
         schema = MATRIX_REPORT_SCHEMA if args.policy == "all" else REPORT_SCHEMA
+        if args.prepare_only:
+            schema = PREPARATION_SCHEMA
         detail = f"{error.code}: {error}" if isinstance(error, locked.Refusal) else str(error)
         print(json.dumps({"schema_version": schema, "verdict": "ERROR", "detail": detail}))
         return 2
+    if args.prepare_only and report["verdict"] == "PREPARED":
+        report["preparation_sha256"] = digest(encoded(report))
     print(json.dumps(report, sort_keys=True))
-    return 0 if report["verdict"] == "PASS" else 1
+    expected = "PREPARED" if args.prepare_only else "PASS"
+    return 0 if report["verdict"] == expected else 1
 
 
 if __name__ == "__main__":

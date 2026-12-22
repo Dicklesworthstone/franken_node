@@ -850,6 +850,196 @@ def test_no_bin_links_scanner_and_capture_require_fresh_selection_and_complete_b
     refuse(verify, "tree_conflict")
 
 
+def test_prepare_only_rejects_execution_options_and_partial_inputs(tmp_path, capsys):
+    project, cache, archives = fixture(tmp_path)
+    seed_npm_cache(cache, archives[:-1])
+    dest = tmp_path / "preparation"
+    args = ["--project-dir", str(project), "--project-contract", str(project_request(tmp_path)),
+            "--from-npm-cache", str(cache), "--prepare-only", "--bin", sys.executable,
+            "--node", str(tmp_path / "no-node"), "--artifacts-dir", str(dest)]
+    for opts in (["--verify-native-replay"], ["--refresh-npm-trust", "0" * 64], ["--policy", "all"],
+                 ["--scan-installed"], ["--require-native-receipt"], ["--audit-native-worker"]):
+        assert runner.main([*args, *opts]) == 2
+        error = json.loads(capsys.readouterr().out)
+        assert error["schema_version"] == "franken-node/project-preparation/v1"
+        assert "--prepare-only" in error["detail"] and not dest.exists()
+    assert runner.main(args) == 2
+    assert "cache_miss" in json.loads(capsys.readouterr().out)["detail"]
+    assert not dest.exists() and not (project / "node_modules").exists()
+    assert runner.main([*args[:-1], str(project / "output")]) == 2
+    assert "outside the project" in json.loads(capsys.readouterr().out)["detail"]
+    assert not (project / "output").exists()
+
+
+def test_native_prepare_only_detaches_verified_npm_inputs_and_checks_all_pins(
+        tmp_path, capsys, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path, development=True)
+    seed_npm_cache(cache, archives[:5])
+    dest = tmp_path / "preparation"
+    binary = ["--bin", str(native_scanner_binary)]
+    missing = str(tmp_path / "no-references")
+    args = ["--project-dir", str(project), "--project-contract", str(project_request(tmp_path)),
+            "--from-npm-cache", str(cache), "--omit-dev", "--prepare-only", *binary,
+            "--node", missing, "--node-current", missing, "--bun", missing, "--artifacts-dir", str(dest)]
+    assert runner.main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    pin = report.pop("preparation_sha256")
+    raw = (dest / "preparation.json").read_bytes()
+    assert pin == "sha256:" + hashlib.sha256(raw).hexdigest()
+    assert report == json.loads(raw) and report["verdict"] == "PREPARED"
+    assert report["execution_performed"] is False
+    assert list(report["runtime_versions"]) == ["candidate"]
+    assert not {"results", "policy", "reference", "transcript", "oracle"}.intersection(report)
+    assert not (dest / "report.json").exists() and not (dest / "observations.jsonl").exists()
+    assert not dest.stat().st_mode & 0o077 and not (project / "node_modules").exists()
+    assert not (dest / "corpus.json").stat().st_mode & 0o077
+    inventory = report["npm_refresh_inventory"]
+    assert inventory["versions"]["leaf"] == ["1.0.0", "2.0.0"] and inventory["multiple_versions"]
+    assert inventory["versions"]["@tools/build"] == ["1.0.0"]
+    assert inventory["missing_optional_requests"] == 2
+    assert inventory["missing_optional_names"] == ["absent", "missing-peer"]
+    assert report["archive_dependencies"]["omitted_dev_count"] == 2
+    assert not list(dest.rglob(".franken-node"))
+    commands = [json.loads(p.read_bytes())["command"][1:] for p in dest.rglob("watchdog.json")]
+    assert len(commands) == 3 and ["--version"] in commands
+    assert sum(cmd[:2] == ["verify", "source-graph"] for cmd in commands) == 2
+
+    frozen = tmp_path / "portable"
+    (frozen / "graph-review").mkdir(parents=True, mode=0o700)
+    capsule = "graph-review/source.capsule"
+    for name in ("preparation.json", "corpus.json", capsule):
+        (frozen / name).write_bytes((dest / name).read_bytes())
+        (frozen / name).chmod(0o600)
+    project.rename(tmp_path / "old-project")
+    cache.rename(tmp_path / "old-cache")
+    output = tmp_path / "comparison"
+    replay = ["--prepared-project", str(frozen), pin, *binary, "--artifacts-dir", str(output)]
+    for options, message in [
+        (["--expect-corpus-sha256", "sha256:" + "0" * 64], "corpus digest"),
+        (["--frozen-module-graph-hash", "sha256:" + "0" * 64], "graph differs"),
+        (["--grant-output", "installed-project", "extra.txt"], "output grants"),
+        (["--stage-output-dir", "installed-project", "out"], "staged directories"),
+        (["--frozen-module-symlinks"], "symlinks"),
+        (["--refresh-npm-trust", inventory["lock_sha256"]], "multiple versions"),
+        (["--bin", sys.executable], "candidate binary differs"),
+    ]:
+        assert runner.main([*replay, *options]) == 2
+        assert message in json.loads(capsys.readouterr().out)["detail"] and not output.exists()
+    assert runner.main([*replay, "--verify-native-replay"]) == 0
+    compared = json.loads(capsys.readouterr().out)
+    assert compared["verdict"] == "PASS" and compared["corpus_sha256"] == report["corpus_sha256"]
+    assert not {"archive_dependencies", "installed_dependencies", "npm_trust_refresh"}.intersection(compared)
+    row = json.loads((output / "observations.jsonl").read_bytes())
+    assert row["prepared_input"]["preparation_sha256"] == pin
+    assert row["module_graph_review"]["capsule"] == report["module_graph_review"]["capsule"]
+    assert row["candidate"]["worker_audit"]["status"] == row["candidate"]["native_replay"]["status"] == "matched"
+    assert (output / "installed-project/reference/execution/stdout.log").read_bytes() == b"require:inner:peer:outer:optional\n"
+    for name, message in [(capsule, "source capsule"), ("corpus.json", "corpus.json"),
+                          ("preparation.json", "preparation.json")]:
+        # Checks run in this order, with the most recently damaged input
+        # rejected first. No command may need the missing source or cache.
+        with (frozen / name).open("ab") as stream:
+            stream.write(b" ")
+        blocked = tmp_path / "refused"
+        assert runner.main([*replay[:-1], str(blocked)]) == 2
+        assert message in json.loads(capsys.readouterr().out)["detail"] and not blocked.exists()
+
+
+def test_native_preparation_checks_graph_before_reference_guest_and_never_grants_implicitly(
+        tmp_path, capsys, native_scanner_binary):
+    project = tmp_path / "app"
+    project.mkdir()
+    marker = tmp_path / "guest-started"
+    (project / "main.js").write_text(f'require("node:fs").writeFileSync({json.dumps(str(marker))}, "ran");')
+    request = project_request(tmp_path)
+    binary = ["--bin", str(native_scanner_binary)]
+    args = ["--project-dir", str(project), "--project-contract", str(request), "--prepare-only", *binary]
+    grant = ["--grant-output", "installed-project", "approved.txt"]
+    dest = tmp_path / "prepared"
+    assert runner.main([*args, *grant, "--artifacts-dir", str(dest)]) == 0
+    prepared = json.loads(capsys.readouterr().out)
+    assert not marker.exists() and prepared["verdict"] == "PREPARED"
+    blocked = tmp_path / "blocked"
+    assert runner.main(["--prepared-project", str(dest), prepared["preparation_sha256"], *binary,
+                        "--artifacts-dir", str(blocked)]) == 2
+    assert "repeat the exact reviewed output grants" in json.loads(capsys.readouterr().out)["detail"]
+    assert not blocked.exists() and not marker.exists()
+    failed = tmp_path / "failed"
+    assert runner.main([*args, "--frozen-module-graph-hash", "sha256:" + "0" * 64,
+                        "--artifacts-dir", str(failed)]) == 1
+    error = json.loads(capsys.readouterr().out)
+    assert error["verdict"] == "ERROR" and error["module_graph_review"]["status"] == "pin_mismatch"
+    assert "preparation_sha256" not in error
+    bad_pin = "sha256:" + hashlib.sha256((failed / "preparation.json").read_bytes()).hexdigest()
+    assert runner.main(["--prepared-project", str(failed), bad_pin, *binary, "--artifacts-dir", str(blocked)]) == 2
+    assert "completed" in json.loads(capsys.readouterr().out)["detail"]
+    assert not marker.exists() and not blocked.exists()
+
+    # Even an internally pinned capsule from another real project must
+    # agree with a new export from the reviewed corpus before Node runs.
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "main.js").write_text('console.log("other");')
+    second = tmp_path / "second"
+    assert runner.main(["--project-dir", str(other), *args[2:], "--artifacts-dir", str(second)]) == 0
+    second_report = json.loads(capsys.readouterr().out)
+    mixed = tmp_path / "mixed"
+    (mixed / "graph-review").mkdir(parents=True)
+    (mixed / "corpus.json").write_bytes((dest / "corpus.json").read_bytes())
+    capsule = "graph-review/source.capsule"
+    (mixed / capsule).write_bytes((second / capsule).read_bytes())
+    (mixed / capsule).chmod(0o600)
+    prepared.pop("preparation_sha256")
+    for key in ("capsule_digest", "capsule_bytes"):
+        prepared["module_graph_review"]["capsule"][key] = second_report["module_graph_review"]["capsule"][key]
+    raw = json.dumps(prepared).encode()
+    (mixed / "preparation.json").write_bytes(raw)
+    pin = "sha256:" + hashlib.sha256(raw).hexdigest()
+    assert runner.main(["--prepared-project", str(mixed), pin, *binary, *grant,
+                        "--artifacts-dir", str(blocked)]) == 1
+    refused = json.loads(capsys.readouterr().out)
+    assert refused["results"][0]["module_graph_review"]["status"] == "prepared_capsule_mismatch"
+    assert not (blocked / "installed-project/reference").exists() and not marker.exists()
+
+    cancelled = runner.Cancellation()
+    cancelled.request(15)
+    report = runner.run_corpus(runner.capture_project(project, request), native_scanner_binary, None,
+                               tmp_path / "cancelled", prepare_only=True, cancellation=cancelled)
+    assert report["verdict"] == "CANCELLED" and "module_graph_review" not in report
+    assert not marker.exists()
+
+
+def test_native_prepared_source_pins_must_be_rechecked(tmp_path, capsys, native_scanner_binary):
+    project = tmp_path / "source"
+    project.mkdir()
+    (project / "main.js").write_text('console.log("do not run");')
+    dest = tmp_path / "prepared"
+    binary = ["--bin", str(native_scanner_binary)]
+    assert runner.main(["--project-dir", str(project), "--project-contract", str(project_request(tmp_path)),
+                        "--prepare-only", *binary, "--artifacts-dir", str(dest)]) == 0
+    prepared = json.loads(capsys.readouterr().out)
+    prepared.pop("preparation_sha256")
+    # A mistaken review could bind the right executable to the wrong product
+    # revisions. Pin those bytes explicitly to exercise the fresh native probe.
+    prepared["candidate_source_binding"] = "matched_embedded_revisions"
+    prepared["source_probe"] = {"matched": True, "expected": {
+        "schema_version": "franken-node/source-revision/v1",
+        "franken_node_commit": "0" * 40, "franken_engine_commit": "0" * 40}}
+    raw = json.dumps(prepared).encode()
+    (dest / "preparation.json").write_bytes(raw)
+    pin = "sha256:" + hashlib.sha256(raw).hexdigest()
+    output = tmp_path / "comparison"
+    replay = ["--prepared-project", str(dest), pin, *binary, "--artifacts-dir", str(output)]
+    assert runner.main([*replay, "--expect-source", "1" * 40, "2" * 40]) == 2
+    assert "source revisions differ" in json.loads(capsys.readouterr().out)["detail"]
+    assert not output.exists()
+    assert runner.main(replay) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["provenance_errors"] == ["candidate did not report the expected source pair"]
+    assert failed["source_probe"]["matched"] is False
+    assert not failed["results"] and not (output / "installed-project").exists()
+
+
 @pytest.mark.parametrize("flag,entry", [("--from-npm-cache", "print.cjs"), ("--from-locked-cache", "main.mjs")])
 def test_native_archive_capture_pins_dependencies_and_replays_without_cache(
         tmp_path, capsys, flag, entry, native_scanner_binary):

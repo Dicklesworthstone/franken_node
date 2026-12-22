@@ -4920,6 +4920,52 @@ and observations. A later corpus replay makes no fresh archive claim.
 See [scanning package sources](#scan-verified-package-sources) for how
 unused files affect the static assessment.
 
+#### Prepare a project before launching any guest
+
+Use `--prepare-only` to capture one project, export its native source graph
+and check that the source capsule reconstructs in an empty directory.
+Preparation runs the selected `franken-node` verifier offline. It needs no
+Node or Bun executable and starts no application, trust scan or refresh.
+`PREPARED` records the inputs that passed these checks. It says nothing
+about application behavior, compatibility or admission under strict policy.
+
+```bash
+umask 077
+trial="$(mktemp -d)"
+python3 scripts/project_compat_runner.py --project-dir ./app --project-contract ./case.json \
+  --from-npm-cache "$HOME/.npm" --prepare-only --bin ./target/release/franken-node \
+  --artifacts-dir "$trial/prepared" > "$trial/review.json" &&
+jq '{verdict, preparation_sha256, corpus_sha256, npm_refresh_inventory, module_graph_review}' \
+  "$trial/review.json"
+```
+
+Inspect the captured files and any unresolved imports. For npm inputs,
+`npm_refresh_inventory` lists the versions in the whole lock, including
+omitted packages, and flags multiple versions and missing optional requests.
+It grants no network permission. Keep the reviewed `preparation_sha256`
+separately. It covers the exact bytes of `preparation.json`. Never take a
+replacement pin from the directory you are checking.
+
+After review, use the saved pin to compare the frozen project. Only run
+trusted code. Reference runtimes can access files and the network.
+
+```bash
+pin="$(jq -er 'select(.verdict == "PREPARED") | .preparation_sha256' "$trial/review.json")" &&
+python3 scripts/project_compat_runner.py --prepared-project "$trial/prepared" "$pin" \
+  --bin ./target/release/franken-node --node node --bun bun --verify-native-replay \
+  --artifacts-dir "$trial/run"
+```
+
+Only `preparation.json`, `corpus.json` and `graph-review/source.capsule`
+need to travel. Keep them private. The capsule must be owned by the current
+user with a single link and no group or other permissions. The runner
+checks the same binary digest, repeats any `--expect-source` check and
+reconstructs the pinned graph and capsule before starting a guest. Repeat
+any output grants, staged directories and module symlink setting explicitly.
+The report and observations record the pin under `prepared_input`. To authorize
+a fresh trust lookup, follow the separate
+[npm refresh instructions](#refresh-npm-trust-for-a-strict-comparison).
+
 #### Compare a verified offline npm installation
 
 For an application prepared with the [offline installer](#install-locked-application-dependencies-offline),
