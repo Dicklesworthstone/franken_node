@@ -4893,8 +4893,9 @@ executing the guest.
 ```bash
 trial="$(mktemp -d)"
 python3 scripts/project_scanner.py ./app --from-npm-cache "$HOME/.npm" \
-  --franken-node "$PWD/target/release/franken-node" --json > "$trial/scan.json"
-jq '{summary, archive_dependencies}' "$trial/scan.json"
+  --franken-node "$PWD/target/release/franken-node" --scan-package-sources \
+  --json > "$trial/scan.json"
+jq '{summary, archive_dependencies, package_sources}' "$trial/scan.json"
 ```
 
 After review, pin the selected package paths and file bytes for the run.
@@ -4916,6 +4917,8 @@ omitted packages. Use the same `--omit-dev`, `--omit-optional` and
 and 1 MiB limits include dependencies. Each runtime receives a fresh copy.
 Archive checks appear under `archive_dependencies` in the scan, run report
 and observations. A later corpus replay makes no fresh archive claim.
+See [scanning package sources](#scan-verified-package-sources) for how
+unused files affect the static assessment.
 
 #### Compare a verified offline npm installation
 
@@ -6914,6 +6917,35 @@ with paths. `summary.unresolved_sites` is separate from
 `summary.total_apis_detected`. Check both. A report marked `regex_estimate`
 comes from the standalone text scan. Even a clean syntax-tree scan cannot
 predict every runtime value or authorize an effect.
+
+#### Scan verified package sources
+
+The default directory scan skips `node_modules` and includes dependency
+metadata in the risk assessment. Add `--scan-package-sources` to include
+JavaScript and TypeScript from the selected packages. Supply the native
+parser and one of `--verify-installed-cache`, `--from-locked-cache` or
+`--from-npm-cache`. The scanner uses the verified archive bytes in memory.
+Installed verification also requires the local files to match those bytes.
+
+```bash
+python3 scripts/project_scanner.py ./app --from-npm-cache "$HOME/.npm" \
+  --franken-node "$(command -v franken-node)" --scan-package-sources --json |
+  jq '{summary, package_sources, review: [.api_usage[] | select(.package_path)]}'
+```
+
+Each package finding carries its lockfile placement in `package_path`, a
+logical `source_file` under `node_modules`, and the file's `source_sha256`.
+The path can be absent on disk. Use `package_sources.tree_sha256` to pin
+the selection when [running the project](#run-a-locked-npm-project-directly-from-cached-archives).
+
+Readiness includes all selected files with the listed extensions, even
+unused bundles, tests and command sources. A critical finding can make the
+scan report `not-ready` even when the entry point runs successfully.
+Omitted dependencies retain their metadata findings. The scan does
+not execute the project or establish which files the entry point loads.
+The combined source scan allows 20,000 files, 4 MiB per file, 128 MiB
+total and 65,536 operation sites. Invalid UTF-8, an exceeded limit or a
+failed parser stops the scan without a readiness verdict.
 
 ### Install locked application dependencies offline
 

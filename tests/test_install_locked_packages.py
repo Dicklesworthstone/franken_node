@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts import install_locked_packages as installer
 from scripts import project_compat_runner as runner
+from scripts import project_scanner as scanner
 
 
 def archive(entries):
@@ -27,7 +28,7 @@ def archive(entries):
                 info.linkname = "index.js"
                 tar.addfile(info)
             else:
-                raw = value.encode()
+                raw = value if isinstance(value, bytes) else value.encode()
                 info.size = len(raw)
                 tar.addfile(info, io.BytesIO(raw))
     return buffer.getvalue()
@@ -511,6 +512,148 @@ def test_archive_capture_stops_on_ambiguous_stale_or_cancelled_inputs(tmp_path):
     assert not (project / "node_modules").exists()
 
 
+def test_package_sources_require_native_parser_and_explicit_cache(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    seed_npm_cache(cache, archives)
+    args = [sys.executable, scanner.__file__, str(project), "--scan-package-sources", "--json"]
+    for flags in (["--from-npm-cache", str(cache)], ["--franken-node", sys.executable]):
+        run = subprocess.run([*args, *flags], capture_output=True, timeout=15, check=False)
+        failure = json.loads(run.stdout)
+        assert run.returncode == 2 and "--scan-package-sources requires" in failure["error"]
+        assert "summary" not in failure
+    with pytest.raises(scanner.InventoryError, match="native source inventory failed"):
+        scanner.scan_project(project, archive_cache=(cache, "npm"), scan_package_sources=True,
+                             franken_node=Path(sys.executable))
+    assert not (project / "node_modules").exists()
+
+
+@pytest.mark.parametrize("limit", ["files", "bytes", "encoding"])
+def test_package_sources_share_application_limits_and_require_exact_bytes(tmp_path, monkeypatch, limit):
+    raw = b"\xff" if limit == "encoding" else b"const flag = true;"
+    project, cache, archives = command_fixture(tmp_path, additional_files=[("unused.ts", raw)])
+    seed_npm_cache(cache, archives)
+    application = [project / name for name in ("main.js", "main.mjs", "print.cjs")]
+    if limit == "files":
+        monkeypatch.setattr(scanner, "MAX_SOURCE_FILES", len(application))
+    elif limit == "bytes":
+        monkeypatch.setattr(scanner, "MAX_TOTAL_SOURCE_BYTES", sum(p.stat().st_size for p in application))
+    reason = {"files": "file limit", "bytes": "byte limit", "encoding": "source is not UTF-8"}[limit]
+    with pytest.raises(scanner.InventoryError, match=reason):
+        scanner.scan_project(project, archive_cache=(cache, "npm"), scan_package_sources=True,
+                             franken_node=Path(sys.executable), no_bin_links=True)
+    assert not (project / "node_modules").exists()
+
+
+@pytest.fixture(scope="module")
+def native_scanner_binary():
+    """Resolve the operator-selected parser once, outside any guest project."""
+    configured = os.environ.get("FRANKEN_NODE_BIN")
+    if not configured:
+        pytest.skip("set FRANKEN_NODE_BIN for real source scanning")
+    binary = runner.executable(configured)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        pytest.fail("FRANKEN_NODE_BIN must identify an executable file")
+    return binary
+
+
+def test_native_package_sources_match_verified_bytes_across_aliases_and_nested_placements(
+        tmp_path, monkeypatch, native_scanner_binary):
+    marker = tmp_path / "unexpected-guest-effect"
+    source = ('// café\r\nconst io = require("node:fs");\r\n'
+              f'io.writeFileSync({json.dumps(str(marker))}, "ran");\r\n')
+    project, cache, archives = command_fixture(
+        tmp_path, additional_files=[("unused.cjs", source), ("notes.txt", "new Function('');"),
+                                    *[(f"extra/{n}.js", "// benign") for n in range(129)]])
+    lock_path = project / "package-lock.json"
+    lock = json.loads(lock_path.read_bytes())
+    nested = "node_modules/@fixture/dual/node_modules/leaf"
+    for index, placement, version, text in [
+        (1, nested, "1.0.0", "process.argv;"), (4, "node_modules/extra", "1.0.0", "new Function('');"),
+    ]:
+        manifest = {"name": placement.split("/")[-1], "version": version}
+        data = archive([("package.json", json.dumps(manifest)), ("index.js", text)])
+        archives[index] = tmp_path / f"source-{index}.tgz"
+        archives[index].write_bytes(data)
+        lock["packages"][placement]["integrity"] = sri(data)
+    lock_path.write_text(json.dumps(lock))
+    npm = tmp_path / "npm"
+    seed_npm_cache(npm, archives)
+    args = [str(project), "--franken-node", str(native_scanner_binary), "--no-bin-links", "--omit-dev"]
+
+    def run(*options):
+        return json.loads(subprocess.check_output(
+            [sys.executable, scanner.__file__, *args, *options, "--json"], timeout=30))
+
+    default = run("--from-npm-cache", str(npm))
+    assert "package_sources" not in default
+    args.append("--scan-package-sources")
+    original = run("--from-npm-cache", str(npm))
+    assert not (project / "node_modules").exists()
+    options = dict(archive_cache=(npm, "npm"), franken_node=native_scanner_binary, omit_dev=True,
+                   no_bin_links=True, scan_package_sources=True)
+    monkeypatch.setattr(scanner, "MAX_COMBINED_SITES", 3)
+    assert scanner.scan_project(project, **options)["api_usage"] == original["api_usage"]
+    monkeypatch.setattr(scanner, "MAX_COMBINED_SITES", 2)
+    with pytest.raises(scanner.InventoryError, match="operation limit"):
+        scanner.scan_project(project, **options)
+    installed = invoke(project, cache, archives[:6], "--no-bin-links", "--omit-dev")
+    sources = original["package_sources"]
+    assert sources["executed"] is False
+    assert sources["source_files"] == 138 and sources["other_files"] == 7
+    assert sources["tree_sha256"] == installed["tree_sha256"]
+    findings = [item for item in original["api_usage"] if "package_path" in item]
+    assert len(findings) == sources["sites"] == 3
+    assert original["dependencies"] == default["dependencies"]
+    assert [item for item in original["api_usage"] if "package_path" not in item] == default["api_usage"]
+    assert any(item["package_path"] == nested and item["api_name"] == "argv" for item in findings)
+    write, = [item for item in findings if item["api_name"] == "writeFileSync"]
+    assert write["package_path"] == "node_modules/print-alias"
+    assert write["source_file"] == "node_modules/print-alias/unused.cjs"
+    assert write["source_sha256"] == hashlib.sha256(source.encode()).hexdigest()
+    start = write["byte_range"]["start"]
+    assert source.encode()[start:].startswith(b"io.writeFileSync(")
+    # Omitted node-addon-api remains a critical metadata finding. Only
+    # the extra package contributes a critical operation in its source.
+    assert [dep["name"] for dep in original["dependencies"] if dep["risk_level"] == "critical"] == ["node-addon-api"]
+    assert [op["package_path"] for op in findings if op["risk_level"] == "critical"] == ["node_modules/extra"]
+    assert original["summary"]["risk_distribution"]["critical"] == 2
+    assert original["summary"]["migration_readiness"] == "not-ready"
+    checked = run("--verify-installed-cache", str(cache))
+    assert checked["package_sources"] == sources and checked["api_usage"] == original["api_usage"]
+    selected = run("--from-locked-cache", str(cache), "--omit-optional")
+    assert selected["summary"]["risk_distribution"]["critical"] == 1
+    assert selected["package_sources"]["sites"] == 2
+    assert all(op.get("package_path") != "node_modules/extra" for op in selected["api_usage"])
+    assert selected["dependencies"] == original["dependencies"]
+    assert selected["package_sources"]["source_files"] == 137
+    assert selected["package_sources"]["tree_sha256"] != installed["tree_sha256"]
+    stale = project / write["source_file"]
+    stale.write_text("// replaced")
+    assert run("--from-locked-cache", str(cache))["api_usage"] == original["api_usage"]
+    failed = subprocess.run(
+        [sys.executable, scanner.__file__, *args, "--verify-installed-cache", str(cache), "--json"],
+        capture_output=True, timeout=20, check=False)
+    assert failed.returncode == 2 and "tree_conflict" in json.loads(failed.stdout)["error"]
+    human = subprocess.check_output(
+        [sys.executable, scanner.__file__, *args, "--from-locked-cache", str(cache)], text=True, timeout=30)
+    assert "Included 138 package sources" in human and "No guest executed" in human
+    assert not marker.exists() and stale.read_text() == "// replaced"
+
+
+def test_package_sources_allow_empty_selection_without_cache_or_publication(tmp_path):
+    project = tmp_path / "empty"
+    project.mkdir()
+    (project / "package.json").write_text("{}")
+    (project / "package-lock.json").write_text('{"lockfileVersion":3,"packages":{"":{}}}')
+    cache = tmp_path / "unused"
+    report = scanner.scan_project(project, archive_cache=(cache, "installer"), scan_package_sources=True,
+                                  franken_node=Path(sys.executable))
+    sources = report["package_sources"]
+    assert sources["sites"] == sources["unresolved_sites"] == sources["source_files"] == sources["other_files"] == 0
+    assert sources["tree_sha256"] == report["archive_dependencies"]["tree_sha256"]
+    assert not cache.exists() and not (project / "node_modules").exists()
+
+
 def test_archive_scanner_keeps_omitted_risks_and_runner_rejects_a_different_selection(tmp_path, capsys):
     project, cache, archives = v2_fixture(tmp_path)
     seed_npm_cache(cache, archives)
@@ -707,9 +850,9 @@ def test_no_bin_links_scanner_and_capture_require_fresh_selection_and_complete_b
     refuse(verify, "tree_conflict")
 
 
-@pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for real npm execution")
 @pytest.mark.parametrize("flag,entry", [("--from-npm-cache", "print.cjs"), ("--from-locked-cache", "main.mjs")])
-def test_native_archive_capture_pins_dependencies_and_replays_without_cache(tmp_path, capsys, flag, entry):
+def test_native_archive_capture_pins_dependencies_and_replays_without_cache(
+        tmp_path, capsys, flag, entry, native_scanner_binary):
     project, cache, archives = command_fixture(tmp_path, additional_files=[("data.bin", "\0é")])
     request = project_request(tmp_path, entry)
     if flag == "--from-npm-cache":
@@ -726,7 +869,7 @@ def test_native_archive_capture_pins_dependencies_and_replays_without_cache(tmp_
     stale.write_text("throw Error('wrong dependency');\n")
     before = {p: p.read_bytes() for root in (project, cache) for p in root.rglob("*") if p.is_file()}
     dest = tmp_path / "captured"
-    binary = runner.executable(os.environ["FRANKEN_NODE_BIN"])
+    binary = native_scanner_binary
     scan = json.loads(subprocess.check_output(
         [sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project), flag, str(cache),
          "--franken-node", str(binary), "--json", "--omit-dev", "--no-bin-links"], timeout=20))
