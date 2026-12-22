@@ -5052,16 +5052,24 @@ python3 scripts/project_compat_runner.py --project-dir ./app --project-contract 
 
 The runner accepts one captured npm project and one exact version per
 package name. An empty lock, multiple versions of one package or a wrong
-lock digest stops the comparison before runtime launch. The runner checks
-the cards from `init --scan` against the pinned lock before calling
-`trust sync --force --json`. A partial refresh or a blocked revocation
-frontier stops the native guest even when sync exits zero. Reference
-runtimes run before native setup and may already have executed the app.
+lock digest stops the comparison before runtime launch. With
+`--refresh-npm-trust`, the runner checks the staged inputs and the cards
+from `init --scan` for every selected policy before the first network
+lookup. Each policy gets a separate `trust sync --force --json`. A
+partial refresh or a blocked revocation frontier stops further refreshes
+and prevents **all** application runs, including Node and Bun, even when
+sync exits zero. The runner may still probe runtime versions and verify
+the source graph.
 
 Check `setup.trust_scan` and `trust_refresh.trust_sync` in
-`observations.jsonl`. A completed refresh leaves the execution decision
-to the native policy. The option also works with `--verify-installed-cache`
-or a frozen corpus. Replaying a corpus requires a new opt-in to refresh.
+`observations.jsonl`. On failure, `blocked_policy` in the case result
+identifies where the comparison stopped. Policies marked `NOT_RUN` may
+have completed setup. Their guests did not run. After successful refreshes,
+the runner starts the references and rechecks the staged inputs before each
+native execution. Native policy still decides admission. Only run trusted
+applications. This ordering does not sandbox reference runtimes. Installed
+captures, frozen corpora and prepared projects require the same explicit
+refresh option on each run.
 
 #### Require native execution evidence
 

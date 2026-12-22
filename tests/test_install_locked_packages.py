@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -1588,6 +1589,37 @@ def test_npm_refresh_requires_one_nonempty_captured_lock_and_honors_cancellation
         runner.npm_refresh_scope(cases, pin, cancel)
 
 
+@pytest.mark.parametrize("policy", ["strict", "all"])
+def test_failed_npm_enrollment_never_starts_the_reference_guest(tmp_path, capsys, policy):
+    project, cache, archives = fixture(tmp_path)
+    seed_npm_cache(cache, archives[2:3])
+    marker = tmp_path / "ran"
+    (project / "main.js").write_text(f'require("node:fs").writeFileSync({json.dumps(str(marker))}, "ran");')
+    root = {"dependencies": {"leaf": "2.0.0"}}
+    (project / "package.json").write_text(json.dumps(root))
+    lock = project / "package-lock.json"
+    leaf = json.loads(lock.read_bytes())["packages"]["node_modules/leaf"]
+    raw = json.dumps({"lockfileVersion": 3, "packages": {"": root, "node_modules/leaf": leaf}}).encode()
+    lock.write_bytes(raw)
+    dest = tmp_path / "result"
+    # Python passes the version check but cannot initialize a franken-node project.
+    code = runner.main(["--project-dir", str(project), "--project-contract", str(project_request(tmp_path)),
+                        "--from-npm-cache", str(cache), "--refresh-npm-trust", hashlib.sha256(raw).hexdigest(),
+                        "--policy", policy, "--bin", sys.executable, "--artifacts-dir", str(dest)])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 1 and report["verdict"] == "FAIL"
+    result, = report["results"]
+    assert result["blocked_policy"] == ("balanced" if policy == "all" else "strict")
+    assert "reference" not in result and not marker.exists()
+    folder = dest / "installed-project"
+    assert not (folder / "reference").exists() and not list(folder.rglob("trust-refresh"))
+    assert not list(folder.glob("**/candidate/execution"))
+    rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
+    assert [row["phase"] for row in rows] == (["setup", "not_run", "not_run"] if policy == "all" else ["setup"])
+    assert rows[0]["setup"]["exit_code"] != 0
+    assert all(not row["references"] and "candidate" not in row for row in rows)
+
+
 def test_native_npm_refresh_checks_exact_card_identities_before_authorizing_queries(tmp_path, native_scanner_binary):
     project, _, _ = fixture(tmp_path)
     setup = runner.supervise([str(native_scanner_binary), "init", "--out-dir", ".", "--profile", "strict",
@@ -1601,6 +1633,31 @@ def test_native_npm_refresh_checks_exact_card_identities_before_authorizing_quer
     for scope in (requested, {}, {**requested, "extra": "1.0.1"}, {**requested, "other": "1.0.0"}):
         checked = runner.offline_scan_summary(setup, project, "strict", scope)
         assert checked["status"] == "scope_mismatch" and "items" not in checked
+
+
+def test_native_npm_enrollment_rechecks_the_project_after_reference_execution(tmp_path, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    case, = runner.capture_project(project, project_request(tmp_path), include_installed=True)["cases"]
+    directory = tmp_path / "comparison"
+    limits = {"cancellation": runner.Cancellation(), "wall_time_ms": 15000}
+    record = {}
+    runner.initialize_candidate(case, native_scanner_binary, directory, "balanced", limits, (), record,
+                                scan_installed=True)
+    workspace = directory / "candidate/project"
+    runner.check_candidate_inputs(case, workspace, limits["cancellation"])
+    reference = directory / "reference"
+    runner.stage(case, reference / "project")
+    command = runner.reference_command(runner.executable("node"), case)
+    observed = runner.observe_project(case, command, reference, limits)
+    assert observed["differences"] == []
+    with (workspace / "node_modules/peer/index.js").open("ab") as output:
+        output.write(b"\n")
+    result = runner.observe_candidate(case, native_scanner_binary, "./main.js", directory, "balanced",
+                                      limits, "PASS", False, observed, scan_installed=True, enrollment=record)
+    assert result["setup"]["trust_scan"]["status"] == "completed"
+    assert result["verdict"] == "ERROR" and "changed installed dependencies" in result["detail"]
+    assert "candidate" not in result and not (directory / "candidate/execution").exists()
 
 
 def test_npm_refresh_rejects_incomplete_native_reports_even_on_exit_zero(tmp_path):
@@ -1636,13 +1693,12 @@ def test_npm_refresh_rejects_incomplete_native_reports_even_on_exit_zero(tmp_pat
         assert runner.trust_sync_summary(receipt, 2)["status"] == "invalid"
 
 
-@pytest.mark.skipif(not os.environ.get("FRANKEN_TEST_LIVE_OSV_NPM_CACHE"),
-                    reason="explicit live OSV opt-in and cached public json5 archive required")
-def test_native_npm_refresh_live_strict_replay(tmp_path, native_scanner_binary, capsys):
-    """Only public json5 2.2.3 is disclosed. Never import trust state from the host."""
+def public_json5_refresh_args(tmp_path, native_scanner_binary, *, missing_optional=False):
     project = tmp_path / "project"
     project.mkdir()
     root = {"name": "public-example", "version": "1.0.0", "dependencies": {"json5": "2.2.3"}}
+    if missing_optional:
+        root["optionalDependencies"] = {"jsesc": "3.1.0"}
     (project / "package.json").write_text(json.dumps(root))
     (project / "main.cjs").write_text("console.log(require('json5').parse('{port:0x50,}').port);\n")
     package = {"version": "2.2.3", "bin": {"json5": "lib/cli.js"},
@@ -1653,12 +1709,23 @@ def test_native_npm_refresh_live_strict_replay(tmp_path, native_scanner_binary, 
     contract.write_text(json.dumps({"schema_version": runner.CAPTURE_SCHEMA, "id": "public-app", "category": "npm",
                                     "entry": "main.cjs", "sources": ["main.cjs"],
                                     "expected": {"stdout": "80\n", "stderr": "", "exit_code": 0}}))
+    args = ["--project-dir", str(project), "--project-contract", str(contract),
+            "--from-npm-cache", os.environ["FRANKEN_TEST_LIVE_OSV_NPM_CACHE"], "--no-bin-links",
+            "--refresh-npm-trust", hashlib.sha256(raw).hexdigest(),
+            "--verify-native-replay", "--bin", str(native_scanner_binary),
+            "--artifacts-dir", str(tmp_path / "result"), "--wall-time-ms", "30000"]
+    return args
+
+
+@pytest.mark.skipif(not os.environ.get("FRANKEN_TEST_LIVE_OSV_NPM_CACHE"),
+                    reason="explicit live OSV opt-in and cached public json5 archive required")
+def test_native_npm_refresh_live_strict_replay(tmp_path, native_scanner_binary, capsys):
+    """Only public json5 2.2.3 is disclosed. Never import trust state from the host."""
+    project = tmp_path / "project"
     dest = tmp_path / "result"
-    code = runner.main(["--project-dir", str(project), "--project-contract", str(contract),
-                        "--from-npm-cache", os.environ["FRANKEN_TEST_LIVE_OSV_NPM_CACHE"], "--no-bin-links",
-                        "--refresh-npm-trust", hashlib.sha256(raw).hexdigest(), "--policy", "strict",
-                        "--verify-native-replay", "--bin", str(native_scanner_binary), "--artifacts-dir", str(dest),
-                        "--wall-time-ms", "30000"])
+    args = public_json5_refresh_args(tmp_path, native_scanner_binary)
+    raw = (project / "package-lock.json").read_bytes()
+    code = runner.main([*args, "--policy", "strict"])
     report = json.loads(capsys.readouterr().out)
     assert code == 0 and report["verdict"] == "PASS", report
     row = json.loads((dest / "observations.jsonl").read_bytes())
@@ -1669,7 +1736,44 @@ def test_native_npm_refresh_live_strict_replay(tmp_path, native_scanner_binary, 
     assert row["npm_trust_refresh"]["lock_sha256"] == hashlib.sha256(raw).hexdigest()
     assert "json5" not in json.dumps(row) and "receipt_path" not in row["trust_refresh"]
     assert (dest / "public-app/candidate/execution/stdout.log").read_bytes() == b"80\n"
+    assert (dest / "public-app/trust-refresh/watchdog.json").stat().st_mtime_ns <= (
+        dest / "public-app/reference/execution/watchdog.json").stat().st_mtime_ns
     assert not (project / "node_modules").exists() and not (project / ".franken-node").exists()
+
+
+@pytest.mark.skipif(not os.environ.get("FRANKEN_TEST_LIVE_OSV_NPM_CACHE") or not shutil.which("bwrap"),
+                    reason="requires the cached public json5 archive and an isolated network namespace")
+@pytest.mark.parametrize("missing_optional", [False, True], ids=["disconnected", "extra-card"])
+def test_native_npm_refresh_matrix_refusal_precedes_all_guests(tmp_path, native_scanner_binary, missing_optional):
+    args = public_json5_refresh_args(tmp_path, native_scanner_binary, missing_optional=missing_optional)
+    dest = tmp_path / "result"
+    folder = dest / "public-app"
+    proc = subprocess.run(["bwrap", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                           "--bind", str(tmp_path), str(tmp_path), "--", sys.executable, runner.__file__,
+                           *args, "--policy", "all"], capture_output=True, timeout=60, check=False)
+    assert proc.returncode == 1 and proc.stdout, proc.stderr
+    report = json.loads(proc.stdout)
+    result, = report["results"]
+    assert report["verdict"] == "FAIL" and result["blocked_policy"] == "balanced"
+    assert result["module_graph_review"]["status"] == "matched"
+    assert "reference" not in result and not (folder / "reference").exists()
+    assert not list(folder.glob("*/candidate/execution"))
+    assert all(c["unobserved"] == 1 and c["matched"] == 0 for c in report["native_replay_counts"].values())
+    rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
+    first, second, third = rows
+    assert [r["policy"] for r in rows] == ["balanced", "strict", "legacy-risky"]
+    assert all(not row["references"] and "candidate" not in row for row in rows)
+    assert second["phase"] == third["phase"] == "not_run"
+    assert first["verdict"] == "ERROR" and second["verdict"] == third["verdict"] == "NOT_RUN"
+    if missing_optional:
+        assert first["phase"] == "setup" and first["setup"]["trust_scan"]["status"] == "scope_mismatch"
+        assert not list(folder.glob("*/trust-refresh"))
+    else:
+        assert all(r["setup"]["trust_scan"]["status"] == "completed" for r in rows)
+        assert first["phase"] == "trust_refresh" and first["trust_refresh"]["exit_code"] == 0
+        sync = first["trust_refresh"]["trust_sync"]
+        assert sync["status"] == "blocked" and sync["network_errors"] == 1
+        assert list(folder.glob("*/trust-refresh")) == [folder / "balanced/trust-refresh"]
 
 
 @pytest.mark.skipif(not os.environ.get("FRANKEN_NODE_BIN"), reason="set FRANKEN_NODE_BIN for real offline scans")
