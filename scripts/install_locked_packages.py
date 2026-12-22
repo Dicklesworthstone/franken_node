@@ -552,9 +552,9 @@ def assemble(locations, packages, cache, archives, checkpoint, *, npm_cache=None
             if digest in supplied:
                 raw, _ = supplied[digest]
             else:
-                cached = cache / f"{digest}.tgz"
+                cached = cache / f"{digest}.tgz" if cache is not None else None
                 limit = min(MAX_ARCHIVE, remaining)
-                if os.path.lexists(cached):
+                if cached is not None and os.path.lexists(cached):
                     raw = read_file(cached, limit)
                 elif npm_cache is not None:
                     raw = read_npm_archive(npm_cache, digest, limit, path)
@@ -682,8 +682,7 @@ def store_archives(cache, supplied, checkpoint):
     return imported, npm_imported
 
 
-def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cache=None, omit_dev=False,
-            omit_optional=False, no_bin_links=False):
+def project_and_cache(project, cache):
     require(os.name == "posix" and hasattr(os, "O_NOFOLLOW"), "unsupported_host",
             "requires a POSIX host with no-follow file opens")
     require(not project.is_symlink() and not cache.is_symlink(), "invalid_layout",
@@ -692,6 +691,48 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
     cache = cache.resolve()
     require(not cache.is_relative_to(project) and not project.is_relative_to(cache),
             "invalid_layout", "choose a cache outside the project")
+    return project, cache
+
+
+def tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links):
+    report = {
+        "lock": inputs[0], "lockfile_version": lock["lockfileVersion"],
+        "manifest_sha256": hashlib.sha256(inputs[1]).hexdigest(),
+        "lock_sha256": hashlib.sha256(inputs[2]).hexdigest(), "tree_sha256": tree_digest(tree),
+        "packages": list(locations.values()), "routes": routes,
+        "file_count": len(tree), **omitted,
+    }
+    if no_bin_links:
+        report["no_bin_links"] = True
+        report["omitted_bin_link_count"] = sum(len(pkg.get("bin", {})) for pkg in locations.values())
+    return report
+
+
+def read_cached_tree(project, cache, checkpoint, *, source, omit_dev=False, omit_optional=False,
+                     no_bin_links=False):
+    """Resolve exactly one offline archive source without touching the installed tree or importing objects."""
+    project, cache = project_and_cache(project, cache)
+    require(source in ("installer", "npm"), "invalid_option", "unknown archive source")
+    checkpoint()
+    with locked_directory(project):
+        inputs = capture(project)
+        locations, lock, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev, omit_optional=omit_optional,
+                                               no_bin_links=no_bin_links)
+        require(not locations or cache.is_dir(), "cache_miss", "offline cache directory missing")
+        # npm content objects are read through no-follow descriptors. Do not
+        # lock npm's directory or consult a neighboring installer cache.
+        with locked_directory(cache) if locations and source == "installer" else nullcontext():
+            tree, _, _ = assemble(locations, lock["packages"], cache if source == "installer" else None,
+                                  (), checkpoint, npm_cache=cache if source == "npm" else None,
+                                  no_bin_links=no_bin_links)
+        checkpoint()
+        require(capture(project) == inputs, "input_changed", "project changed during cache assembly")
+        return tree, tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links)
+
+
+def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cache=None, omit_dev=False,
+            omit_optional=False, no_bin_links=False):
+    project, cache = project_and_cache(project, cache)
     checkpoint()
     require(not (verify_only and (archives or npm_cache is not None)),
             "invalid_option", "--verify-only only reads the installer cache")
@@ -718,19 +759,9 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
             if present:
                 verify_tree(destination, tree, directories, checkpoint, require_nonexecutable=no_bin_links)
             imported, npm_imported = store_archives(cache, supplied, checkpoint)
-            report = {
-                "lock": inputs[0], "lockfile_version": lock["lockfileVersion"],
-                "manifest_sha256": hashlib.sha256(inputs[1]).hexdigest(),
-                "lock_sha256": hashlib.sha256(inputs[2]).hexdigest(), "tree_sha256": tree_digest(tree),
-                "packages": list(locations.values()), "routes": routes,
-                "file_count": len(tree), "cache_imports": imported,
-                "npm_cache_imports": npm_imported,
-                "outcome": "verified_existing" if present else "installed",
-                **omitted,
-            }
-            if no_bin_links:
-                report["no_bin_links"] = True
-                report["omitted_bin_link_count"] = sum(len(pkg.get("bin", {})) for pkg in locations.values())
+            report = tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links)
+            report.update(cache_imports=imported, npm_cache_imports=npm_imported,
+                          outcome="verified_existing" if present else "installed")
             if not present:
                 checkpoint()
                 stage_parent = cache if locations and cache.stat().st_dev == project.stat().st_dev else project
