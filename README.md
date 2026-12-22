@@ -5027,6 +5027,45 @@ publisher identity or prior approval. To require an independently retained
 pin too, combine either option with `--frozen-module-graph-hash` for one case.
 A mismatch stops the comparison before any guest executes.
 
+To test whether a completed project run can be reproduced from its signed
+incident, opt into `--verify-native-replay`. This enables native graph
+review, worker audits and filesystem comparison. It adds `--capture-replay`
+only to the native guest. The example grants a single output file to one
+case and uses a new private directory for all artifacts.
+
+```bash
+trial="$(mktemp -d)"
+python3 scripts/project_compat_runner.py --verify-native-replay \
+  --bin ./target/release/franken-node --node node --wall-time-ms 25000 \
+  --case esm-relative-linking --case filesystem-json-roundtrip \
+  --grant-output filesystem-json-roundtrip result.json \
+  --artifacts-dir "$trial/replay"
+jq '.native_replay_counts' "$trial/replay/report.json"
+```
+
+**Keep the entire directory private.** It contains signing keys, source,
+arguments, captured I/O, raw command logs and incident bundles. Capture is
+off by default. Choose a location and retention period suitable for those
+inputs. The runner limits each receipt, ledger and parsed command report
+to 4 MiB and each bundle to 64 MiB. The per-command time and stream limits
+also apply.
+
+The runner pins the initialized project's public receipt key before launch,
+checks the authenticated local worker session and uses a separate exporter.
+It runs `incident replay --execute --require-policy-equivalence` with all
+three public keys, fresh verifier state and an empty working directory.
+It compares the returned timeline with the original ledger and checks that
+the replay workspace remains empty.
+
+`candidate.native_replay` records the last phase, status, command timings
+and evidence digests. `native_replay_counts` includes every selected case
+for each policy. An ineligible run lacks a successful audited execution.
+An unobserved case has no replay result, for example after a failed graph
+review. Only `matched` demonstrates guest and policy replay for that run.
+Reference disagreements and guest failures retain their own verdicts.
+This local check cannot establish deployment readiness, historical coverage
+or the outcome of external effects.
+
 Pass `--frozen-modules` to the comparison runner to request captured module
 execution for every native case, including installations without package
 links. This also requires a fresh native receipt. The candidate's

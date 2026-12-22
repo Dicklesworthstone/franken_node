@@ -685,6 +685,8 @@ else:
 
     def test_native_graph_never_replaces_static_review_or_runs_after_cancellation(self):
         with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            self.run_cases(case(), verify_module_graph=True, verify_native_replay=True)
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
             self.run_cases(case(), verify_module_graph=True, verify_native_graph=True)
         with self.assertRaisesRegex(ValueError, "mutually exclusive"):
             runner.run_case(case(), self.native, {"reference": self.node}, self.root / "artifacts",
@@ -953,6 +955,171 @@ else:
             self.assertEqual(inventory["records"][0]["admission"]["source_capsule"], review["capsule"])
             self.assertIs(row["candidate"]["worker_audit"]["capsule_matched"], True)
             self.assertEqual(row["candidate"]["native_module_graph"]["graph_input_hash"], graph["input_hash"])
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
+    def test_native_replay_checks_authenticated_timeline_policy_and_isolated_execution(self):
+        dest = self.root / "private"
+        write = "filesystem-json-roundtrip"
+        nested = "directory-esm-package-scope"
+        with patch("sys.stdout"):
+            status = runner.main(["--bin", NATIVE_BIN, "--node", str(self.node), "--verify-native-replay",
+                                  "--corpus-dir", str(runner.DEFAULT_CORPUS.parent), "--case", nested,
+                                  "--case", write, "--grant-output", write, "result.json",
+                                  "--artifacts-dir", str(dest)])
+        self.assertEqual(status, 0)
+        self.assertEqual(dest.stat().st_mode & 0o077, 0)
+        counts = runner.read_manifest(dest / "report.json")["native_replay_counts"]["balanced"]
+        self.assertEqual((counts["matched"], sum(counts.values())), (2, 2))
+        observations = (dest / "observations.jsonl").read_text()
+        self.assertNotIn(str(dest), observations)
+        self.assertNotIn("payload_json", observations)
+        self.assertNotIn("writer.cjs", observations)
+        rows = {r["id"]: r for r in map(json.loads, observations.splitlines())}
+        self.assertEqual(set(rows), {write, nested})
+        for name, count in ((write, 2), (nested, 1)):
+            row = rows[name]
+            self.assertTrue(all(row[key] for key in ("verify_native_replay", "verify_native_graph",
+                                                     "audit_native_worker", "filesystem_comparison")))
+            leg = row["candidate"]
+            summary = leg["native_replay"]
+            self.assertEqual((summary["status"], summary["event_count"]), ("matched", count))
+            self.assertEqual(summary["verification_scope"], "guest_execution_and_policy")
+            self.assertEqual(set(summary["observations"]), {"capture", "provision", "bundle", "execute"})
+            candidate = dest / name / "candidate"
+            replay = candidate / "replay"
+            project = candidate / "project"
+            if name == nested:
+                project /= "packages/app"
+            else:
+                self.assertEqual((project / "result.json").read_bytes(), b'{"answer":42}\n')
+            self.assertEqual(list((replay / "workspace").iterdir()), [])
+            self.assertEqual(list(project.glob("*.fnbundle")), [])
+            package, = replay.glob("*.fnbundle")
+            self.assertEqual(summary["bundle_sha256"], "sha256:" + hashlib.sha256(package.read_bytes()).hexdigest())
+            keys = {key: (replay / (key + ".pub")).read_text().strip() for key in ("export", "run", "runtime")}
+            self.assertEqual(len(set(keys.values())), 3)
+            for key in keys.values():
+                self.assertNotIn(key, observations)
+            inputs = runner.replay_inputs(candidate, project, leg, keys["run"])
+            self.assertNotIn(inputs.session["admission"]["session_nonce"], observations)
+            with self.assertRaisesRegex(ValueError, "changed run identity"):
+                runner.replay_inputs(candidate, project, leg, keys["export"])
+            stale = json.loads(json.dumps(leg))
+            stale["worker_audit"]["observations"]["incident-sessions"]["stdout_sha256"] = "sha256:" + "0" * 64
+            with self.assertRaisesRegex(ValueError, "changed authenticated session"):
+                runner.replay_inputs(candidate, project, stale, keys["run"])
+            read_store = runner.read_receipt_store
+
+            def change_payload(*args, **kwargs):
+                day, filename, raw = read_store(*args, **kwargs)
+                if kwargs.get("ledger"):
+                    record = json.loads(raw)
+                    record["native_replay"]["payload_json"] += " "
+                    raw = runner.encoded(record)
+                return day, filename, raw
+
+            with patch.object(runner, "read_receipt_store", side_effect=change_payload):
+                with self.assertRaisesRegex(ValueError, "inconsistent native replay capture"):
+                    runner.replay_inputs(candidate, project, leg, keys["run"])
+            report = runner.read_manifest(replay / "execute/stdout.log")
+            expected = (package.stem, inputs)
+            self.assertEqual(report["run_origin"]["receipt_id"], inputs.origin["receipt_id"])
+            self.assertEqual(len(report["timeline"]), count)
+            for field, value in (("timeline", []), ("run_origin_verified", 1), ("runtime_origin_verified", False),
+                                 ("replay_kind", "timeline"), ("incident_id", "INC-RUN-other")):
+                self.assertFalse(runner.replay_matches({**report, field: value}, *expected), field)
+            for field in ("decisions_match", "console_match", "host_effects_match", "nondeterminism_trace_match",
+                          "exception_value_match", "captured_trace_id", "replay_trace_id"):
+                altered = {**report, "execution_result": {**report["execution_result"], field: False}}
+                self.assertFalse(runner.replay_matches(altered, *expected), field)
+            report["timeline"][0]["payload"] = {}
+            self.assertFalse(runner.replay_matches(report, *expected))
+            report.pop("timeline")
+            self.assertFalse(runner.replay_matches(report, *expected))
+            argv = runner.read_manifest(replay / "execute/watchdog.json")["command"]
+            self.assertIn("--execute", argv)
+            self.assertIn("--require-policy-equivalence", argv)
+            argv[argv.index("--trusted-run-public-key") + 1] = str(replay / "export.pub")
+            refused = subprocess.run(argv, cwd=replay / "workspace", env={"HOME": str(replay / "home")},
+                                     capture_output=True, timeout=15, check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertFalse(json.loads(refused.stdout)["ok"])
+            self.assertEqual(list((replay / "workspace").iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
+    def test_native_replay_opt_in_denial_and_incomplete_verification(self):
+        binary = runner.executable(NATIVE_BIN)
+        control = self.root / "control"
+        ordinary = runner.run_corpus(corpus(), binary, self.node, control, verify_native_graph=True)
+        self.assertEqual(ordinary["verdict"], "PASS")
+        self.assertNotIn("verify_native_replay", ordinary)
+        self.assertNotIn("native_replay_counts", ordinary)
+        candidate = control / "answer/candidate"
+        self.assertFalse((candidate / "replay").exists())
+        ledger, = (candidate / "project/.franken-node/state/run-ledgers").glob("*/*.json")
+        self.assertIsNone(runner.read_manifest(ledger).get("native_replay"))
+        denied = case("denied")
+        denied["files"]["main.js"] = "require('node:fs').writeFileSync('report.txt','done'); console.log(42);"
+        dest = self.root / "denied"
+        failure = runner.run_corpus(corpus(denied), binary, self.node, dest, verify_native_replay=True)
+        row, = failure["results"]
+        self.assertEqual(row["verdict"], "FAIL", row)
+        self.assertEqual(row["candidate"]["native_replay"]["status"], "ineligible")
+        self.assertFalse((dest / "denied/candidate/replay").exists())
+        self.assertFalse((dest / "denied/candidate/project/report.txt").exists())
+
+        with patch.object(runner, "project_public_key", side_effect=FileNotFoundError):
+            refused = runner.run_corpus(corpus(), binary, self.node, self.root / "no-authority",
+                                        policy="all", verify_native_replay=True)
+        for profile in runner.POLICIES:
+            row = refused["results"][0]["profiles"][profile]
+            self.assertEqual(row["verdict"], "ERROR")
+            self.assertNotIn("candidate", row)
+            self.assertFalse((self.root / "no-authority/answer" / profile / "candidate/execution").exists())
+            self.assertEqual(refused["native_replay_counts"][profile]["unobserved"], 1)
+
+        # Stop just after capture or perturb the final observation of a real execution.
+        read = runner.read_manifest
+        cancelled = runner.Cancellation()
+
+        def intercept(path):
+            doc = read(path)
+            if path.parent.name == "execute":
+                doc["execution_result"]["decisions_match"] = False
+            if path.parent.name == "capture" and interrupt:
+                cancelled.request(15)
+            return doc
+
+        for interrupt in (False, True):
+            dest = self.root / ("cancel" if interrupt else "policy")
+            with patch.object(runner, "read_manifest", side_effect=intercept):
+                result = runner.run_corpus(corpus(), binary, self.node, dest, verify_native_replay=True,
+                                           cancellation=cancelled)
+            row, = result["results"]
+            self.assertEqual(result["verdict"], "CANCELLED" if interrupt else "FAIL")
+            self.assertEqual(row["verdict"], "ERROR")
+            self.assertEqual(row["candidate"]["differences"], ["native_replay"])
+            replay = row["candidate"]["native_replay"]
+            expected = "cancelled" if interrupt else "invalid"
+            self.assertEqual(replay["status"], expected)
+            self.assertEqual(result["native_replay_counts"]["balanced"][expected], 1)
+            self.assertIn("capture", replay["observations"])
+            self.assertEqual("execute" in replay["observations"], not interrupt)
+
+        # A long effect timeline exceeds the stream limit while graph and
+        # worker summaries fit. A truncated execute report cannot certify it.
+        reads = case("reads")
+        reads["files"]["main.js"] = (
+            "const fs = require('node:fs'); for (let i=0; i<10; i++) fs.readFileSync('input.txt'); console.log(42);")
+        reads["files"]["input.txt"] = "value"
+        result = runner.run_corpus(corpus(reads), binary, self.node, self.root / "short",
+                                   verify_native_replay=True, max_output_bytes=8192)
+        row, = result["results"]
+        self.assertEqual(row["verdict"], "ERROR")
+        replay = row["candidate"]["native_replay"]
+        self.assertEqual((replay["status"], replay["phase"]), ("incomplete", "execute"))
+        self.assertEqual(replay["observations"]["execute"]["stdout_bytes"], 8192)
+        self.assertEqual(result["native_replay_counts"]["balanced"]["incomplete"], 1)
 
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real graph review")
     def test_native_graph_rejections_stop_before_any_guest(self):

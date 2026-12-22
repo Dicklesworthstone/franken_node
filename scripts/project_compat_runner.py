@@ -30,6 +30,8 @@ then require that exact graph for every selected native policy.
 Alternatively, --verify-native-graph exports and replays a private source
 capsule before guest execution. It accepts engine-validated builtin and
 sealed error routes and checks the capsule against each worker admission.
+Use --verify-native-replay to retain sensitive replay inputs as well and
+require an authenticated replay of the completed guest and original policy.
 For a single selected project, --frozen-module-graph-hash also pins that graph
 before execution. All graph modes require a matching native receipt.
 For npm workspaces and pnpm installs, select each package link and the
@@ -75,7 +77,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 try:
     from scripts import install_locked_packages as locked
@@ -1778,6 +1780,231 @@ def audit_worker(case: dict, binary: Path, candidate: Path, env: dict, limits: d
         return result
 
 
+def project_public_key(project: Path) -> str:
+    """Pin the public key from a fresh init, outside any incident or guest report."""
+    with (locked.open_directory(project) as workspace,
+          locked.open_directory(".franken-node", workspace) as state,
+          locked.open_directory("keys", state) as keys):
+        key = locked.read_file(Path("receipt-signing.pub"), 66, dir_fd=keys).decode("ascii").strip()
+    if not re.fullmatch(r"[a-f0-9]{64}", key):
+        raise ValueError("invalid project public key")
+    return key
+
+
+def replay_timeline(record: dict) -> list[dict]:
+    """Reconstruct the expected CLI timeline from the signed run, including zero-effect guests."""
+    entries = record["host_effect_ledger"]["entries"]
+    if not isinstance(entries, list) or len(entries) != record["host_effect_ledger"]["effect_count"]:
+        raise ValueError("invalid effect ledger")
+    if not entries:
+        receipt = record["receipt_snapshot"]
+        seconds, nanos = divmod(receipt_time_ns(receipt["end_time_utc"]), 1_000_000_000)
+        end = datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=nanos // 1000)
+        completed = {"run_receipt_id": receipt["receipt_id"], "run_receipt_hash": receipt["receipt_hash"],
+                     "payload_sha256": receipt["native_replay_payload_sha256"]}
+        return [{"sequence_number": 1, "causal_parent": None, "event_type": "state_change",
+                 "timestamp": end.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "payload": {"native_execution_completed": completed}}]
+    timeline = []
+    for index, entry in enumerate(entries):
+        seconds, millis = divmod(entry["receipt"]["recorded_at_millis"], 1000)
+        stamp = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        timeline.append({"sequence_number": index + 1, "causal_parent": index or None, "event_type": "policy_eval",
+                         "timestamp": f"{stamp}.{millis:03d}000Z", "payload": {"effect_receipt_chain_entry": entry}})
+    return timeline
+
+
+class ReplayInputs(NamedTuple):
+    origin: dict
+    session: dict
+    timeline: list[dict]
+    trace_id: str
+    sizes: dict
+
+
+def replay_matches(report: dict, incident: str, inputs: ReplayInputs) -> bool:
+    """Trace verification and certified exception prefixes cannot satisfy a completed replay."""
+    runtime = report["runtime_origin"]
+    trace = report["replay_result"]
+    result = report["execution_result"]
+    return (report["command"] == "incident.replay" and report["schema_version"] == "incident-replay-cli-v1"
+            and report["incident_id"] == incident and report["authentication_scope"] == "authenticated_runtime_incident"
+            and report["run_origin_verified"] is True and report["runtime_origin_verified"] is True
+            and report["run_origin"] == inputs.origin
+            and all(runtime[key] == inputs.session["admission"][key] for key in ("session_nonce", "product_root_key_id"))
+            and trace["matched"] is True and type(trace["event_count"]) is int
+            and trace["event_count"] == len(inputs.timeline) and encoded(report.get("timeline")) == encoded(inputs.timeline)
+            and re.fullmatch("[a-f0-9]{64}", trace["expected_sequence_hash"]) is not None
+            and trace["expected_sequence_hash"] == trace["replayed_sequence_hash"]
+            and report["replay_kind"] == result["replay_kind"] == "native_reexecution"
+            and result["schema_version"] == "franken-node/native-replay-outcome/v2"
+            and result["verification_scope"] == "guest_execution_and_policy"
+            and result["module_load_disabled"] is False and result["divergences"] == []
+            and result["captured_trace_id"] == result["replay_trace_id"] == inputs.trace_id
+            and result["exception_value_match"] is None
+            and result["captured_terminal_state"] == result["replay_terminal_state"] == "completed"
+            and all(result[key] is True for key in (
+                "matched", "terminal_state_match", "ir3_hash_match", "ir4_witness_match",
+                "execution_value_match", "instruction_count_match", "console_match", "host_effects_match",
+                "nondeterminism_trace_match", "lane_match", "exit_code_match", "decisions_match")))
+
+
+def replay_inputs(candidate: Path, project: Path, leg: dict, run_key: str) -> ReplayInputs:
+    """Use only the original receipt, signed record and session matched to this launch."""
+    with locked.open_directory(project) as parent:
+        day, name, raw = read_receipt_store(parent, initialized=True)
+        ledger_day, ledger_name, ledger = read_receipt_store(parent, initialized=True, ledger=True)
+    if (not hmac.compare_digest(digest(raw), leg["native_receipt"]["sha256"])
+            or (day, name) != (ledger_day, ledger_name)
+            or project_public_key(candidate / "project") != run_key):
+        raise ValueError("changed run identity")
+    receipt = json.loads(raw, object_pairs_hook=unique_pairs)
+    record = json.loads(ledger, object_pairs_hook=unique_pairs)
+    capture = record["native_replay"]
+    if not isinstance(capture["payload_json"], str):
+        raise ValueError("invalid native replay payload")
+    payload = capture["payload_json"].encode("utf-8")
+    payload_hash = hashlib.sha256(payload).hexdigest()
+    if (capture["schema_version"] != "franken-node/native-replay-capture/v3"
+            or not hmac.compare_digest(capture["payload_sha256"], payload_hash)
+            or not hmac.compare_digest(receipt["native_replay_payload_sha256"], payload_hash)
+            or encoded(record["receipt_snapshot"]) != encoded(receipt)):
+        raise ValueError("inconsistent native replay capture")
+    audit = leg["worker_audit"]
+    data = locked.read_file(candidate / "worker-audit/incident-sessions/stdout.log", MAX_MANIFEST_BYTES)
+    if not hmac.compare_digest(digest(data), audit["observations"]["incident-sessions"]["stdout_sha256"]):
+        raise ValueError("changed authenticated session report")
+    session, = json.loads(data, object_pairs_hook=unique_pairs)["records"]
+    admission = session["admission"]
+    effects = session["outcome"]["effects"]
+    if (not valid_terminal_ledger(effects)
+            or any(record["host_effect_ledger"][key] != effects[key] for key in
+                   ("chain_head_hash", "effect_count", "allowed_count", "denied_count", "failed_count"))):
+        raise ValueError("capture differs from terminal ledger")
+    inputs = json.loads(payload, object_pairs_hook=unique_pairs)
+    frozen = inputs["module_sources"]
+    trace_id = inputs["expected"]["trace_id"]
+    if (inputs["expected"]["terminal_state"] != "completed" or not isinstance(trace_id, str)
+            or not trace_id.strip() or trace_id != record["host_effect_ledger"]["trace_id"]):
+        raise ValueError("capture differs from completed guest")
+    if (not isinstance(admission["session_nonce"], str)
+            or not hmac.compare_digest(digest(admission["session_nonce"].encode()), audit["session_sha256"])
+            or not re.fullmatch(r"ed25519:[0-9a-f]{64}", admission["product_root_key_id"])
+            or any(frozen[k] != admission["source_capsule"][k] for k in ("graph_input_hash", "capsule_digest"))):
+        raise ValueError("capture differs from admitted source")
+    origin = {"receipt_id": receipt["receipt_id"], "receipt_hash": receipt["receipt_hash"],
+              "signer_public_key_hex": run_key, "record_sha256": hashlib.sha256(ledger).hexdigest()}
+    sizes = {"record_bytes": len(ledger), "record_sha256": digest(ledger),
+             "payload_bytes": len(payload), "payload_sha256": "sha256:" + payload_hash}
+    return ReplayInputs(origin, session, replay_timeline(record), trace_id, sizes)
+
+
+def verify_project_replay(binary: Path, candidate: Path, env: dict, limits: dict, leg: dict,
+                          project: Path, run_key: str) -> dict:
+    """Re-execute one authenticated run with fresh verifier state and public anchors."""
+    checks = {}
+    result = {"status": "ineligible", "phase": "original", "observations": checks}
+    audit = leg["worker_audit"]
+    if (leg["exit_code"] != 0 or leg["native_receipt"]["status"] != "matched"
+            or leg["native_receipt"].get("execution_failed") or audit["status"] != "matched"
+            or audit["outcome_kind"] != "completed" or not audit.get("capsule_matched")):
+        return result
+    directory = candidate / "replay"
+
+    def command(name: str, cwd: Path, environment: dict, *argv: str) -> dict:
+        if limits["cancellation"].signum is not None:
+            result["status"] = "cancelled"
+            raise ValueError("cancelled")
+        result["phase"] = name
+        observed = supervise([str(binary), *argv, "--json"], directory / name,
+                             cwd=cwd, env=environment, **limits)
+        checks[name] = transcript_leg(observation(observed))
+        if (observed["outcome"] != "completed" or observed["runtime_exit_code"] != 0
+                or not observed["output_complete"] or not observed["stdin_delivery_complete"]):
+            result["status"] = "cancelled" if limits["cancellation"].signum is not None else "incomplete"
+            raise ValueError("replay command failed")
+        return read_manifest(Path(observed["stdout_path"]))
+
+    result["status"] = "invalid"
+    try:
+        directory.mkdir(mode=0o700)
+        inputs = replay_inputs(candidate, project, leg, run_key)
+        result.update(inputs.sizes)
+        origin = inputs.origin
+        effects = inputs.session["outcome"]["effects"]
+        product = inputs.session["admission"]["product_root_key_id"]
+        # Match run_execution_incident_id. The genesis chain is shared by
+        # every effect-free guest, so only its receipt can identify this run.
+        head = effects["chain_head_hash"].removeprefix("sha256:")
+        suffix = head[:16] if head != "0" * 64 else hashlib.sha256(
+            b"franken-node/native-execution-incident/v1\0" + origin["receipt_id"].encode("ascii")).hexdigest()[:32]
+        # A directory operand can have its own ledger below the initialized
+        # workspace. Use the same CLI-managed run authority for both roots.
+        producer = {**env, "FRANKEN_NODE_SECURITY_DECISION_RECEIPT_SIGNING_KEY_PATH":
+                    str(candidate / "project/.franken-node/keys/receipt-signing.key")}
+        captured = command("capture", project, producer, "incident", "capture", "--from-run", origin["receipt_id"])
+        incident = captured["incident_id"]
+        proof = captured["verification"]
+        evidence = f".franken-node/state/incidents/INC-RUN-{suffix}/evidence.v1.json"
+        if (captured["schema_version"] != "franken-node/incident-capture-cli/v1"
+                or captured["command"] != "incident.capture" or captured["status"] not in ("captured", "already_captured")
+                or incident != "INC-RUN-" + suffix or captured["receipt_id"] != origin["receipt_id"]
+                or captured["evidence_path"] != evidence
+                or captured["native_replay_available"] is not True
+                or any(type(captured[k]) is not int or captured[k] != effects[k] for k in ("effect_count", "denied_count"))
+                or proof["receipt_binding"] != "authenticated" or proof["product_root_key_id"] != product
+                or any(proof[k] != "valid" for k in ("chain", "signature", "source_signature"))):
+            return result
+
+        # The exporter's signing key is generated by init and handled only by the CLI.
+        exporter = directory / "exporter"
+        exporter.mkdir(mode=0o700)
+        provision = command("provision", exporter, env, "init", "--out-dir", ".")
+        if (provision["schema_version"] != "franken-node/init-cli/v1" or provision["command"] != "init"
+                or provision["wrote_to_stdout"] is not False):
+            return result
+        keys = {"run": run_key, "export": project_public_key(exporter), "runtime": product.removeprefix("ed25519:")}
+        if len(set(keys.values())) != len(keys):
+            return result
+        for label, key in keys.items():
+            with (directory / (label + ".pub")).open("x", encoding="ascii") as output:
+                output.write(key + "\n")
+        filename = incident + ".fnbundle"
+        # Keep the new export outside the measured guest tree.
+        bundle = command("bundle", directory, producer, "incident", "bundle", "--id", incident, "--verify",
+                         "--evidence-path", str(project / evidence),
+                         "--receipt-signing-key", str(exporter / ".franken-node/keys/receipt-signing.key"))
+        events = bundle["timeline_event_count"]
+        if (bundle["schema_version"] != "incident-bundle-cli-v1" or bundle["command"] != "incident.bundle"
+                or bundle["incident_id"] != incident or bundle["bundle_path"] != filename
+                or bundle["run_origin"] != origin or type(events) is not int or events != len(inputs.timeline)
+                or any(bundle[k] is not True for k in ("verify", "source_authenticated", "run_origin_authenticated"))):
+            return result
+        package = directory / filename
+        data = locked.read_file(package, 64 << 20)
+        result.update(bundle_sha256=digest(data), bundle_bytes=len(data))
+        empty, home = directory / "workspace", directory / "home"
+        empty.mkdir(mode=0o700)
+        home.mkdir(mode=0o700)
+        clean = {"HOME": str(home), "PATH": os.defpath, "TMPDIR": str(home),
+                 "XDG_STATE_HOME": str(home / "state"), "XDG_CONFIG_HOME": str(home / "config")}
+        replay = command("execute", empty, clean, "incident", "replay", "--bundle", str(package),
+                         "--trusted-public-key", str(directory / "export.pub"),
+                         "--trusted-run-public-key", str(directory / "run.pub"),
+                         "--trusted-runtime-public-key", str(directory / "runtime.pub"),
+                         "--execute", "--require-policy-equivalence",
+                         "--timeout-ms", str(min(300000, limits["wall_time_ms"])))
+        if (not replay_matches(replay, incident, inputs) or any(empty.iterdir())
+                or any(locked.read_file(directory / (label + ".pub"), 66) != (key + "\n").encode("ascii")
+                       for label, key in keys.items())
+                or locked.read_file(package, 64 << 20) != data
+                or replay_inputs(candidate, project, leg, run_key) != inputs):
+            return result
+        return {**result, "status": "matched", "verification_scope": "guest_execution_and_policy",
+                "event_count": events, "workspace_empty": True}
+    except (KeyError, OSError, TypeError, ValueError, RecursionError, OverflowError, locked.Refusal):
+        return result
+
+
 def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory: Path,
                       policy: str, limits: dict[str, Any], reference_verdict: str,
                       frozen_module_symlinks: bool, reference: dict,
@@ -1785,7 +2012,7 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                       output_roots: Sequence[str] = (), require_native_receipt: bool = False,
                       frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
                       scan_installed: bool = False, audit_native_worker: bool = False,
-                      reviewed_capsule: dict | None = None) -> dict[str, Any]:
+                      reviewed_capsule: dict | None = None, verify_native_replay: bool = False) -> dict[str, Any]:
     frozen_modules = frozen_modules or frozen_module_graph_hash is not None
     require_native_receipt = require_native_receipt or frozen_modules or scan_installed or audit_native_worker
     candidate = directory / "candidate"
@@ -1854,6 +2081,13 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         result["detail"] = f"candidate output configuration failed: {error}"
         return result
     command = [str(binary), "run", entry, "--policy", policy, "--runtime", "franken-engine", "--console-only"]
+    if verify_native_replay:
+        try:
+            run_key = project_public_key(workspace)
+        except (OSError, ValueError, locked.Refusal):
+            result["detail"] = "missing or invalid replay receipt authority"
+            return result
+        command.append("--capture-replay")
     command.extend(grants)
     apply_link_override = frozen_module_symlinks and bool(case.get("package_links"))
     if frozen_modules or apply_link_override:
@@ -1896,6 +2130,11 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         elif audit["outcome_kind"] != "completed" and "native_execution_failure" not in leg["differences"]:
             # A fully accounted-for worker can still have failed or been stopped.
             leg["differences"].append("native_execution_failure")
+    if verify_native_replay:
+        replay = leg["native_replay"] = verify_project_replay(
+            binary, candidate, env, limits, leg, workspace / graph_operands(case)[0], run_key)
+        if replay["status"] != "matched":
+            leg["differences"].append("native_replay")
     leg["frozen_module_symlinks_override"] = apply_link_override
     result["verdict"] = reference_verdict
     if "filesystem_observation_incomplete" in leg["differences"]:
@@ -1929,7 +2168,8 @@ def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
         "stdout_sha256", "stdout_bytes", "stderr_sha256", "stderr_bytes",
     )}
     result["differences"] = sorted({item.split(":", 1)[0] for item in leg.get("differences", [])})
-    for field in ("output_grant_receipt", "native_receipt", "native_module_graph", "trust_scan", "worker_audit"):
+    for field in ("output_grant_receipt", "native_receipt", "native_module_graph", "trust_scan", "worker_audit",
+                  "native_replay"):
         if field in leg:
             result[field] = leg[field]
     if "files" in leg:
@@ -1950,7 +2190,7 @@ def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
 
 def native_evidence_only(leg: dict) -> bool:
     return bool(leg["differences"]) and set(leg["differences"]) <= {
-        "native_receipt", "native_module_graph", "worker_audit",
+        "native_receipt", "native_module_graph", "worker_audit", "native_replay",
     }
 
 
@@ -2003,7 +2243,7 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
     }
     for field in ("installed_dependencies", "native_receipt_required", "frozen_modules_requested",
                   "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph",
-                  "scan_installed", "audit_native_worker", "output_scope_sha256"):
+                  "scan_installed", "audit_native_worker", "verify_native_replay", "output_scope_sha256"):
         if field in report:
             binding[field] = report[field]
     with path.open("xb") as output:
@@ -2050,7 +2290,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
 
 def validate_graph_review_options(verify_module_graph: bool, verify_native_graph: bool) -> None:
     if verify_module_graph and verify_native_graph:
-        raise ValueError("--verify-module-graph and --verify-native-graph are mutually exclusive")
+        raise ValueError("--verify-module-graph and native graph review (including --verify-native-replay) "
+                         "are mutually exclusive")
 
 
 def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
@@ -2060,11 +2301,14 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              output_roots: Sequence[str] = (), require_native_receipt: bool = False,
              frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
              verify_module_graph: bool = False, scan_installed: bool = False,
-             audit_native_worker: bool = False, verify_native_graph: bool = False) -> dict[str, Any]:
+             audit_native_worker: bool = False, verify_native_graph: bool = False,
+             verify_native_replay: bool = False) -> dict[str, Any]:
+    verify_native_graph = verify_native_graph or verify_native_replay
+    compare_filesystem = compare_filesystem or verify_native_replay
     validate_graph_review_options(verify_module_graph, verify_native_graph)
     result: dict[str, Any] = {"id": case["id"], "category": case["category"],
                               "case_sha256": digest(encoded(case))}
-    directory.mkdir()
+    directory.mkdir(mode=0o700 if verify_native_replay else 0o777)
     (directory / "case.json").write_bytes(encoded(case))
     reviewed_capsule = None
     if verify_module_graph or verify_native_graph:
@@ -2110,7 +2354,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             result["reference"], output_files, output_dirs, output_roots,
             require_native_receipt=require_native_receipt, frozen_modules=frozen_modules,
             frozen_module_graph_hash=frozen_module_graph_hash, scan_installed=scan_installed,
-            audit_native_worker=audit_native_worker, reviewed_capsule=reviewed_capsule)
+            audit_native_worker=audit_native_worker, reviewed_capsule=reviewed_capsule,
+            verify_native_replay=verify_native_replay)
 
     if policy != "all":
         result.update(run_profile(policy, directory))
@@ -2211,6 +2456,7 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 frozen_module_graph_hash=report.get("frozen_module_graph_hash"),
                 verify_module_graph=report.get("verify_module_graph", False),
                 verify_native_graph=report.get("verify_native_graph", False),
+                verify_native_replay=report.get("verify_native_replay", False),
                 scan_installed=report.get("scan_installed", False),
                 audit_native_worker=report.get("audit_native_worker", False),
             )
@@ -2229,6 +2475,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
                verify_module_graph: bool = False, scan_installed: bool = False,
                audit_native_worker: bool = False, verify_native_graph: bool = False,
+               verify_native_replay: bool = False,
                output_scope_file: tuple[Path, str] | None = None,
                grant_outputs: Sequence[Sequence[str]] = (),
                stage_output_dirs: Sequence[Sequence[str]] = (),
@@ -2246,6 +2493,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
                reference_change: str | None = None) -> dict[str, Any]:
     validate_corpus(corpus)
     reject_runtime_overrides()
+    verify_native_graph = verify_native_graph or verify_native_replay
+    compare_filesystem = compare_filesystem or verify_native_replay
     validate_graph_review_options(verify_module_graph, verify_native_graph)
     audit_native_worker = audit_native_worker or verify_native_graph
     frozen_modules = frozen_modules or verify_module_graph or verify_native_graph
@@ -2321,7 +2570,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         check_staging_ancestors(artifacts)
         if installed_project and any(artifacts.is_relative_to(path.resolve()) for path in installed_project):
             raise ValueError("choose --artifacts-dir outside the project and offline cache")
-    artifacts.mkdir(parents=True, exist_ok=False)
+    artifacts.mkdir(mode=0o700 if verify_native_replay else 0o777, parents=True, exist_ok=False)
     (artifacts / "corpus.json").write_bytes(encoded(corpus))
     report: dict[str, Any] = {
         "schema_version": MATRIX_REPORT_SCHEMA if policy == "all" else REPORT_SCHEMA,
@@ -2352,7 +2601,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
         report["claim_scope"] += "; offline init scan of package metadata without revocation refresh"
     if require_native_receipt:
         report["native_receipt_required"] = True
-        report["claim_scope"] += "; checked native receipt consistency without signature verification"
+        if not verify_native_replay:
+            report["claim_scope"] += "; checked native receipt consistency without signature verification"
     if frozen_modules:
         report["frozen_modules_requested"] = True
     if verify_module_graph:
@@ -2360,6 +2610,9 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     if verify_native_graph:
         report["verify_native_graph"] = True
         report["claim_scope"] += "; source capsule replay and native admission comparison"
+    if verify_native_replay:
+        report["verify_native_replay"] = True
+        report["claim_scope"] += "; private incident re-execution and policy comparison for each matched run only"
     if audit_native_worker:
         report["audit_native_worker"] = True
         report["claim_scope"] += "; direct worker and local provider calls only"
@@ -2407,6 +2660,18 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path, artifacts: Path
     report["finished_at"] = datetime.now(timezone.utc).isoformat()
 
     report.update(summarize(report, cancellation))
+    if verify_native_replay:
+        # Count every requested policy/case pair, including cases stopped
+        # during admission or interrupted before a replay observation.
+        report["native_replay_counts"] = {}
+        for profile in report.get("policies", [policy]):
+            counts = dict.fromkeys(("matched", "ineligible", "invalid", "incomplete", "cancelled"), 0)
+            for row in report["results"]:
+                leg = row.get("profiles", {}).get(profile, {}) if policy == "all" else row
+                if replay := leg.get("candidate", {}).get("native_replay"):
+                    counts[replay["status"]] += 1
+            counts["unobserved"] = len(cases) - sum(counts.values())
+            report["native_replay_counts"][profile] = counts
     if policy == "all":
         report["policy_summaries"] = {profile: summarize(report, cancellation, profile)
                                       for profile in POLICIES}
@@ -2530,6 +2795,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     review.add_argument("--verify-native-graph", action="store_true",
                         help="export and replay a private source capsule before guest execution, pin its graph "
                              "and check every worker admission. Implies --audit-native-worker.")
+    parser.add_argument("--verify-native-replay", action="store_true",
+                        help="retain private guest inputs, export an incident and require authenticated guest "
+                             "and policy replay. Implies --verify-native-graph and --compare-filesystem.")
     parser.add_argument("--audit-native-worker", action="store_true",
                         help="require a fresh receipt, matching fleet and incident records and both runtime audits")
     parser.add_argument("--frozen-module-graph-hash", metavar="SHA256",
@@ -2577,6 +2845,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 require_native_receipt=args.require_native_receipt,
                 frozen_modules=args.frozen_modules, frozen_module_graph_hash=args.frozen_module_graph_hash,
                 verify_module_graph=args.verify_module_graph, verify_native_graph=args.verify_native_graph,
+                verify_native_replay=args.verify_native_replay,
                 scan_installed=args.scan_installed,
                 audit_native_worker=args.audit_native_worker,
                 output_scope_file=scope_file,
