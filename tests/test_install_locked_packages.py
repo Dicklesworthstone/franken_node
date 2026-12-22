@@ -178,6 +178,9 @@ def test_v2_offline_install_matches_v3_without_double_counting(tmp_path, filenam
     rebuilt = invoke(other, cache, (), *options)
     assert rebuilt["lockfile_version"] == 3 and rebuilt["lock_sha256"] != result["lock_sha256"]
     assert rebuilt["cache_imports"] == 0 and read_tree(other) == read_tree(project)
+    assert rebuilt["install_sha256"] != result["install_sha256"]
+    invoke(other, cache, (), *options, "--verify-only", "--expect-install-sha256", result["install_sha256"],
+           error="install_mismatch")
     for key in ("packages", "routes", "tree_sha256", "file_count"):
         assert rebuilt[key] == result[key]
     request = project_request(tmp_path)
@@ -285,6 +288,129 @@ def seed_npm_cache(root, archives):
         target = npm_object(root, path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(path.read_bytes())
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_cache_only_transfers_a_pinned_selection_to_a_clean_project(tmp_path, version):
+    project, cache, archives = v2_fixture(tmp_path) if version == 2 else fixture(tmp_path, development=True)
+    npm = tmp_path / "npm"
+    seed_npm_cache(npm, archives[:5])
+    stale = project / "node_modules/local/keep.js"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"untouched")
+    reviewed = scanner.scan_project(project, archive_cache=(npm, "npm"), omit_dev=True)["archive_dependencies"]
+    pin = reviewed["install_sha256"]
+    options = ["--omit-dev", "--expect-install-sha256", pin]
+    cached = invoke(project, cache, archives[:1], "--npm-cache", npm, "--cache-only", *options)
+    assert cached["outcome"] == "cache_ready" and cached["install_sha256"] == pin
+    assert cached["cache_imports"] == 5 and cached["npm_cache_imports"] == 4
+    assert read_tree(project) == {"local/keep.js": b"untouched"} and not list(project.glob(".franken-install-*"))
+    assert {p.name for p in cache.iterdir()} == {hashlib.sha512(p.read_bytes()).hexdigest() + ".tgz"
+                                                for p in archives[:5]}
+    invoke(project, cache, (), *options, "--verify-only", error="tree_conflict")
+    app = tmp_path / "deploy"
+    app.mkdir()
+    for name in ("package.json", "package-lock.json", "main.js"):
+        shutil.copyfile(project / name, app / name)
+    portable = tmp_path / "offline"
+    shutil.copytree(cache, portable)
+    ready = invoke(app, portable, (), "--cache-only", *options)
+    assert ready["cache_imports"] == 0 and not (app / "node_modules").exists()
+    installed = invoke(app, portable, (), *options)
+    assert installed["outcome"] == "installed" and installed["cache_imports"] == 0
+    assert installed["tree_sha256"] == reviewed["tree_sha256"]
+    assert installed["install_sha256"] == pin
+    verified = invoke(app, portable, (), "--verify-only", *options)
+    assert verified["outcome"] == "verified_existing" and verified["install_sha256"] == pin
+    checked = scanner.scan_project(app, verify_installed_cache=portable, omit_dev=True, expected_install_sha256=pin)
+    assert checked["installed_dependencies"]["install_sha256"] == pin
+    proc = subprocess.run(["node", "--no-global-search-paths", "main.js"], cwd=app, timeout=15,
+                          capture_output=True, check=True, env={"PATH": os.environ["PATH"]})
+    assert proc.stdout == b"require:inner:peer:outer:optional\n" and not proc.stderr
+
+
+@pytest.mark.parametrize("change", ["manifest", "lock", "lock_name", "dev", "optional", "bin"])
+def test_install_pin_rejects_drift_before_import_or_publication(tmp_path, change):
+    project, cache, archives = fixture(tmp_path)
+    npm = tmp_path / "npm"
+    seed_npm_cache(npm, archives)
+    reviewed = scanner.scan_project(project, archive_cache=(npm, "npm"))["archive_dependencies"]
+    lock = project / "package-lock.json"
+    options = []
+    if change == "lock_name":
+        lock.rename(project / "npm-shrinkwrap.json")
+    elif change in ("manifest", "lock"):
+        path = lock if change == "lock" else project / "package.json"
+        with path.open("ab") as stream:
+            stream.write(b"\n")
+    else:
+        options.append({"dev": "--omit-dev", "optional": "--omit-optional", "bin": "--no-bin-links"}[change])
+    pin = reviewed["install_sha256"]
+    for mode in ([], ["--cache-only"]):
+        invoke(project, cache, (), "--npm-cache", npm, *options, *mode, "--expect-install-sha256", pin,
+               error="install_mismatch")
+        assert not list(cache.glob("*")) and not list(project.glob(".franken-install-*"))
+        assert not (project / "node_modules").exists()
+    # These are independently valid selections. Only the optional selection
+    # changes the installed bytes, so a plain tree pin cannot distinguish the rest.
+    actual = invoke(project, cache, (), "--npm-cache", npm, "--cache-only", *options)
+    assert actual["install_sha256"] != pin
+    assert (actual["tree_sha256"] == reviewed["tree_sha256"]) == (change != "optional")
+
+
+def test_cache_only_cancel_and_resume_preserves_verified_objects(tmp_path):
+    project, cache, archives = fixture(tmp_path)
+    seed_npm_cache(tmp_path / "npm", archives)
+    pin = scanner.scan_project(project, archive_cache=(tmp_path / "npm", "npm"))["archive_dependencies"]["install_sha256"]
+
+    def interrupt():
+        if next(cache.glob("*.tgz"), None):
+            raise installer.Refusal("cancelled", "stop during cache import")
+
+    with pytest.raises(installer.Refusal, match="stop during cache import"):
+        installer.install(project, cache, archives, interrupt, cache_only=True, expected_install_sha256=pin)
+    saved, = cache.iterdir()
+    assert saved.name == hashlib.sha512(saved.read_bytes()).hexdigest() + ".tgz"
+    before = saved.stat().st_ino
+    invoke(project, cache, (), "--cache-only", error="cache_miss")
+    ready = invoke(project, cache, (), "--cache-only", "--expect-install-sha256", pin,
+                   "--npm-cache", tmp_path / "npm")
+    assert ready["cache_imports"] == 4 and saved.stat().st_ino == before
+    with saved.open("ab") as stream:
+        stream.write(b"x")
+    invoke(project, cache, (), "--cache-only", "--npm-cache", tmp_path / "npm", error="integrity_mismatch")
+    assert not (project / "node_modules").exists() and not list(project.glob(".franken-install-*"))
+
+
+def test_install_pin_cli_rejects_mixed_modes_and_unverifiable_requests(tmp_path, capsys):
+    project, cache, archives = fixture(tmp_path)
+    cmd = [sys.executable, installer.__file__, str(project), "--cache", str(cache), "--cache-only"]
+    for path in archives:
+        cmd.extend(["--archive", str(path)])
+    output = subprocess.check_output(cmd, text=True, timeout=15)
+    assert "cache_ready 5 packages" in output and "No node_modules installation was inspected" in output
+    ready = invoke(project, cache, (), "--cache-only")
+    pin = ready["install_sha256"]
+    assert f"Install SHA-256 {pin}" in output
+    flag = "--expect-install-sha256"
+    invoke(project, cache, (), "--cache-only", "--verify-only", error="invalid_option")
+    for extra in ([flag, pin, flag, pin], [flag, "A" * 64], [flag, "sha256:" + pin], [flag, ""]):
+        invoke(project, cache, (), *extra, error="invalid_option")
+    scan = [sys.executable, scanner.__file__, str(project), "--json"]
+    dest = tmp_path / "run"
+    args = ["--project-dir", str(project), "--project-contract", str(project_request(tmp_path)),
+            "--bin", sys.executable, "--artifacts-dir", str(dest)]
+    source = ["--from-locked-cache", str(cache)]
+    for opts, detail in [([flag, pin], "requires a verified npm cache"),
+                         ([*source, flag, pin, flag, pin], "only once"),
+                         ([*source, flag, "not-a-pin"], "64 lowercase"),
+                         ([*source, flag, pin, "--omit-dev"], "install_mismatch")]:
+        rejected = subprocess.run([*scan, *opts], capture_output=True, timeout=15)
+        assert rejected.returncode == 2 and detail in json.loads(rejected.stdout)["error"]
+        assert runner.main([*args, *opts]) == 2
+        assert detail in json.loads(capsys.readouterr().out)["detail"]
+        assert not dest.exists()
+    assert not (project / "node_modules").exists()
 
 
 def test_npm_cache_only_supplies_missing_digests_and_is_disposable(tmp_path):
@@ -673,6 +799,7 @@ def test_archive_scanner_keeps_omitted_risks_and_runner_rejects_a_different_sele
     assert "Read npm cache without inspecting the installed tree" in human
     assert "Omitted 1 optional placement from the archive selection" in human
     assert verified["tree_sha256"] in human
+    assert f"Install SHA-256 {verified['install_sha256']}" in human
     dest = tmp_path / "blocked"
     args = ["--project-dir", str(project), "--project-contract", str(project_request(tmp_path)),
             "--bin", sys.executable, "--artifacts-dir", str(dest), "--expect-npm-tree-sha256", verified["tree_sha256"]]
@@ -1065,8 +1192,10 @@ def test_native_archive_capture_pins_dependencies_and_replays_without_cache(
         [sys.executable, str(ROOT / "scripts/project_scanner.py"), str(project), flag, str(cache),
          "--franken-node", str(binary), "--json", "--omit-dev", "--no-bin-links"], timeout=20))
     pin = scan["archive_dependencies"]["tree_sha256"]
+    install_pin = scan["archive_dependencies"]["install_sha256"]
     status = runner.main(["--project-dir", str(project), "--project-contract", str(request),
                           flag, str(cache), "--omit-dev", "--no-bin-links", "--verify-native-replay",
+                          "--expect-install-sha256", install_pin,
                           "--expect-npm-tree-sha256", pin, "--bin", str(binary), "--artifacts-dir", str(dest)])
     checked = json.loads(capsys.readouterr().out)
     assert status == 0 and checked["verdict"] == "PASS", checked.get("results", checked)
@@ -1076,6 +1205,7 @@ def test_native_archive_capture_pins_dependencies_and_replays_without_cache(
     info = checked["archive_dependencies"]
     assert row["archive_dependencies"] == info
     assert row["expected_npm_tree_sha256"] == checked["expected_npm_tree_sha256"] == info["tree_sha256"] == pin
+    assert row["expected_install_sha256"] == checked["expected_install_sha256"] == info["install_sha256"] == install_pin
     assert "installed_dependencies" not in row and "installed_dependencies" not in checked
     assert info["archive_source"] == ("npm" if flag == "--from-npm-cache" else "installer")
     assert info["no_bin_links"] and info["omitted_bin_link_count"] == 1

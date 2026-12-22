@@ -4911,7 +4911,10 @@ python3 scripts/project_compat_runner.py --project-dir ./app --project-contract 
 The tree pin also works with an installed capture or a frozen corpus.
 It covers one selected dependency tree. To pin the application source,
 manifest, lockfile and expectations together, use `--expect-corpus-sha256`
-with a previously reviewed corpus. The scanner retains risk findings for
+with a previously reviewed corpus. On a fresh archive or installed-tree
+check, [`--expect-install-sha256`](#prepare-a-portable-npm-cache)
+also checks the dependency metadata and selection flags.
+The scanner retains risk findings for
 omitted packages. Use the same `--omit-dev`, `--omit-optional` and
 `--no-bin-links` selections for both commands. The runner's 256-file
 and 1 MiB limits include dependencies. Each runtime receives a fresh copy.
@@ -7102,15 +7105,54 @@ with the same lock, omit both `--npm-cache` and `--archive`. Omit them for
 `--verify-only` as well. The tool rechecks the cache on each use. It never fetches a
 `resolved` URL, calls a package manager or runs an install hook.
 
-For a deployment without development tools, start in a fresh application
-directory. Use the same selection for installation and verification.
+#### Prepare a portable npm cache
+
+Use `--cache-only` to validate and collect the selected archives on a
+machine that already has the packages. The source checkout can be read-only.
+This mode ignores any existing `node_modules`. A successful `cache_ready`
+result describes the proposed installation. It makes no claim about an
+installed tree. This example omits development dependencies and uses
+packages as libraries without creating command links.
 
 ```bash
-cache="$HOME/.cache/franken-packages"
-python3 scripts/install_locked_packages.py ./deploy --cache "$cache" --npm-cache "$HOME/.npm" --omit-dev --json
-python3 scripts/install_locked_packages.py ./deploy --cache "$cache" --omit-dev --verify-only --json
-python3 scripts/project_scanner.py ./deploy --verify-installed-cache "$cache" --omit-dev --json
+trial="$(mktemp -d)"
+cache="$trial/packages"
+python3 scripts/install_locked_packages.py ./app --cache "$cache" --npm-cache "$HOME/.npm" \
+  --cache-only --omit-dev --no-bin-links --json > "$trial/review.json" &&
+jq '{outcome, install_sha256, packages, omitted_dev}' "$trial/review.json"
 ```
+
+Review the packages and retain `install_sha256` independently. Copy the
+cache and matching application to the deployment host. On that host,
+set `cache` to the transferred directory and use the separately retained
+digest as `pin`. For a local trial with a fresh copy in `./deploy`, run
+
+```bash
+pin="$(jq -er 'select(.outcome == "cache_ready") | .install_sha256' "$trial/review.json")" &&
+python3 scripts/install_locked_packages.py ./deploy --cache "$cache" --omit-dev --no-bin-links \
+  --expect-install-sha256 "$pin" --json &&
+python3 scripts/install_locked_packages.py ./deploy --cache "$cache" --omit-dev --no-bin-links \
+  --expect-install-sha256 "$pin" --verify-only --json &&
+python3 scripts/project_scanner.py ./deploy --verify-installed-cache "$cache" --omit-dev --no-bin-links \
+  --expect-install-sha256 "$pin" --json
+```
+
+The 64 lowercase hex digits bind the exact `package.json` bytes, lockfile
+name and bytes, `--omit-dev`, `--omit-optional`, `--no-bin-links` and the
+verified dependency paths and contents. Moving the cache or project keeps
+the pin valid. Even whitespace in a manifest or a flag change that selects
+the same files changes the pin. A mismatch stops the installer before
+importing archives or staging files. Cancellation during cache import may
+leave verified objects that a retry can reuse.
+
+The scanner and [project runner](#run-a-locked-npm-project-directly-from-cached-archives)
+also report `install_sha256` under `archive_dependencies` or
+`installed_dependencies`. Both accept `--expect-install-sha256` with
+`--from-locked-cache`, `--from-npm-cache` or `--verify-installed-cache`.
+Use the [preparation digest](#prepare-a-project-before-launching-any-guest)
+to replay an entire reviewed project without the cache.
+
+#### Select which dependencies to install
 
 `--omit-dev` follows locked routes from the application without the root
 `devDependencies` edges. Packages still reachable through normal, optional

@@ -448,6 +448,7 @@ def _verified_dependencies(project_dir, cache, *, archive_source, omit_dev, omit
 def scan_project(project_dir: Path, *, franken_node: Path | None = None,
                  verify_installed_cache: Path | None = None, omit_dev: bool = False,
                  omit_optional: bool = False, no_bin_links: bool = False,
+                 expected_install_sha256: str | None = None,
                  archive_cache: tuple[Path, str] | None = None, scan_package_sources: bool = False) -> dict:
     """Full project scan producing a report."""
     if archive_cache is not None and verify_installed_cache is not None:
@@ -460,6 +461,7 @@ def scan_project(project_dir: Path, *, franken_node: Path | None = None,
     timestamp = datetime.now(timezone.utc).isoformat()
 
     verification = {}
+    checked = None
     package_files = None
     if cache is None:
         locked.check_uncached_options(omit_dev, omit_optional, no_bin_links)
@@ -469,6 +471,10 @@ def scan_project(project_dir: Path, *, franken_node: Path | None = None,
             project_dir, cache, archive_source=source, omit_dev=omit_dev,
             omit_optional=omit_optional, no_bin_links=no_bin_links, scan_package_sources=scan_package_sources)
         verification["archive_dependencies" if source is not None else "installed_dependencies"] = checked
+    try:
+        locked.check_install_pin(checked, expected_install_sha256)
+    except locked.Refusal as error:
+        raise InventoryError(f"{error.code}: {error}") from error
 
     api_usage = _scan_sources(project_dir, registry, franken_node, package_files=package_files)
     if package_files is not None:
@@ -597,7 +603,7 @@ def main():
         sys.exit(0 if result["verdict"] == "PASS" else 1)
 
     # Normal scan mode
-    parser = argparse.ArgumentParser(description="Scan a project without running its code.")
+    parser = argparse.ArgumentParser(description="Scan a project without running its code.", allow_abbrev=False)
     parser.add_argument("project_dir", type=Path)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--franken-node", type=Path, help="Absolute path to the trusted native scanner binary")
@@ -609,10 +615,11 @@ def main():
     try:
         report = scan_project(project_dir, franken_node=args.franken_node,
                               archive_cache=locked.archive_option(args),
+                              expected_install_sha256=locked.install_pin(args),
                               scan_package_sources=args.scan_package_sources,
                               verify_installed_cache=args.verify_installed_cache, omit_dev=args.omit_dev,
                               omit_optional=args.omit_optional, no_bin_links=args.no_bin_links)
-    except (InventoryError, OSError) as error:
+    except (InventoryError, OSError, locked.Refusal) as error:
         if json_output:
             print(json.dumps({"project": str(project_dir), "status": "error", "error": str(error)}))
         else:
@@ -631,6 +638,7 @@ def main():
                 tree = "archive selection"
                 print(f"Read {checked['archive_source']} cache without inspecting the installed tree")
             print(f"Verified {checked['package_count']} locked packages, tree SHA-256 {checked['tree_sha256']}")
+            print(f"Install SHA-256 {checked['install_sha256']}")
             print(f"Verified {checked['lock']} (npm lockfile v{checked['lockfile_version']})")
             if args.omit_dev:
                 count = checked["omitted_dev_count"]

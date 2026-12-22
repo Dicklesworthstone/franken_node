@@ -3,6 +3,8 @@
 
 The lock is supplied by the operator. SRI verifies compressed bytes against
 that lock. No package manager, registry, build tool or guest script is invoked.
+Use --cache-only to populate an external cache without installing. Retain
+install_sha256 separately and pass --expect-install-sha256 at deployment.
 """
 from __future__ import annotations
 
@@ -11,6 +13,7 @@ import base64
 import binascii
 import errno
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -714,7 +717,24 @@ def tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links):
     if no_bin_links:
         report["no_bin_links"] = True
         report["omitted_bin_link_count"] = sum(len(pkg.get("bin", {})) for pkg in locations.values())
+    # A byte-identical tree can have a different lock, application manifest
+    # or omission policy. Leave paths to the project and cache out of the pin.
+    selection = {key: report[key] for key in ("manifest_sha256", "lock", "lock_sha256", "tree_sha256")}
+    selection.update(omit_dev="omitted_dev" in omitted, omit_optional="omitted_optional" in omitted,
+                     no_bin_links=no_bin_links)
+    canonical = json.dumps(selection, sort_keys=True, separators=(",", ":")).encode("ascii")
+    report["install_sha256"] = hashlib.sha256(b"franken-node/npm-install/v1\0" + canonical).hexdigest()
     return report
+
+
+def check_install_pin(report, expected):
+    if expected is None:
+        return
+    require(isinstance(expected, str) and re.fullmatch(r"[a-f0-9]{64}", expected), "invalid_option",
+            "--expect-install-sha256 requires 64 lowercase hex digits")
+    require(report is not None, "invalid_option", "--expect-install-sha256 requires a verified npm cache selection")
+    require(hmac.compare_digest(report["install_sha256"], expected), "install_mismatch",
+            "manifest, lock, selection flags or installed bytes differ from the reviewed install_sha256")
 
 
 def read_cached_tree(project, cache, checkpoint, *, source, omit_dev=False, omit_optional=False,
@@ -747,12 +767,14 @@ def read_cached_tree(project, cache, checkpoint, *, source, omit_dev=False, omit
         return tree, tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links)
 
 
-def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cache=None, omit_dev=False,
-            omit_optional=False, no_bin_links=False):
+def install(project, cache, archives, checkpoint, *, verify_only=False, cache_only=False, npm_cache=None,
+            omit_dev=False, omit_optional=False, no_bin_links=False, expected_install_sha256=None):
     if verify_only:
+        require(not cache_only, "invalid_option", "--verify-only and --cache-only are mutually exclusive")
         require(not archives and npm_cache is None, "invalid_option", "--verify-only only reads the installer cache")
         _, report = read_cached_tree(project, cache, checkpoint, source="installer", verify_installed=True,
                                      omit_dev=omit_dev, omit_optional=omit_optional, no_bin_links=no_bin_links)
+        check_install_pin(report, expected_install_sha256)
         return {**report, "cache_imports": 0, "npm_cache_imports": 0, "outcome": "verified_existing"}
     project, cache = project_and_cache(project, cache)
     checkpoint()
@@ -762,7 +784,7 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
         for root in (project, cache):
             require(not root.is_relative_to(npm_cache) and not npm_cache.is_relative_to(root),
                     "invalid_layout", "keep the npm cache separate from the project and installer cache")
-    with locked_directory(project):
+    with locked_directory(project, read_only=cache_only):
         inputs = capture(project)
         locations, lock, routes, omitted = plan(inputs, checkpoint, omit_dev=omit_dev, omit_optional=omit_optional,
                                                no_bin_links=no_bin_links)
@@ -772,14 +794,20 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
         with locked_directory(cache) if locations else nullcontext():
             tree, directories, supplied = assemble(locations, lock["packages"], cache, archives, checkpoint,
                                                    npm_cache=npm_cache, no_bin_links=no_bin_links)
+            report = tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links)
+            check_install_pin(report, expected_install_sha256)
             destination = project / "node_modules"
-            present = os.path.lexists(destination)
+            present = not cache_only and os.path.lexists(destination)
             if present:
                 verify_tree(destination, tree, directories, checkpoint, require_nonexecutable=no_bin_links)
+            require(capture(project) == inputs, "input_changed", "project changed before cache import")
             imported, npm_imported = store_archives(cache, supplied, checkpoint)
-            report = tree_report(inputs, locations, lock, routes, omitted, tree, no_bin_links)
-            report.update(cache_imports=imported, npm_cache_imports=npm_imported,
-                          outcome="verified_existing" if present else "installed")
+            report.update(cache_imports=imported, npm_cache_imports=npm_imported)
+            if cache_only:
+                checkpoint()
+                require(capture(project) == inputs, "input_changed", "project changed during cache import")
+                checkpoint()
+                return {**report, "outcome": "cache_ready"}
             if not present:
                 checkpoint()
                 # Stage beside node_modules. A complete cache can be read-only,
@@ -798,14 +826,14 @@ def install(project, cache, archives, checkpoint, *, verify_only=False, npm_cach
             if not present:
                 require(not os.path.lexists(destination), "tree_conflict", "node_modules appeared")
                 os.rename(stage, destination)
-            return report
+            return {**report, "outcome": "verified_existing" if present else "installed"}
 
 
 def verification_summary(report, *, scope):
     """Keep verified selection and byte identities without exporting dependency paths."""
     summary = {"status": "verified", "scope": scope, "package_count": len(report["packages"]),
                **{key: report[key] for key in ("lock", "lockfile_version", "manifest_sha256",
-                                              "lock_sha256", "tree_sha256", "file_count")}}
+                                              "lock_sha256", "tree_sha256", "install_sha256", "file_count")}}
     if "omitted_dev" in report:
         summary.update(omit_dev=True, omitted_dev_count=len(report["omitted_dev"]))
     if "omitted_optional" in report:
@@ -815,8 +843,20 @@ def verification_summary(report, *, scope):
     return summary
 
 
+def add_install_pin(parser):
+    parser.add_argument("--expect-install-sha256", action="append", metavar="HEX",
+                        help="require the reviewed npm manifest, lock, selection flags and tree digest")
+
+
+def install_pin(args):
+    values = args.expect_install_sha256
+    require(not values or len(values) == 1, "invalid_option", "supply --expect-install-sha256 only once")
+    return values[0] if values else None
+
+
 def add_cache_options(parser):
     """Keep offline source selection identical in the scanner and project runner."""
+    add_install_pin(parser)
     cache = parser.add_mutually_exclusive_group()
     cache.add_argument("--verify-installed-cache", type=Path, metavar="DIR",
                        help="verify the complete installed npm tree against the installer archive cache")
@@ -849,7 +889,7 @@ def check_uncached_options(omit_dev, omit_optional, no_bin_links):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("project", type=Path)
     parser.add_argument("--cache", required=True, type=Path, help="external offline SHA-512 archive cache")
     parser.add_argument("--archive", type=Path, action="append", default=[],
@@ -858,6 +898,9 @@ def main():
                         help="read missing SHA-512 archives from DIR/_cacache (content-v2), offline")
     parser.add_argument("--timeout", type=float, default=120, help="time budget in seconds")
     parser.add_argument("--verify-only", action="store_true", help="require an exact existing tree and cache")
+    parser.add_argument("--cache-only", action="store_true",
+                        help="validate and populate the installer cache without inspecting or publishing node_modules")
+    add_install_pin(parser)
     parser.add_argument("--omit-dev", action="store_true",
                         help="install or verify only placements reachable without root devDependencies")
     parser.add_argument("--omit-optional", action="store_true",
@@ -884,7 +927,8 @@ def main():
         require(math.isfinite(args.timeout) and args.timeout >= 0, "invalid_deadline",
                 "timeout must be finite and nonnegative")
         report.update(install(args.project, args.cache, args.archive, checkpoint,
-                              verify_only=args.verify_only, npm_cache=args.npm_cache, omit_dev=args.omit_dev,
+                              verify_only=args.verify_only, cache_only=args.cache_only, npm_cache=args.npm_cache,
+                              expected_install_sha256=install_pin(args), omit_dev=args.omit_dev,
                               omit_optional=args.omit_optional, no_bin_links=args.no_bin_links))
         report["ok"] = True
     except Refusal as exc:
@@ -899,6 +943,9 @@ def main():
         print(f"{report['outcome']} {len(report['packages'])} packages, "
               f"{report['file_count']} files, tree SHA-256 {report['tree_sha256']}")
         print(f"Verified {report['lock']} (npm lockfile v{report['lockfile_version']})")
+        print(f"Install SHA-256 {report['install_sha256']}")
+        if args.cache_only:
+            print("Cache ready. No node_modules installation was inspected or published.")
         if args.npm_cache is not None:
             print(f"Imported {report['npm_cache_imports']} archives from the npm cache")
         if args.omit_dev:

@@ -26,6 +26,8 @@ tree directly from locked archives, use --from-locked-cache DIR or
 Match the installer's
 --omit-dev, --omit-optional and --no-bin-links choices when verifying the cache. The selected
 application and its packages must be trusted even after byte verification.
+Pass --expect-install-sha256 on a fresh cache check to require the reviewed
+manifest, lockfile, selection options and tree before launching any runtime.
 Use --scan-installed to run init --scan offline in each fresh native project
 with a captured npm installation. This does not refresh revocation data.
 --refresh-npm-trust LOCK_SHA256 additionally authorizes trust sync --force
@@ -2459,7 +2461,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
         "output_grants_sha256": report.get("output_grants_sha256"),
         "staged_output_dirs_sha256": report.get("staged_output_dirs_sha256"),
     }
-    for field in ("installed_dependencies", "archive_dependencies", "expected_npm_tree_sha256", "prepared_input",
+    for field in ("installed_dependencies", "archive_dependencies", "expected_npm_tree_sha256",
+                  "expected_install_sha256", "prepared_input",
                   "native_receipt_required", "frozen_modules_requested",
                   "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph",
                   "scan_installed", "npm_trust_refresh", "audit_native_worker", "verify_native_replay", "output_scope_sha256"):
@@ -2807,6 +2810,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
                installed_project: tuple[Path, Path] | None = None,
                archive_project: tuple[Path, Path, str] | None = None,
                expected_npm_tree_sha256: str | None = None,
+               expected_install_sha256: str | None = None,
                omit_dev: bool = False, omit_optional: bool = False, no_bin_links: bool = False,
                expected_corpus_sha256: str | None = None,
                expected_selection_sha256: str | None = None,
@@ -2909,6 +2913,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         project, cache = installed_project
         installation = verify_installed_capture(cases[0], project, cache, cancellation, omit_dev=omit_dev,
                                                 omit_optional=omit_optional, no_bin_links=no_bin_links)
+    locked.check_install_pin(installation or archives, expected_install_sha256)
     scope = output_scope(cases, grant_outputs, stage_output_dirs, grant_output_roots,
                          expected_output_grants_sha256, expected_staged_output_dirs_sha256)
     if prepared is not None:
@@ -2981,6 +2986,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         report["installed_dependencies"] = installation
     if expected_npm_tree_sha256 is not None:
         report["expected_npm_tree_sha256"] = expected_npm_tree_sha256
+    if expected_install_sha256 is not None:
+        report["expected_install_sha256"] = expected_install_sha256
     if archives is not None:
         report["archive_dependencies"] = archives
     if prepare_only:
@@ -3279,6 +3286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,
                 installed_project=installed_project, archive_project=archive_project, omit_dev=args.omit_dev,
                 expected_npm_tree_sha256=args.expect_npm_tree_sha256[0] if args.expect_npm_tree_sha256 else None,
+                expected_install_sha256=locked.install_pin(args),
                 omit_optional=args.omit_optional, no_bin_links=args.no_bin_links,
                 expected_corpus_sha256=args.expect_corpus_sha256, expected_source=args.expect_source,
                 expected_selection_sha256=args.expect_selection_sha256,
