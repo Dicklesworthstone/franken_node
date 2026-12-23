@@ -655,6 +655,93 @@ def test_multiple_contracts_cannot_attest_different_files_or_exceed_the_corpus_b
         runner.capture_project(project, requests, include_installed=True)
 
 
+def test_shared_project_files_preserve_case_pins_and_validate_unselected_entries(tmp_path, monkeypatch):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    requests = dual_contracts(tmp_path)
+    full = runner.capture_project(project, requests, include_installed=True)
+    shared = runner.capture_project(project, requests, include_installed=True, share_project_files=True)
+    assert shared["schema_version"] == runner.SHARED_SCHEMA
+    assert all("files" not in case for case in shared["cases"])
+    assert shared["project"]["files"] == full["cases"][0]["files"]
+    assert runner.select_cases(shared, [], None) == runner.select_cases(full, [], None)
+    assert runner.encoded(shared) != runner.encoded(full)
+    application = runner.capture_project(project, requests, include_lock=True, share_project_files=True)
+    assembled, _ = runner.assemble_cached_project(application, project, cache, "installer", runner.Cancellation())
+    assert assembled == shared
+    dest = tmp_path / "not-started"
+    for edit, message in (
+            (lambda c: c["cases"][1].update(files={}), "unknown"),
+            (lambda c: c["cases"][1].update(package_links={}), "unknown"),
+            (lambda c: c["cases"][1].update(node_modules_sha256="0" * 64), "unknown"),
+            (lambda c: c["cases"][1].update(entry="absent.js"), "entry must name"),
+            (lambda c: c["cases"][1].update(id="use-require"), "duplicate case"),
+            (lambda c: c["project"].update(args=["hidden"]), "unknown"),
+            (lambda c: c["project"]["files"].update({"node_modules/peer/index.js": ""}), "inconsistent"),
+            (lambda c: c["project"]["files"].update({"../outside": ""}), "unsafe"),
+            (lambda c: c["project"].pop("files"), "missing"),
+            (lambda c: c.update(schema_version=runner.SCHEMA), "unknown")):
+        changed = json.loads(runner.encoded(shared))
+        edit(changed)
+        with pytest.raises(ValueError, match=message):
+            runner.run_corpus(changed, Path(sys.executable), runner.executable("node"), dest, selected=["use-require"])
+        assert not dest.exists()
+    size = len(runner.encoded(shared))
+    monkeypatch.setattr(runner, "MAX_MANIFEST_BYTES", size)
+    assert runner.capture_project(project, requests, include_installed=True, share_project_files=True) == shared
+    with pytest.raises(ValueError, match="manifest exceeds"):
+        runner.capture_project(project, requests, include_installed=True)
+    monkeypatch.setattr(runner, "MAX_MANIFEST_BYTES", size - 1)
+    with pytest.raises(ValueError, match="manifest exceeds"):
+        runner.capture_project(project, requests, include_installed=True, share_project_files=True)
+
+
+def test_native_shared_project_files_prepare_and_replay_both_formats(tmp_path, native_scanner_binary, capsys):
+    project, cache, archives = fixture(tmp_path)
+    npm = tmp_path / "npm"
+    seed_npm_cache(npm, archives)
+    installed = invoke(project, cache, archives)
+    first, second = dual_contracts(tmp_path)
+    binary = ["--bin", str(native_scanner_binary)]
+    capture = [*binary, "--project-dir", str(project), "--project-contract", str(first),
+               "--project-contract", str(second), "--share-project-files",
+               "--expect-install-sha256", installed["install_sha256"]]
+    prepared = tmp_path / "prepared"
+    assert runner.main([*capture, "--from-npm-cache", str(npm), "--prepare-only", "--case", "use-import",
+                        "--case", "use-require", "--artifacts-dir", str(prepared)]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["verdict"] == "PREPARED" and plan["execution_performed"] is False
+    wire = (prepared / "corpus.json").read_bytes()
+    assert json.loads(wire)["project"]["node_modules_sha256"] == installed["tree_sha256"]
+    assert plan["corpus_sha256"] == "sha256:" + hashlib.sha256(wire).hexdigest()
+    pins = ["--expect-corpus-sha256", plan["corpus_sha256"], "--expect-selection-sha256", plan["selection_sha256"]]
+    dest = tmp_path / "installed"
+    assert runner.main([*capture, *pins, "--verify-installed-cache", str(cache), "--artifacts-dir", str(dest)]) == 0
+    assert json.loads(capsys.readouterr().out)["installed_dependencies"]["tree_sha256"] == installed["tree_sha256"]
+    assert (dest / "corpus.json").read_bytes() == wire
+    replay = [*binary, *pins, "--prepared-project", str(prepared), plan["preparation_sha256"]]
+    refused = tmp_path / "refused"
+    for flags in (["--case", "use-require"], ["--share-project-files"]):
+        assert runner.main([*replay, *flags, "--artifacts-dir", str(refused)]) == 2
+        assert json.loads(capsys.readouterr().out)["verdict"] == "ERROR"
+        assert not refused.exists()
+    with (project / "main.js").open("a") as source:
+        source.write("\nthrow new Error('must never read the live checkout');\n")
+    for name, args in (("prepared-run", replay), ("plain-run", [*binary, *pins, "--corpus", str(prepared / "corpus.json")])):
+        target = tmp_path / name
+        assert runner.main([*args, "--verify-node-resolution", "--verify-native-ledger", "--verify-native-replay",
+                            "--artifacts-dir", str(target)]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["selection"] == plan["selection"]
+        assert "archive_dependencies" not in report and "installed_dependencies" not in report
+        assert report["native_ledger_counts"]["balanced"]["matched"] == 2
+        assert report["native_replay_counts"]["balanced"]["matched"] == 2
+        for selected in plan["selection"]:
+            raw = (target / selected["id"] / "case.json").read_bytes()
+            assert selected["case_sha256"] == "sha256:" + hashlib.sha256(raw).hexdigest()
+            assert json.loads(raw)["files"] == json.loads(wire)["project"]["files"]
+
+
 def test_native_repeated_contracts_compare_both_entries_and_prepare_only_the_selected_case(
         tmp_path, capsys, native_scanner_binary):
     project, cache, archives = fixture(tmp_path, development=True)

@@ -452,6 +452,28 @@ class ValidationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "cases"):
                     runner.load_corpus_directory(root)
 
+    def test_shared_project_collection_preserves_files_links_and_order(self):
+        source = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("workspace-links.corpus.json"))["cases"][0]
+        snapshot = {key: source[key] for key in ("files", "package_links")}
+        metadata = {k: v for k, v in source.items() if k not in snapshot}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("b", "a"):
+                shared = {"schema_version": runner.SHARED_SCHEMA, "project": snapshot,
+                          "cases": [{**metadata, "id": name}]}
+                (root / f"{name}.json").write_bytes(runner.encoded(shared))
+            combined = runner.load_corpus_directory(root)
+            self.assertEqual(combined["project"], snapshot)
+            expected = [{**source, "id": name} for name in ("a", "b")]
+            self.assertEqual(runner.project_cases(combined), expected)
+            (root / "c.json").write_bytes(runner.encoded(corpus(case("other"))))
+            mixed = runner.load_corpus_directory(root)
+            self.assertEqual(mixed["schema_version"], runner.SCHEMA)
+            self.assertEqual(mixed["cases"], [*expected, case("other")])
+            with patch.object(runner, "MAX_MANIFEST_BYTES", len(runner.encoded(mixed)) - 1):
+                with self.assertRaisesRegex(ValueError, "manifest exceeds"):
+                    runner.load_corpus_directory(root)
+
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("node"), "requires POSIX and Node reference")
 class ExecutionTests(unittest.TestCase):

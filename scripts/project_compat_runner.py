@@ -14,6 +14,8 @@ ids or an invalid manifest reject the collection before any runtime starts.
 Use --project-dir with one or more --project-contract options to capture
 the same sources once and compare each case in the supplied order. Give
 each contract a distinct id. Replay corpus.json without the original project.
+Use --share-project-files during capture to store a single project snapshot
+for every contract in corpus.json. Each execution still gets a fresh copy.
 Use --prepare-only to freeze a project. Repeat --case ID to review several
 entries with identical files. Export and reconstruct each native source
 capsule offline without starting any guest or reference.
@@ -134,6 +136,7 @@ except ModuleNotFoundError:
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CORPUS = ROOT / "fixtures" / "compatibility" / "projects" / "corpus.json"
 SCHEMA = "franken-node/project-compat-corpus/v1"
+SHARED_SCHEMA = "franken-node/project-compat-shared-corpus/v1"
 CAPTURE_SCHEMA = "franken-node/project-compat-capture/v1"
 OUTPUT_SCOPE_SCHEMA = "franken-node/project-output-scope/v1"
 REPORT_SCHEMA = "franken-node/project-compat-report/v1"
@@ -291,19 +294,63 @@ def check_staging_ancestors(directory: Path) -> None:
         raise ValueError(f"choose --artifacts-dir outside ancestor node_modules search paths: {parent}")
 
 
+def validate_project(project: dict, name: str) -> tuple[set[str], dict, set[str]]:
+    files = project["files"]
+    if not isinstance(files, dict) or not 1 <= len(files) <= MAX_FILES:
+        raise ValueError(f"{name}: project needs 1..{MAX_FILES} files")
+    paths = set()
+    total = 0
+    for path, content in files.items():
+        paths.add(relative_path(path))
+        total += len(content_bytes(content, path))
+    if total > MAX_PROJECT_BYTES:
+        raise ValueError(f"{name}: project exceeds {MAX_PROJECT_BYTES} bytes")
+    links = project.get("package_links", {})
+    if not isinstance(links, dict) or len(paths) + len(links) > MAX_FILES:
+        raise ValueError(f"{name}: invalid package links or project exceeds entry limit")
+    for link, target in links.items():
+        package_link_text(link, target)
+        if target + "/package.json" not in paths or link in paths:
+            raise ValueError(f"{name}: link must have a captured package target and own its path")
+    leaves = paths.union(links)
+    if "node_modules_sha256" in project:
+        tree = captured_modules(files)
+        locks = paths.intersection(locked.LOCK_NAMES)
+        if (links or "package.json" not in paths or len(locks) != 1
+                or not locks.issubset(locked.LOCK_NAMES[:2]) or (not tree and len(paths) >= MAX_FILES)
+                or project["node_modules_sha256"] != locked.tree_digest(tree)):
+            raise ValueError(f"{name}: inconsistent captured node_modules tree")
+    for path in leaves:
+        if any(str(parent) in leaves for parent in PurePosixPath(path).parents):
+            raise ValueError(f"{name}: file/directory collision at {path}")
+    return paths, links, leaves
+
+
 def validate_corpus(corpus: Any) -> dict[str, Any]:
-    _keys(corpus, {"schema_version", "cases"}, {"description"}, "corpus")
-    if corpus["schema_version"] != SCHEMA:
-        raise ValueError(f"schema_version must be {SCHEMA}")
+    shared = isinstance(corpus, dict) and corpus.get("schema_version") == SHARED_SCHEMA
+    required = {"schema_version", "cases"}
+    if shared:
+        required.add("project")
+    _keys(corpus, required, {"description"}, "corpus")
+    if not shared and corpus["schema_version"] != SCHEMA:
+        raise ValueError(f"schema_version must be {SCHEMA} or {SHARED_SCHEMA}")
     if "description" in corpus:
         _text(corpus["description"], "description", 4096)
     cases = corpus["cases"]
     if not isinstance(cases, list) or not 1 <= len(cases) <= MAX_CASES:
         raise ValueError(f"corpus needs 1..{MAX_CASES} cases")
+    required_case = {"id", "category", "entry", "expected"}
+    optional_case = {"description", "args", "stdin", "conditions"}
+    project_options = {"package_links", "node_modules_sha256"}
+    if shared:
+        _keys(corpus["project"], {"files"}, project_options, "shared project")
+        paths, links, leaves = validate_project(corpus["project"], "shared project")
+    else:
+        required_case.add("files")
+        optional_case.update(project_options)
     ids: set[str] = set()
     for case in cases:
-        _keys(case, {"id", "category", "entry", "files", "expected"},
-              {"description", "args", "stdin", "conditions", "package_links", "node_modules_sha256"}, "case")
+        _keys(case, required_case, optional_case, "case")
         name = _text(case["id"], "case id", 80)
         if not ID.fullmatch(name) or name in ids:
             raise ValueError(f"invalid or duplicate case id: {name!r}")
@@ -311,34 +358,8 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
         _text(case["category"], "category", 128)
         if "description" in case:
             _text(case["description"], "description", 4096)
-        files = case["files"]
-        if not isinstance(files, dict) or not 1 <= len(files) <= MAX_FILES:
-            raise ValueError(f"{name}: project needs 1..{MAX_FILES} files")
-        paths = set()
-        total = 0
-        for path, content in files.items():
-            paths.add(relative_path(path))
-            total += len(content_bytes(content, path))
-        if total > MAX_PROJECT_BYTES:
-            raise ValueError(f"{name}: project exceeds {MAX_PROJECT_BYTES} bytes")
-        links = case.get("package_links", {})
-        if not isinstance(links, dict) or len(paths) + len(links) > MAX_FILES:
-            raise ValueError(f"{name}: invalid package links or project exceeds entry limit")
-        for link, target in links.items():
-            package_link_text(link, target)
-            if target + "/package.json" not in paths or link in paths:
-                raise ValueError(f"{name}: link must have a captured package target and own its path")
-        leaves = paths.union(links)
-        if "node_modules_sha256" in case:
-            tree = captured_modules(files)
-            locks = paths.intersection(locked.LOCK_NAMES)
-            if (links or "package.json" not in paths or len(locks) != 1
-                    or not locks.issubset(locked.LOCK_NAMES[:2]) or (not tree and len(paths) >= MAX_FILES)
-                    or case["node_modules_sha256"] != locked.tree_digest(tree)):
-                raise ValueError(f"{name}: inconsistent captured node_modules tree")
-        for path in leaves:
-            if any(str(parent) in leaves for parent in PurePosixPath(path).parents):
-                raise ValueError(f"{name}: file/directory collision at {path}")
+        if not shared:
+            paths, links, leaves = validate_project(case, name)
         # Stage creates precisely the directories implied by the captured files.
         # Let each runtime resolve the original directory operand independently.
         if case["entry"] != ".":
@@ -385,6 +406,13 @@ def validate_corpus(corpus: Any) -> dict[str, Any]:
     if len(encoded(corpus)) > MAX_MANIFEST_BYTES:
         raise ValueError("canonical corpus manifest exceeds size limit")
     return corpus
+
+
+def project_cases(corpus: dict) -> list[dict]:
+    """Provide full cases for selection, hashing and staging without copying file contents."""
+    if corpus["schema_version"] == SHARED_SCHEMA:
+        return [{**case, **corpus["project"]} for case in corpus["cases"]]
+    return corpus["cases"]
 
 
 def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -436,12 +464,14 @@ def capture_contract(path: Path) -> tuple[dict, list[PurePosixPath]]:
 
 
 def freeze_cases(corpus: dict, files: dict, links: dict, tree_digest: str | None) -> dict:
-    """Share one snapshot in memory, but charge each copy in the replay manifest."""
+    """Charge all file bytes and case metadata in the chosen on-disk representation."""
     snapshot = {"files": files}
     if links:
         snapshot["package_links"] = links
     if tree_digest is not None:
         snapshot["node_modules_sha256"] = tree_digest
+    if corpus["schema_version"] == SHARED_SCHEMA:
+        return validate_corpus({**corpus, "project": snapshot})
     cases = corpus["cases"]
     # Bound expansion before serializing up to MAX_CASES copies of the tree.
     # The final canonical size check also counts indentation and case metadata.
@@ -451,7 +481,8 @@ def freeze_cases(corpus: dict, files: dict, links: dict, tree_digest: str | None
 
 
 def capture_project(directory: Path, contract_path: Path | Sequence[Path], *,
-                    include_installed: bool = False, include_lock: bool = False) -> dict[str, Any]:
+                    include_installed: bool = False, include_lock: bool = False,
+                    share_project_files: bool = False) -> dict[str, Any]:
     """Freeze exactly one set of on-disk inputs for all requested cases."""
     if include_installed and include_lock:
         raise ValueError("choose either an installed tree or an archive source")
@@ -548,7 +579,8 @@ def capture_project(directory: Path, contract_path: Path | Sequence[Path], *,
     # A digest describes frozen files. Only a separate cache verification
     # in this invocation can establish installation evidence.
     tree = locked.tree_digest(captured_modules(files)) if include_installed else None
-    return freeze_cases({"schema_version": SCHEMA, "cases": contracts}, files, links, tree)
+    schema = SHARED_SCHEMA if share_project_files else SCHEMA
+    return freeze_cases({"schema_version": schema, "cases": contracts}, files, links, tree)
 
 
 def shared_project(cases: list[dict]) -> dict:
@@ -603,7 +635,7 @@ def assemble_cached_project(corpus: dict, directory: Path, cache: Path, source: 
             raise ValueError("archive assembly cancelled or timed out")
 
     checkpoint()
-    case = shared_project(corpus["cases"])
+    case = shared_project(project_cases(corpus))
     files = case["files"]
     if "node_modules_sha256" in case or case.get("package_links") or captured_modules(files):
         raise ValueError("archive assembly cannot overlay captured dependencies")
@@ -641,10 +673,29 @@ def load_corpus_directory(directory: Path) -> dict[str, Any]:
         "description": "Project collection: " + ", ".join(path.name for path in paths),
         "cases": [],
     }
+    remaining = MAX_MANIFEST_BYTES
     for path in paths:
-        combined["cases"].extend(load_corpus(path)["cases"])
-        if len(combined["cases"]) > MAX_CASES:
+        group = load_corpus(path)
+        if len(combined["cases"]) + len(group["cases"]) > MAX_CASES:
             raise ValueError(f"project collection exceeds {MAX_CASES} cases")
+        # A collection can retain one common snapshot. For mixed projects,
+        # charge each inline copy before building the combined JSON document.
+        if not combined["cases"] and "project" in group:
+            combined.update(schema_version=SHARED_SCHEMA, project=group["project"])
+        if "project" in combined and combined["project"] == group.get("project"):
+            incoming = group["cases"]
+        else:
+            incoming = project_cases(group)
+            if "project" in combined:
+                incoming = project_cases(combined) + incoming
+                combined.pop("project")
+                combined.update(schema_version=SCHEMA, cases=[])
+                remaining = MAX_MANIFEST_BYTES
+        for case in incoming:
+            remaining -= len(encoded(case))
+            if remaining < 0:
+                raise ValueError("canonical corpus manifest exceeds size limit")
+            combined["cases"].append(case)
     return validate_corpus(combined)
 
 
@@ -3239,7 +3290,7 @@ def select_cases(corpus: dict, selected: Sequence[str], expected_digest: str | N
         raise ValueError(f"unknown case ids: {sorted(unknown)}")
     if len(ids) != len(selected):
         raise ValueError("duplicate --case selection")
-    cases = [case for case in corpus["cases"] if not ids or case["id"] in ids]
+    cases = [case for case in project_cases(corpus) if not ids or case["id"] in ids]
     selection = [{"id": case["id"], "case_sha256": digest(encoded(case))} for case in cases]
     selection_sha256 = digest(encoded(selection))
     if expected_digest is not None and not hmac.compare_digest(
@@ -3626,7 +3677,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         locked.check_uncached_options(omit_dev, omit_optional, no_bin_links)
     if installed_project is not None:
         project, cache = installed_project
-        installation = verify_installed_capture(shared_project(corpus["cases"]), project, cache, cancellation,
+        installation = verify_installed_capture(shared_project(project_cases(corpus)), project, cache, cancellation,
                                                 omit_dev=omit_dev,
                                                 omit_optional=omit_optional, no_bin_links=no_bin_links)
     locked.check_install_pin(installation or archives, expected_install_sha256)
@@ -3885,6 +3936,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     inputs.add_argument("--project-dir", type=Path, action=StoreOnce, help="capture selected inputs from this project on disk")
     parser.add_argument("--project-contract", type=Path, action="append",
                         help="repeat for distinct case IDs with the same project sources")
+    parser.add_argument("--share-project-files", action="store_true",
+                        help="store the captured project once in corpus.json for all --project-contract entries")
     parser.add_argument("--prepare-only", action="store_true",
                         help="freeze one project offline. For multiple entries repeat --case ID explicitly. "
                              "No reference binaries are resolved and no guest is run.")
@@ -3965,6 +4018,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             scope_file = (Path(path), pin)
         if (args.project_dir is None) != (args.project_contract is None):
             raise ValueError("--project-dir and --project-contract must be supplied together")
+        if args.share_project_files and args.project_dir is None:
+            raise ValueError("--share-project-files requires --project-dir and --project-contract")
         if (args.prepare_only and args.project_dir is not None
                 and args.artifacts_dir.resolve().is_relative_to(args.project_dir.resolve())):
             raise ValueError("choose --artifacts-dir outside the project for --prepare-only")
@@ -3991,7 +4046,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.project_dir is not None:
             corpus_value = capture_project(args.project_dir, args.project_contract,
                                            include_installed=installed_project is not None,
-                                           include_lock=archive_project is not None)
+                                           include_lock=archive_project is not None,
+                                           share_project_files=args.share_project_files)
         elif args.corpus_dir is not None:
             corpus_value = load_corpus_directory(args.corpus_dir)
         else:

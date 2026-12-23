@@ -4888,11 +4888,25 @@ python3 scripts/project_compat_runner.py --project-dir ./app \
 The runner reads the shared sources once and checks the installation once.
 The same approach works with either archive cache below. Source order can
 differ, but the selected paths must match. Every entry gets a fresh workspace
-and its own observations. Each copy counts toward the 4 MiB limit on
-`corpus.json`. All contracts must validate, even if `--case ID` selects
+and its own observations. By default each copy counts toward the 4 MiB limit
+on `corpus.json`. All contracts must validate, even if `--case ID` selects
 only some of them. Cases run in contract order. Retain `selection_sha256`
 alongside the corpus digest and use `--expect-selection-sha256` to require
 the same ordered subset on a later run.
+
+Add `--share-project-files` to a `--project-dir` capture to store the files,
+package links and npm tree digest once in `corpus.json`. This is useful
+when many entry points or argument sets use the same dependencies.
+The `franken-node/project-compat-shared-corpus/v1` format keeps the snapshot
+under `project`. Individual cases cannot override it. The same 1 MiB project,
+256-file, 256-case and 4 MiB manifest limits apply. Each case still runs
+in its own workspace.
+
+Replay the saved file with `--corpus`, or use `--prepared-project` after
+`--prepare-only`. Both detect the format automatically. The corpus digest
+binds the chosen representation. Equivalent full cases have identical case
+and selection digests in both formats. Collections with different projects
+count the expanded cases against the combined manifest limit.
 
 Supply each review pin, cache location, runtime path and policy only once.
 The installer, scanner and runner reject duplicate values even when they
