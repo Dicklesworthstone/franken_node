@@ -5123,6 +5123,8 @@ entries stay unrun. Successful execution requires a native receipt. Inspect
 The scan covers manifest and lockfile metadata, including development and
 optional dependencies omitted from the installed tree. A successful scan
 leaves strict mode free to deny execution if revocation data is stale or absent.
+Add [`--verify-native-ledger`](#verify-the-signed-run-decision) to distinguish
+that refusal from an untracked dependency without relying on stderr.
 
 Only run trusted applications and packages. The runner verifies the installation
 against the offline archives before launching any runtime, then compares the
@@ -5224,6 +5226,46 @@ as `FAIL` when the references agree with the contract. The check establishes
 local consistency. It cannot authenticate the writer or establish which
 source revision produced the executable. Use `--expect-source` to check
 the embedded product and engine revisions separately.
+
+#### Verify the signed run decision
+
+Use `--verify-native-ledger` to require a signed decision for each native
+execution receipt. For example, compare the policies offline against an
+already captured npm application.
+
+```bash
+trial="$(mktemp -d)"
+saved=/tmp/answer-locked-comparison
+python3 scripts/project_compat_runner.py --corpus "$saved/corpus.json" \
+  --expect-corpus-sha256 "$(jq -er .corpus_sha256 "$saved/report.json")" \
+  --bin ./target/release/franken-node --node node --policy all \
+  --scan-installed --verify-native-ledger --artifacts-dir "$trial/decisions"
+jq -c '{id,policy,verdict,phase,decision:.candidate.native_ledger.status,
+        violations:.candidate.native_ledger.violation_kinds}' \
+  "$trial/decisions/observations.jsonl"
+```
+
+Inspect the observations even when the comparison exits 1. A signed
+`preflight_denied` decision gives the phase `trust_preflight` and counts
+by violation kind. For example, `untracked` means a card is missing and
+`revocation_stale` means the runtime lacks current revocation data.
+A refusal still fails the comparison, even if the contract expects exit 1.
+The runner never retries the guest or refreshes trust for this check.
+See `native_ledger_counts` in `report.json` for every selected policy,
+including entries that never reached verification.
+
+The runner pins the public key from fresh initialization and checks an
+initially empty ledger. It copies the database and any write-ahead log
+(up to 4 MiB each) into the private artifacts and runs
+`verify transparency-log` on both the database and its single decision.
+Both checks must authenticate the same chain head. For a completed run,
+the signed decision must also identify the exact receipt, entry, policy,
+engine and exit code. Missing or invalid evidence alone yields `ERROR`.
+This verifies the local decision under the project key. It provides
+neither an independent historical checkpoint nor publisher identity.
+Keep the artifact directory private. The raw decision can contain package
+names and local paths. The transcript includes only the decision category,
+counts, hashes and process summaries. Replay capture remains a separate opt-in.
 
 #### Check what happened to the native worker
 

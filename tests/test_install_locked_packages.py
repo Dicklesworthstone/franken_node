@@ -2564,30 +2564,40 @@ def test_native_direct_npm_comparison_checks_last_lookup_before_first_guest(tmp_
     assert all(not row["references"] and "candidate" not in row for row in rows)
 
 
-@pytest.mark.parametrize("interrupt", [True, False], ids=["cancel-last-scan", "changed-first-tree"])
+@pytest.mark.parametrize("change", ["cancel-last-scan", "changed-first-tree", "changed-first-key", "prior-ledger"])
 def test_native_offline_scan_rechecks_every_candidate_before_guests(
-        tmp_path, native_scanner_binary, monkeypatch, interrupt):
+        tmp_path, native_scanner_binary, monkeypatch, change):
     project, cache, archives = fixture(tmp_path)
     invoke(project, cache, archives)
     corpus = runner.capture_project(project, dual_contracts(tmp_path), include_installed=True)
     dest = tmp_path / "result"
     cancellation = runner.Cancellation()
     supervise = runner.supervise
+    interrupt = change == "cancel-last-scan"
+    ledger = change in ("changed-first-key", "prior-ledger")
 
     def after_scan(command, directory, **options):
         assert directory.name != "trust-refresh"
         receipt = supervise(command, directory, **options)
         if directory == dest / "use-import/legacy-risky/setup":
+            first = dest / "use-require/balanced/candidate/project"
             if interrupt:
                 cancellation.request(15)
+            elif change == "changed-first-key":
+                key = Path(".franken-node/keys/receipt-signing.pub")
+                other = directory.parent / "candidate/project" / key
+                (first / key).write_bytes(other.read_bytes())
+            elif change == "prior-ledger":
+                with (first / ".franken-node/state/evidence-ledger.db").open("xb") as file:
+                    file.write(b"unexpected preexisting ledger")
             else:
-                with (dest / "use-require/balanced/candidate/project/node_modules/leaf/index.js").open("ab") as file:
+                with (first / "node_modules/leaf/index.js").open("ab") as file:
                     file.write(b"\n")
         return receipt
 
     monkeypatch.setattr(runner, "supervise", after_scan)
     report = runner.run_corpus(corpus, native_scanner_binary, runner.executable("node"), dest,
-                               policy="all", scan_installed=True, cancellation=cancellation)
+                               policy="all", scan_installed=True, cancellation=cancellation, verify_native_ledger=ledger)
     assert report["verdict"] == ("CANCELLED" if interrupt else "FAIL")
     assert report["blocked_case"] == ("use-import" if interrupt else "use-require")
     rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
@@ -2597,7 +2607,11 @@ def test_native_offline_scan_rechecks_every_candidate_before_guests(
     assert all(not row["references"] and "candidate" not in row and "trust_refresh" not in row for row in rows)
     assert [row["verdict"] for row in rows] == (
         ["NOT_RUN"] * 5 + ["CANCELLED"] if interrupt else ["ERROR"] + ["NOT_RUN"] * 5)
-    if not interrupt:
+    if ledger:
+        detail = "public key changed" if change == "changed-first-key" else "expected an empty ledger"
+        assert detail in report["results"][0]["profiles"]["balanced"]["detail"]
+        assert all(report["native_ledger_counts"][name]["unobserved"] == 2 for name in runner.POLICIES)
+    elif not interrupt:
         assert "changed installed dependencies" in report["results"][0]["profiles"]["balanced"]["detail"]
     for row in rows:
         folder = dest / row["id"]

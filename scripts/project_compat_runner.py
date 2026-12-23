@@ -1198,6 +1198,11 @@ def read_receipt_store(parent: int, *, initialized: bool, ledger: bool = False) 
             return day, name, raw
 
 
+def candidate_entry_dir(case: dict) -> PurePosixPath:
+    physical = captured_entry_path(case["entry"], case.get("package_links", {}))
+    return PurePosixPath(physical).parent if physical in case["files"] else PurePosixPath(physical)
+
+
 def scoped_run_receipt(workspace: Path, entry_dir: PurePosixPath, *,
                        root_only: bool = False, ledger: bool = False) -> tuple[str, str, bytes] | None:
     """A nested package can own state. Only walk captured ancestors of the operand."""
@@ -2437,7 +2442,7 @@ def verified_ledger_head(report: dict, expected: str | None) -> str:
             and report["checkpoint_verified"] is (expected is not None)
             and all(report[key] == [] for key in ("hash_chain_errors", "signature_errors",
                                                   "unbound_signature_entries", "checkpoint_errors"))
-            and re.fullmatch(r"[a-f0-9]{64}", head) and (expected is None or expected == head)):
+            and re.fullmatch(r"[a-f0-9]{64}", head) and (expected is None or hmac.compare_digest(expected, head))):
         raise ValueError("ledger verification failed")
     return head
 
@@ -2475,8 +2480,8 @@ def signed_run_decision(doc: dict, project: Path, entry: str, policy: str, leg: 
     record = json.loads(raw, object_pairs_hook=unique_pairs)
     path = project.resolve() / ".franken-node/state/execution-receipts" / day / name
     if not (doc["schema_version"] == "franken-node/run-decision-evidence/v1"
-            and doc["decision_id"] == name[:-5] and digest(raw) == receipt["sha256"]
-            and payload["receipt_hash"] == record["receipt_hash"] and payload["receipt_path"] == str(path)
+            and doc["decision_id"] == name[:-5] and matches_sha256(digest(raw), receipt["sha256"])
+            and matches_sha256(record["receipt_hash"], payload["receipt_hash"]) and payload["receipt_path"] == str(path)
             and payload["profile"] == policy and payload["runtime"] == "franken_engine"
             and type(payload["exit_code"]) is int and payload["exit_code"] == leg["exit_code"]
             and doc["decision_kind"] in ("admit", "deny", "quarantine", "escalate")):
@@ -2527,8 +2532,9 @@ def verify_project_ledger(binary: Path, candidate: Path, limits: dict, leg: dict
             if check["runtime_exit_code"] != 0:
                 return result
             head = verified_ledger_head(read_manifest(Path(check["stdout_path"])), head)
-        if (ledger_snapshot(workspace, entry_dir) != snapshot or project_public_key(workspace) != run_key
-                or locked.read_file(directory / "run.pub", 65) != (run_key + "\n").encode()
+        if (ledger_snapshot(workspace, entry_dir) != snapshot
+                or not hmac.compare_digest(project_public_key(workspace), run_key)
+                or not hmac.compare_digest(locked.read_file(directory / "run.pub", 65), (run_key + "\n").encode())
                 or locked.read_file(directory / "decision.jsonl", MAX_MANIFEST_BYTES + 1) != raw + b"\n"):
             return result
         decision = signed_run_decision(json.loads(raw, object_pairs_hook=unique_pairs), project,
@@ -2831,10 +2837,16 @@ def enroll_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, repo
         for row in report["results"]:
             row["profiles"] = {name: {"verdict": "NOT_RUN"} for name in POLICIES}
 
-    def verify_inputs(case: dict, folder: Path) -> None:
+    def verify_inputs(case: dict, folder: Path, record: dict) -> None:
         if cancellation.signum is not None:
             raise ValueError("cancelled during npm enrollment")
         workspace = folder / "candidate/project"
+        if report.get("verify_native_ledger"):
+            fingerprint = digest(bytes.fromhex(project_public_key(workspace)))
+            if not matches_sha256(fingerprint, record["setup"].setdefault("public_key_sha256", fingerprint)):
+                raise ValueError("project public key changed during npm enrollment")
+            if ledger_snapshot(workspace, candidate_entry_dir(case)) is not None:
+                raise ValueError("expected an empty ledger during npm enrollment")
         if scope is not None:
             lock, manifest_bytes, lock_bytes = locked.capture(workspace)
             if (manifest_bytes != content_bytes(case["files"]["package.json"], "package.json")
@@ -2849,14 +2861,11 @@ def enroll_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, repo
             output_dirs = report.get("staged_output_dirs", {}).get(case["id"], ())
             initialize_candidate(case, binary, folder, profile, limits, output_dirs, record,
                                  scan_installed=True, refresh_scope=scope)
-            if report.get("verify_native_ledger"):
-                key = project_public_key(folder / "candidate/project")
-                record["setup"]["public_key_sha256"] = digest(bytes.fromhex(key))
-            verify_inputs(case, folder)
+            verify_inputs(case, folder, record)
 
         if scope is not None:
             for case, row, profile, folder, record in candidates():
-                verify_inputs(case, folder)
+                verify_inputs(case, folder, record)
                 candidate = folder / "candidate"
                 workspace = candidate / "project"
                 refresh = supervise([str(binary), "trust", "sync", "--force", "--json"],
@@ -2865,12 +2874,12 @@ def enroll_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, repo
                 sync = observed["trust_sync"] = trust_sync_summary(refresh, len(scope))
                 if sync["status"] != "completed":
                     raise ValueError("native npm trust refresh " + sync["status"])
-                verify_inputs(case, folder)
+                verify_inputs(case, folder, record)
 
         # A later scan or sync must not invalidate an earlier candidate before the
         # first guest starts. Each candidate is checked again after references.
         for case, row, profile, folder, record in candidates():
-            verify_inputs(case, folder)
+            verify_inputs(case, folder, record)
     except (OSError, ValueError, locked.Refusal) as error:
         verdict = "CANCELLED" if cancellation.signum is not None else "ERROR"
         record.update(verdict=verdict, detail=str(error))
@@ -2915,8 +2924,7 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                 raise ValueError("candidate initialization changed a staged output directory")
         grants = output_arguments(workspace, output_files, output_roots)
         if grants or require_native_receipt:
-            physical = captured_entry_path(case["entry"], case.get("package_links", {}))
-            entry_dir = PurePosixPath(physical).parent if physical in case["files"] else PurePosixPath(physical)
+            entry_dir = candidate_entry_dir(case)
             if scoped_run_receipt(workspace, entry_dir) is not None:
                 raise ValueError("expected an empty receipt store after init")
     except (OSError, ValueError) as error:
@@ -2927,7 +2935,8 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         try:
             run_key = project_public_key(workspace)
             if verify_native_ledger:
-                if enrollment is not None and result["setup"].get("public_key_sha256") != digest(bytes.fromhex(run_key)):
+                if enrollment is not None and not matches_sha256(
+                        digest(bytes.fromhex(run_key)), result["setup"].get("public_key_sha256")):
                     raise ValueError("project public key changed after enrollment")
                 if ledger_snapshot(workspace, entry_dir) is not None:
                     raise ValueError("expected an empty ledger after initialization")
