@@ -1484,12 +1484,28 @@ const workspace = pathToFileURL(process.cwd() + sep).href;
 if (import.meta.resolve('./child.mjs', parent) !== new URL('./child.mjs', parent).href)
     throw new Error('Node ignored the importer URL');
 const requests = JSON.parse(readFileSync(0, 'utf8'));
+function options(roots) {
+    return roots === undefined ? undefined : {paths: roots.map(root => resolve(root))};
+}
 const answers = requests.map(([mode, importer, name, roots]) => {
     try {
         const from = resolve(importer);
-        const options = roots === undefined ? undefined : {paths: roots.map(root => resolve(root))};
-        const target = mode === 'require' ? createRequire(from).resolve(name, options)
-                                          : import.meta.resolve(name, pathToFileURL(from).href);
+        let target;
+        if (mode === 'resolved_require') {
+            // Only request indices cross this boundary. Reconstruct the inner
+            // call, including lazy relative path probes, before resolving the
+            // filename Node chose. Neither step evaluates the selected file.
+            const calls = name.map(index => requests[index]);
+            const dirs = calls.length === 1 ? calls[0][3] : calls.flatMap(call => call[3]);
+            const lookup = createRequire(from).resolve;
+            const filename = lookup(calls[0][2], options(dirs));
+            if (!isAbsolute(filename)) return ['unsupported'];
+            target = lookup(filename);
+        } else if (mode === 'require') {
+            target = createRequire(from).resolve(name, options(roots));
+        } else {
+            target = import.meta.resolve(name, pathToFileURL(from).href);
+        }
         if (mode === 'import_meta_resolve') {
             // A URL answer need not name a loadable file. Preserve trailing
             // slashes and even empty query or fragment delimiters.
@@ -1585,12 +1601,15 @@ def node_search_paths(search: Any, root: PurePosixPath, name: str) -> list[str] 
     return roots
 
 
+NODE_LOOKUP_FIELDS = {"importer", "site", "kind", "deferred_or_conditional", "specifier", "conditions",
+                      "state", "target", "error", "mappings"}
+
+
 def node_lookup(edge: dict, root: PurePosixPath, files: dict) -> tuple[list, list[str]] | None:
     """Translate a literal file lookup without guessing at alternate resolution bases."""
     # Additional fields may describe a transformed request, a different
     # search base, or URL metadata. None can be treated as a plain lookup.
-    extra = edge.keys() - {"importer", "site", "kind", "deferred_or_conditional", "specifier", "conditions",
-                           "state", "target", "error", "mappings"}
+    extra = edge.keys() - NODE_LOOKUP_FIELDS
     explicit_paths = edge["kind"] == "require_resolve" and extra == {"commonjs_search"}
     if extra and not explicit_paths and (edge["kind"] != "import_meta_resolve" or extra != {"resolved_url"}):
         return None
@@ -1630,13 +1649,95 @@ def node_lookup(edge: dict, root: PurePosixPath, files: dict) -> tuple[list, lis
     return (request, ["file", target]) if target in files else None
 
 
+def filename_bindings(source: bytes) -> dict[bytes, tuple[int, int] | None]:
+    """Index simple const names once. A repeated spelling cannot identify its owner here."""
+    declarations = {}
+    for match in re.finditer(rb"(?<![\w$])const\s+([A-Za-z_$][\w$]*)\s*=\s*", source):
+        name = match[1]
+        declarations[name] = None if name in declarations else (match.start(1), match.end())
+    return declarations
+
+
+def node_filename_lookup(edge: dict, root: PurePosixPath, sources: dict[str, bytes],
+                         origins: list[tuple[int, dict]], bindings: dict) -> tuple[list, list[str]] | None:
+    """Bind a require of a resolved filename to the original metadata call, never its answer."""
+    extra = edge.keys() - NODE_LOOKUP_FIELDS
+    if (edge["kind"] != "require" or edge["state"] != "resolved" or edge["error"] is not None
+            or not edge["target"] or edge["target"]["url_suffix"] or edge["importer"]["url_suffix"]
+            or edge["specifier"] != "./" + edge["target"]["path"] or edge["mappings"]
+            or not edge["deferred_or_conditional"] or not 1 <= len(origins) <= 32
+            or extra - {"resolved_filename_request", "resolved_filename_binding"}):
+        return None
+    importer = str(root / relative_path(edge["importer"]["path"]))
+    target = str(root / relative_path(edge["target"]["path"]))
+    if importer not in sources or target not in sources:
+        return None
+    source = sources[importer]
+    outer, lookup = edge["site"], edge["resolved_filename_request"]
+    binding = edge.get("resolved_filename_binding")
+    sites = (outer, lookup, binding) if "resolved_filename_binding" in edge else (outer, lookup)
+    for site in sites:
+        if (not isinstance(site, dict) or set(site) != {"start_byte", "end_byte", "line", "column"}
+                or any(type(value) is not int for value in site.values())
+                or not 0 <= site["start_byte"] < site["end_byte"] <= len(source)
+                or site["line"] < 1 or site["column"] < 1):
+            return None
+    if binding is None:
+        if not (outer["start_byte"] < lookup["start_byte"] and lookup["end_byte"] < outer["end_byte"]):
+            return None
+    else:
+        # The native scanner proves lexical scope. Independently check the
+        # consumer really names this declaration, even if a different lookup
+        # and its target were substituted together. Offsets are UTF-8 bytes.
+        if importer not in bindings:
+            bindings[importer] = filename_bindings(source)
+        use = re.fullmatch(rb"[A-Za-z_$][\w$]*\s*\(\s*([A-Za-z_$][\w$]*)\s*\)",
+                           source[outer["start_byte"]:outer["end_byte"]])
+        if (not use or bindings[importer].get(use[1]) != (binding["start_byte"], lookup["start_byte"])
+                or not lookup["end_byte"] == binding["end_byte"] <= outer["start_byte"]):
+            return None
+    # A finite choice can have multiple specifiers at the same site. Never
+    # select one based on the native answer. Only single-root probes for one
+    # relative request can be combined in graph order.
+    name = origins[0][1]["specifier"]
+    if not isinstance(name, str) or not any(origin["target"] == edge["target"] for _, origin in origins):
+        return None
+    for _, origin in origins:
+        if (origin["specifier"] != name or origin["conditions"] != edge["conditions"]
+                or not origin["deferred_or_conditional"]):
+            return None
+        if len(origins) > 1:
+            paths = node_search_paths(origin.get("commonjs_search"), root, name)
+            if not (name in (".", "..") or name.startswith(("./", "../"))) or not paths or len(paths) != 1:
+                return None
+    return ["resolved_require", importer, [index for index, _ in origins]], ["file", target]
+
+
 def compare_node_resolution(graph: dict, case: dict, references: dict[str, Path], directory: Path,
                             limits: dict, output_dirs: Sequence[str]) -> dict:
     """Resolve the same ordered requests in fresh copies, without evaluating the guest."""
     root, _ = graph_operands(case)
     requests, expected = [], []
+    # Nested calls follow their outer require in source order. A bound
+    # filename precedes its consumer. Index both by the exact source span.
+    sources = {}
+    bindings = {}
+    origins = {}
     for index, edge in enumerate(graph["edges"]):
-        lookup = node_lookup(edge, root, case["files"])
+        if edge["kind"] == "require_resolve":
+            key = encoded([edge["importer"], edge["site"]])
+            origins.setdefault(key, []).append((index, edge))
+    if any("resolved_filename_request" in edge for edge in graph["edges"]):
+        for module in graph["modules"]:
+            if not module["id"]["url_suffix"]:
+                path = str(root / relative_path(module["id"]["path"]))
+                sources[path] = content_bytes(case["files"][path], path)
+    for index, edge in enumerate(graph["edges"]):
+        if "resolved_filename_request" in edge:
+            key = encoded([edge["importer"], edge["resolved_filename_request"]])
+            lookup = node_filename_lookup(edge, root, sources, origins.get(key, []), bindings)
+        else:
+            lookup = node_lookup(edge, root, case["files"])
         if lookup is None:
             return {"status": "unsupported_edge", "edge_index": index}
         request, answer = lookup
@@ -1651,6 +1752,7 @@ def compare_node_resolution(graph: dict, case: dict, references: dict[str, Path]
     summary = {"status": "incomplete", "requests_sha256": digest(data), "edges": len(requests),
                "url_requests": sum(request[0] == "import_meta_resolve" for request in requests),
                "search_path_requests": sum(len(request) == 4 for request in requests),
+               "resolved_filename_requests": sum(request[0] == "resolved_require" for request in requests),
                "expected_sha256": digest(encoded(expected)), "references": checks}
     roles = ["reference", "node_current"] if "node_current" in references else ["reference"]
     for role in roles:

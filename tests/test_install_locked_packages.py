@@ -996,6 +996,108 @@ def test_node_search_paths_rebase_only_canonical_directories():
         assert runner.node_search_paths({"kind": "paths", "paths": paths}, root, "leaf") is None
 
 
+def test_native_node_resolution_follows_proven_filename_loads(tmp_path, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    for folder in ("first", "second"):
+        (project / folder).mkdir()
+        (project / folder / "answer.cjs").write_text('module.exports = "same";\n')
+    (project / "src").mkdir()
+    (project / "src/load.cjs").write_text(
+        'const load = require; // café\n'
+        'const result = load.resolve("leaf", {paths:["node_modules/@fixture/dual", "."]});\n'
+        'console.log(load(result));\n'
+        'console.log(load(result));\n'
+        'console.log(require(require.resolve("leaf")));\n'
+        'console.log(require(require.resolve("./answer.cjs", {paths:["missing","second","first"]})));\n'
+        'console.log(require(require.resolve("./answer.cjs", {paths:["first"]})));\n'
+        'const other = load.resolve("leaf");\n'
+        'console.log(load(other));\n')
+    request = project_request(tmp_path, "src/load.cjs", ["src", "first", "second"])
+    inputs = runner.capture_project(project, request, include_installed=True)
+    case, = inputs["cases"]
+    case["expected"]["stdout"] = "inner\ninner\nouter\nsame\nsame\nouter\n"
+    node = runner.executable("node")
+    output = tmp_path / "comparison"
+    report = runner.run_corpus(inputs, native_scanner_binary, node, output,
+                               verify_node_resolution=True, verify_native_replay=True)
+    assert report["verdict"] == "PASS", report["results"]
+    row, = report["results"]
+    assert row["candidate"]["native_replay"]["status"] == "matched"
+    proof = row["module_graph_review"]["node_resolution"]
+    assert proof["resolved_filename_requests"] == 6
+    assert proof["search_path_requests"] == 5 and proof["edges"] == 13
+    assert proof["references"]["reference"]["matched"] == 13
+    folder = output / case["id"] / "graph-review"
+    answers = runner.read_manifest(folder / "reference-resolution/execution/stdout.log")
+    inner = ["file", "node_modules/@fixture/dual/node_modules/leaf/index.js"]
+    outer = ["file", "node_modules/leaf/index.js"]
+    first, second = ["file", "first/answer.cjs"], ["file", "second/answer.cjs"]
+    assert answers == [inner, inner, inner, outer, outer, second,
+                       ["error", "MODULE_NOT_FOUND"], second, first, first, first, outer, outer]
+
+    graph = runner.read_manifest(folder / "replay/execution/stdout.log")
+    edges = graph["edges"]
+    limits = {"cancellation": runner.Cancellation(), "wall_time_ms": 10000}
+
+    def compare(changed, destination):
+        return runner.compare_node_resolution({**graph, "edges": changed}, case, {"reference": node},
+                                              tmp_path / destination, limits, ())
+
+    # Both files are loaded, have identical bytes, and are successful probes
+    # at this call site. Only the second directory wins this ordered search.
+    stale = edges.copy()
+    stale[5] = {**edges[5], "specifier": "./first/answer.cjs", "target": edges[8]["target"]}
+    mismatch = compare(stale, "stale")
+    assert mismatch["status"] == "mismatch"
+    assert mismatch["references"]["reference"]["first_mismatch"] == 5
+    assert mismatch["references"]["reference"]["matched"] == 12
+    assert mismatch["expected_sha256"] != proof["expected_sha256"]
+    assert mismatch["requests_sha256"] == proof["requests_sha256"]
+    assert runner.read_manifest(tmp_path / "stale/reference-resolution/execution/stdout.log") == answers
+
+    # Substituting another real declaration, its lookup AND its result
+    # must not turn load(other) into a successful check of load(result).
+    forged = edges.copy()
+    forged[12] = {**edges[1], "site": edges[12]["site"]}
+    assert compare(forged, "refused") == {"status": "unsupported_edge", "edge_index": 12}
+    for index, fields in [
+        (1, {"resolved_filename_request": edges[4]["site"]}),
+        (1, {"resolved_filename_binding": None}),
+        (1, {"resolved_filename_binding": edges[2]["site"]}),
+        (1, {"conditions": ["other"]}),
+        (1, {"commonjs_search": {"kind": "paths", "paths": []}}),
+        (3, {"resolved_filename_request": edges[0]["site"]}),
+        (3, {"site": {**edges[3]["site"], "end_byte": 99999}}),
+        (5, {"specifier": "./first/answer.cjs"}),
+        (7, {"specifier": "./other.cjs"}),
+        (8, {"commonjs_search": {"kind": "paths", "paths": []}}),
+    ]:
+        changed = edges.copy()
+        changed[index] = {**edges[index], **fields}
+        assert compare(changed, "refused")["status"] == "unsupported_edge", (index, fields)
+    assert not (tmp_path / "refused").exists()
+
+
+def test_native_node_resolution_refuses_ambiguous_filename_before_any_guest(tmp_path, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    (project / "main.js").write_text(
+        'const filename = require.resolve(flag ? "leaf" : "extra");\n'
+        'console.log(require(filename));\n')
+    inputs = runner.capture_project(project, project_request(tmp_path), include_installed=True)
+    output = tmp_path / "comparison"
+    report = runner.run_corpus(inputs, native_scanner_binary, runner.executable("node"), output,
+                               verify_node_resolution=True)
+    row, = report["results"]
+    assert row["verdict"] == "ERROR" and row["module_graph_review"]["status"] == "node_resolution_unsupported_edge"
+    folder = output / row["id"]
+    graph = runner.read_manifest(folder / "graph-review/replay/execution/stdout.log")
+    assert {edge["specifier"] for edge in graph["edges"] if edge["kind"] == "require_resolve"} == {"leaf", "extra"}
+    assert not (folder / "graph-review/reference-resolution").exists()
+    assert not (folder / "reference").exists() and not (folder / "candidate").exists()
+
+
 def test_native_node_resolution_checks_urls_without_loading_targets(tmp_path, native_scanner_binary):
     project, cache, archives = fixture(tmp_path)
     invoke(project, cache, archives)
