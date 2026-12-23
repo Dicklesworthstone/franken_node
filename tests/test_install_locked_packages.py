@@ -2402,6 +2402,52 @@ def test_native_installed_package_matches_node_across_policies(tmp_path, entry, 
     assert report["verdict"] == "PASS", report["results"]
 
 
+@pytest.mark.parametrize("scan,reason", [(False, "untracked"), (True, "revocation_stale")])
+def test_native_ledger_reports_signed_policy_refusals(tmp_path, native_scanner_binary, scan, reason, capsys):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    dest = tmp_path / "decisions"
+    args = ["--project-dir", str(project), "--project-contract", str(project_request(tmp_path)),
+            "--verify-installed-cache", str(cache), "--bin", str(native_scanner_binary), "--policy", "all",
+            "--verify-native-ledger", "--artifacts-dir", str(dest)]
+    assert runner.main([*args, *(["--scan-installed"] if scan else [])]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["verdict"] == "FAIL" and report["native_receipt_required"]
+    assert "verify_native_replay" not in report and "npm_trust_refresh" not in report
+    assert dest.stat().st_mode & 0o077 == 0
+    rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
+    assert [row["policy"] for row in rows] == list(runner.POLICIES)
+    assert len({row["candidate"]["native_ledger"]["public_key_sha256"] for row in rows}) == 3
+    for row in rows:
+        policy = row["policy"]
+        counts = report["native_ledger_counts"][policy]
+        assert row["verify_native_ledger"] and sum(counts.values()) == 1
+        candidate = dest / "installed-project" / policy / "candidate"
+        ledger = row["candidate"]["native_ledger"]
+        assert ledger == report["results"][0]["profiles"][policy]["candidate"]["native_ledger"]
+        assert ledger["database"]["exit_code"] == ledger["decision"]["exit_code"] == 0
+        if scan:
+            assert row["setup"]["public_key_sha256"] == ledger["public_key_sha256"]
+        proof = runner.read_manifest(candidate / "native-ledger/decision/stdout.log")
+        assert proof["checkpoint_verified"] is True and proof["head_hash"] == ledger["head_hash"]
+        if policy == "strict":
+            assert (row["verdict"], row["phase"]) == ("FAIL", "trust_preflight")
+            assert counts["preflight_denied"] == 1 and ledger["status"] == "preflight_denied"
+            assert row["candidate"]["native_receipt"]["status"] == "missing"
+            assert "native_execution_failure" in row["candidate"]["differences"]
+            original = runner.read_manifest(candidate / "native-ledger/decision.jsonl")
+            violations = original["payload"]["verdict"]["violations"]
+            assert ledger["violation_kinds"] == {reason: len(violations)} and len(violations) > 0
+            assert all(item["kind"] == reason for item in violations)
+            for private in (str(dest), "@fixture", "dependency_name", "detail", "receipt_path", "app_path"):
+                assert private not in json.dumps(ledger)
+        else:
+            assert (row["verdict"], row["phase"]) == ("PASS", "match")
+            assert counts["matched"] == 1 and ledger["decision_kind"] == "admit"
+            assert row["candidate"]["native_receipt"]["status"] == "matched"
+            assert "violation_kinds" not in ledger
+
+
 def test_npm_refresh_refuses_unreviewed_or_multiversion_locks_before_launch(tmp_path, capsys, monkeypatch):
     project, cache, archives = fixture(tmp_path)
     seed_npm_cache(cache, archives)
