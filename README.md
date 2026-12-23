@@ -4947,8 +4947,9 @@ checked against the source, the comparison stops before running the guest.
 The check cannot discover omitted edges or tell whether execution takes a
 conditional branch. An empty graph, an unsupported request such as
 `require.resolve.paths()` or an external URL, an incomplete probe or a
-mismatch stops that case before its guests run. Use the flag at comparison time, including with
-`--prepared-project`. Preparation itself never starts Node.
+mismatch stops the entire selection before any application code runs.
+This applies to both direct comparisons and `--prepared-project` runs.
+Preparation itself never starts Node.
 
 See `module_graph_review.node_resolution` in the report or
 `observations.jsonl`. Its `url_requests`, `search_path_requests`,
@@ -5113,8 +5114,11 @@ an explicit [network opt-in](#refresh-npm-trust-for-a-strict-comparison).
 
 Add `--scan-installed` to run `init --scan` offline in each fresh native
 project. This works with either cache source, a verified installation or a
-replay containing the full captured npm tree. The runner checks the scan's project, profile
-and item counts, then requires a native execution receipt. Inspect
+replay containing the full captured npm tree. Before running any application,
+the runner checks the scan's project, profile and item counts for every
+selected entry and policy, then rechecks the staged inputs. A failure
+identifies the `blocked_case` and `blocked_policy` in the report. The other
+entries stay unrun. Successful execution requires a native receipt. Inspect
 `setup.trust_scan` in each observation for card, lockfile and warning counts.
 The scan covers manifest and lockfile metadata, including development and
 optional dependencies omitted from the installed tree. A successful scan

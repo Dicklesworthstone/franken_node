@@ -30,7 +30,8 @@ application and its packages must be trusted even after byte verification.
 Pass --expect-install-sha256 on a fresh cache check to require the reviewed
 manifest, lockfile, selection options and tree before launching any runtime.
 Use --scan-installed to run init --scan offline in each fresh native project
-with a captured npm installation. This does not refresh revocation data.
+with a captured npm installation. Every selected entry and policy must
+finish scanning before any guest starts. This does not refresh revocation data.
 --refresh-npm-trust LOCK_SHA256 additionally authorizes trust sync --force
 for one reviewed npm lock. This sends package names and exact versions to
 the default OSV endpoint, including development and optional placements.
@@ -49,7 +50,8 @@ Alternatively, --verify-native-graph exports and replays a private source
 capsule before guest execution. It accepts engine-validated builtin and
 sealed error routes and checks the capsule against each worker admission.
 On captured npm projects, --verify-node-resolution also asks each Node
-reference to resolve the reported requests before any application code runs.
+reference to resolve the reported requests for every selected entry before
+any application code runs.
 It checks the reported edges only, not completeness or dynamic execution.
 Use --verify-native-replay to retain sensitive replay inputs as well and
 require an authenticated replay of the completed guest and original policy.
@@ -2637,8 +2639,8 @@ def check_candidate_inputs(case: dict, workspace: Path, cancellation: Cancellati
             raise ValueError(f"candidate has changed fixture package link: {name}")
 
 
-def refresh_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, report: dict,
-                           limits: dict, scope: dict[str, str]) -> bool:
+def enroll_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, report: dict,
+                          limits: dict, scope: dict[str, str] | None) -> bool:
     """Complete each phase for every entry and policy before advancing any of them."""
     cancellation = limits["cancellation"]
 
@@ -2657,12 +2659,13 @@ def refresh_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, rep
 
     def verify_inputs(case: dict, folder: Path) -> None:
         if cancellation.signum is not None:
-            raise ValueError("cancelled during npm trust refresh")
+            raise ValueError("cancelled during npm enrollment")
         workspace = folder / "candidate/project"
-        lock, manifest_bytes, lock_bytes = locked.capture(workspace)
-        if (manifest_bytes != content_bytes(case["files"]["package.json"], "package.json")
-                or lock not in case["files"] or lock_bytes != content_bytes(case["files"][lock], lock)):
-            raise ValueError("npm metadata changed during trust refresh")
+        if scope is not None:
+            lock, manifest_bytes, lock_bytes = locked.capture(workspace)
+            if (manifest_bytes != content_bytes(case["files"]["package.json"], "package.json")
+                    or lock not in case["files"] or lock_bytes != content_bytes(case["files"][lock], lock)):
+                raise ValueError("npm metadata changed during trust refresh")
         check_candidate_inputs(case, workspace, cancellation)
 
     try:
@@ -2674,19 +2677,20 @@ def refresh_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, rep
                                  scan_installed=True, refresh_scope=scope)
             verify_inputs(case, folder)
 
-        for case, row, profile, folder, record in candidates():
-            verify_inputs(case, folder)
-            candidate = folder / "candidate"
-            workspace = candidate / "project"
-            refresh = supervise([str(binary), "trust", "sync", "--force", "--json"],
-                                folder / "trust-refresh", cwd=workspace, env=candidate_environment(candidate), **limits)
-            observed = record["trust_refresh"] = observation(refresh)
-            sync = observed["trust_sync"] = trust_sync_summary(refresh, len(scope))
-            if sync["status"] != "completed":
-                raise ValueError("native npm trust refresh " + sync["status"])
-            verify_inputs(case, folder)
+        if scope is not None:
+            for case, row, profile, folder, record in candidates():
+                verify_inputs(case, folder)
+                candidate = folder / "candidate"
+                workspace = candidate / "project"
+                refresh = supervise([str(binary), "trust", "sync", "--force", "--json"],
+                                    folder / "trust-refresh", cwd=workspace, env=candidate_environment(candidate), **limits)
+                observed = record["trust_refresh"] = observation(refresh)
+                sync = observed["trust_sync"] = trust_sync_summary(refresh, len(scope))
+                if sync["status"] != "completed":
+                    raise ValueError("native npm trust refresh " + sync["status"])
+                verify_inputs(case, folder)
 
-        # A later sync must not invalidate an earlier candidate before the
+        # A later scan or sync must not invalidate an earlier candidate before the
         # first guest starts. Each candidate is checked again after references.
         for case, row, profile, folder, record in candidates():
             verify_inputs(case, folder)
@@ -2996,7 +3000,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              output_files: Sequence[str] = (), output_dirs: Sequence[str] = (),
              output_roots: Sequence[str] = (), require_native_receipt: bool = False,
              frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
-             verify_module_graph: bool = False, scan_installed: bool = False,
+             verify_module_graph: bool = False,
              reviewed: dict | None = None,
              audit_native_worker: bool = False, verify_native_graph: bool = False,
              verify_native_replay: bool = False, verify_node_resolution: bool = False,
@@ -3020,11 +3024,9 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
         if verify_native_graph:
             reviewed_capsule = review["capsule"]
             audit_native_worker = True
-    enrollments = {}
-    if "profiles" in result or "trust_refresh" in result:
-        scan_installed = True
-        enrollments = (result["profiles"] if policy == "all" else
-                       {policy: {key: result[key] for key in ("setup", "trust_refresh")}})
+    enrollments = result.get("profiles", {})
+    if "setup" in result:
+        enrollments = {policy: {key: result[key] for key in ("setup", "trust_refresh") if key in result}}
     entry = "." if case["entry"] == "." else "./" + case["entry"]
     reference_verdict = "PASS"
     for role, executable in references.items():
@@ -3054,7 +3056,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             case, binary, entry, folder, profile, limits, reference_verdict, frozen_module_symlinks,
             result["reference"], output_files, output_dirs, output_roots,
             require_native_receipt=require_native_receipt, frozen_modules=frozen_modules,
-            frozen_module_graph_hash=frozen_module_graph_hash, scan_installed=scan_installed,
+            frozen_module_graph_hash=frozen_module_graph_hash, scan_installed=profile in enrollments,
             enrollment=enrollments.get(profile),
             audit_native_worker=audit_native_worker, reviewed_capsule=reviewed_capsule,
             verify_native_replay=verify_native_replay)
@@ -3158,7 +3160,8 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
         }
 
     results = report["results"]
-    preflight = refresh_scope is not None or "prepared_input" in report
+    enroll = refresh_scope is not None or report.get("scan_installed", False)
+    preflight = enroll or "prepared_input" in report or report.get("verify_node_resolution", False)
     if preflight:
         # A failed last entry must stop the first guest, even without network refresh.
         for case in cases:
@@ -3175,8 +3178,7 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
             if row["verdict"] != "NOT_RUN":
                 report["blocked_case"] = case_id
                 return
-        if refresh_scope is not None and not refresh_npm_candidates(
-                cases, binary, artifacts, report, limits, refresh_scope):
+        if enroll and not enroll_npm_candidates(cases, binary, artifacts, report, limits, refresh_scope):
             return
         publish_report(artifacts / "report.json", report)
 
@@ -3194,7 +3196,6 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 output_roots=report.get("output_roots", {}).get(case_id, ()),
                 require_native_receipt=report.get("native_receipt_required", False),
                 frozen_modules=report.get("frozen_modules_requested", False),
-                scan_installed=report.get("scan_installed", False),
                 reviewed=reviewed,
                 audit_native_worker=report.get("audit_native_worker", False),
                 **review_options(case_id),
@@ -3726,7 +3727,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                              "No reference binaries are resolved and no guest is run.")
     locked.add_cache_options(parser)
     parser.add_argument("--scan-installed", action="store_true",
-                        help="run offline init --scan for each native policy on captured npm installations")
+                        help="complete offline init --scan for every selected npm entry and policy before running guests")
     parser.add_argument("--refresh-npm-trust", action=StoreOnce, metavar="LOCK_SHA256",
                         help="for entries sharing one project, authorize trust sync --force after --scan-installed (implied), sending the pinned "
                              "lock's npm names and versions, including omitted packages, to the default OSV service. "

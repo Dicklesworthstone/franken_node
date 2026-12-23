@@ -912,6 +912,8 @@ else:
         row = json.loads((self.root / "artifacts/observations.jsonl").read_bytes())
         self.assertEqual((row["verdict"], row["phase"]), ("ERROR", "setup"))
         self.assertEqual(row["setup"]["trust_scan"]["status"], "invalid")
+        self.assertEqual(row["references"], {})
+        self.assertFalse((self.root / "artifacts" / row["id"] / "reference").exists())
         self.assertNotIn("candidate", row)
 
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real graph review")

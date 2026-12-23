@@ -2477,6 +2477,88 @@ def test_npm_refresh_never_extends_a_lock_approval_to_another_capture(tmp_path):
         assert not dest.exists()
 
 
+def test_native_truncated_offline_scan_stops_every_guest(tmp_path, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    marker = tmp_path / "ran"
+    (project / "main.js").write_text(f'require("node:fs").writeFileSync({json.dumps(str(marker))}, "ran");\n')
+    corpus = runner.capture_project(project, project_request(tmp_path), include_installed=True)
+    dest = tmp_path / "result"
+    report = runner.run_corpus(corpus, native_scanner_binary, runner.executable("node"), dest,
+                               policy="all", scan_installed=True, max_output_bytes=512)
+    assert report["verdict"] == "FAIL" and report["blocked_case"] == "installed-project"
+    result, = report["results"]
+    assert result["blocked_policy"] == "balanced"
+    assert result["profiles"]["balanced"]["setup"]["outcome"] == "output_limit_exceeded"
+    assert not marker.exists() and not (dest / "installed-project/reference").exists()
+    assert not list(dest.glob("*/*/candidate/execution")) and not list(dest.glob("*/*/trust-refresh"))
+    rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
+    assert [row["phase"] for row in rows] == ["setup", "not_run", "not_run"]
+    assert all(not row["references"] and "candidate" not in row for row in rows)
+
+
+def test_native_direct_npm_comparison_checks_last_lookup_before_first_guest(tmp_path, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    (project / "main.mjs").write_text('import.meta.resolve("data:text/plain,unsupported");\n')
+    corpus = runner.capture_project(project, dual_contracts(tmp_path), include_installed=True)
+    dest = tmp_path / "result"
+    report = runner.run_corpus(corpus, native_scanner_binary, runner.executable("node"), dest,
+                               verify_node_resolution=True, verify_native_replay=True)
+    assert report["verdict"] == "FAIL" and report["blocked_case"] == "use-import"
+    first, last = report["results"]
+    assert first["verdict"] == "NOT_RUN" and first["module_graph_review"]["node_resolution"]["status"] == "matched"
+    assert last["verdict"] == "ERROR" and last["module_graph_review"]["status"] == "node_resolution_unsupported_edge"
+    assert report["native_replay_counts"]["balanced"]["unobserved"] == 2
+    for case in corpus["cases"]:
+        folder = dest / case["id"]
+        assert not (folder / "reference").exists() and not (folder / "candidate").exists()
+    rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
+    assert [row["phase"] for row in rows] == ["not_run", "module_graph_review"]
+    assert all(not row["references"] and "candidate" not in row for row in rows)
+
+
+@pytest.mark.parametrize("interrupt", [True, False], ids=["cancel-last-scan", "changed-first-tree"])
+def test_native_offline_scan_rechecks_every_candidate_before_guests(
+        tmp_path, native_scanner_binary, monkeypatch, interrupt):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    corpus = runner.capture_project(project, dual_contracts(tmp_path), include_installed=True)
+    dest = tmp_path / "result"
+    cancellation = runner.Cancellation()
+    supervise = runner.supervise
+
+    def after_scan(command, directory, **options):
+        assert directory.name != "trust-refresh"
+        receipt = supervise(command, directory, **options)
+        if directory == dest / "use-import/legacy-risky/setup":
+            if interrupt:
+                cancellation.request(15)
+            else:
+                with (dest / "use-require/balanced/candidate/project/node_modules/leaf/index.js").open("ab") as file:
+                    file.write(b"\n")
+        return receipt
+
+    monkeypatch.setattr(runner, "supervise", after_scan)
+    report = runner.run_corpus(corpus, native_scanner_binary, runner.executable("node"), dest,
+                               policy="all", scan_installed=True, cancellation=cancellation)
+    assert report["verdict"] == ("CANCELLED" if interrupt else "FAIL")
+    assert report["blocked_case"] == ("use-import" if interrupt else "use-require")
+    rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
+    assert [(row["id"], row["policy"]) for row in rows] == [
+        (case, policy) for case in ("use-require", "use-import") for policy in runner.POLICIES]
+    assert all(row["setup"]["trust_scan"]["status"] == "completed" for row in rows)
+    assert all(not row["references"] and "candidate" not in row and "trust_refresh" not in row for row in rows)
+    assert [row["verdict"] for row in rows] == (
+        ["NOT_RUN"] * 5 + ["CANCELLED"] if interrupt else ["ERROR"] + ["NOT_RUN"] * 5)
+    if not interrupt:
+        assert "changed installed dependencies" in report["results"][0]["profiles"]["balanced"]["detail"]
+    for row in rows:
+        folder = dest / row["id"]
+        assert not (folder / "reference").exists()
+        assert not (folder / row["policy"] / "candidate/execution").exists()
+
+
 @pytest.mark.parametrize("interrupt", [True, False], ids=["cancel-last-scan", "changed-first-lock"])
 def test_native_npm_refresh_rechecks_the_batch_before_disclosure(
         tmp_path, native_scanner_binary, monkeypatch, interrupt):
