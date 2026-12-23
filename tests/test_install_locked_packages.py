@@ -1098,6 +1098,65 @@ def test_native_node_resolution_refuses_ambiguous_filename_before_any_guest(tmp_
     assert not (folder / "reference").exists() and not (folder / "candidate").exists()
 
 
+def test_native_node_resolution_preserves_dirname_bases_and_directory_suffix(tmp_path, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    for folder in ("pick", "src/pick"):
+        (project / folder).mkdir(parents=True)
+        (project / folder / "index.js").write_text('module.exports = "same";\n')
+    (project / "pick.js").write_text('module.exports = "file";\n')
+    (project / "src/load.cjs").write_text(
+        'const path = require("node:path");\n'
+        'console.log(require(__dirname + "/pick/"));\n'
+        'console.log(require(path.join(__dirname, "..", "pick/")));\n'
+        'console.log(require(require.resolve(__dirname + "/../pick/")));\n'
+        'const filename = require.resolve(path.resolve(__dirname, "..", "pick"));\n'
+        'console.log(require(filename));\n')
+    request = project_request(tmp_path, "src/load.cjs", ["src", "pick", "pick.js"])
+    inputs = runner.capture_project(project, request, include_installed=True)
+    case, = inputs["cases"]
+    case["expected"]["stdout"] = "same\nsame\nsame\nfile\n"
+    node = runner.executable("node")
+    output = tmp_path / "comparison"
+    report = runner.run_corpus(inputs, native_scanner_binary, node, output,
+                               verify_node_resolution=True, verify_native_replay=True)
+    assert report["verdict"] == "PASS", report["results"]
+    row, = report["results"]
+    assert row["candidate"]["native_replay"]["status"] == "matched"
+    proof = row["module_graph_review"]["node_resolution"]
+    assert proof["dirname_requests"] == 4 and proof["resolved_filename_requests"] == 2
+    folder = output / case["id"] / "graph-review"
+    answers = runner.read_manifest(folder / "reference-resolution/execution/stdout.log")
+    inner, outer, file = ["file", "src/pick/index.js"], ["file", "pick/index.js"], ["file", "pick.js"]
+    assert answers == [["builtin", "path"], inner, outer, outer, outer, file, file]
+
+    graph = runner.read_manifest(folder / "replay/execution/stdout.log")
+    edge = graph["edges"][2]
+    assert edge["normalized_dirname_request"] and edge["specifier"] == "./pick/"
+    limits = {"cancellation": runner.Cancellation(), "wall_time_ms": 10000}
+    for variant, answer in [("wrong-base", inner), ("missing-slash", file)]:
+        changed = edge.copy()
+        if variant == "wrong-base":
+            changed.pop("normalized_dirname_request")
+            changed["dirname_request"] = True
+        else:
+            changed["specifier"] = "./pick"
+        graph["edges"][2] = changed
+        destination = tmp_path / variant
+        stale = runner.compare_node_resolution(graph, case, {"reference": node}, destination, limits, ())
+        assert stale["status"] == "mismatch" and stale["references"]["reference"]["first_mismatch"] == 2
+        assert runner.read_manifest(destination / "reference-resolution/execution/stdout.log")[2] == answer
+
+    for fields in ({"dirname_request": True}, {"normalized_dirname_request": False}, {"kind": "dynamic_import"},
+                   {"specifier": "pick"}, {"specifier": "./../pick"}, {"specifier": "./pick//index.js"},
+                   {"specifier": "./.Franken-Node/state"}, {"specifier": "./src/../pick/"}):
+        assert runner.node_lookup({**edge, **fields}, Path("."), case["files"]) is None
+    root = Path("packages/app")
+    assert runner.node_dirname_operand("./../pick/", root, "packages/app/src/main.js", False) == "./packages/app/src/../pick/"
+    assert runner.node_dirname_operand("./pick/", root, "packages/app/src/main.js", True) == "./packages/app/pick/"
+    assert runner.node_dirname_operand("./../../other", root, "packages/app/src/main.js", False) is None
+
+
 def test_native_node_resolution_checks_urls_without_loading_targets(tmp_path, native_scanner_binary):
     project, cache, archives = fixture(tmp_path)
     invoke(project, cache, archives)

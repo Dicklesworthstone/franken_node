@@ -1487,6 +1487,11 @@ const requests = JSON.parse(readFileSync(0, 'utf8'));
 function options(roots) {
     return roots === undefined ? undefined : {paths: roots.map(root => resolve(root))};
 }
+function commonjsName(mode, name) {
+    // Keep a trailing slash. path.resolve would turn a directory-only
+    // lookup into a possible match for a sibling .js file.
+    return mode === 'dirname_require' ? process.cwd() + name.slice(1) : name;
+}
 const answers = requests.map(([mode, importer, name, roots]) => {
     try {
         const from = resolve(importer);
@@ -1498,11 +1503,11 @@ const answers = requests.map(([mode, importer, name, roots]) => {
             const calls = name.map(index => requests[index]);
             const dirs = calls.length === 1 ? calls[0][3] : calls.flatMap(call => call[3]);
             const lookup = createRequire(from).resolve;
-            const filename = lookup(calls[0][2], options(dirs));
+            const filename = lookup(commonjsName(calls[0][0], calls[0][2]), options(dirs));
             if (!isAbsolute(filename)) return ['unsupported'];
             target = lookup(filename);
-        } else if (mode === 'require') {
-            target = createRequire(from).resolve(name, options(roots));
+        } else if (mode === 'require' || mode === 'dirname_require') {
+            target = createRequire(from).resolve(commonjsName(mode, name), options(roots));
         } else {
             target = import.meta.resolve(name, pathToFileURL(from).href);
         }
@@ -1571,6 +1576,20 @@ def native_resolution_url(edge: dict, root: PurePosixPath) -> list[str] | None:
     return ["file_url", quote(prefix + path, safe="/!$&'()*+,;=@[]^|"), suffix]
 
 
+def node_directory(path: Any) -> bool:
+    """Canonical search directory inside the graph root, including the root itself."""
+    if path == "":
+        return True
+    try:
+        relative_path(path)
+    except ValueError:
+        return False
+    parts = path.split("/")
+    return (len(parts) <= 64 and not any(127 <= ord(char) <= 159 for char in path)
+            and not any(part == ".beads" or part.lower() in (".franken-node", "franken_node.toml")
+                        for part in parts))
+
+
 def node_search_paths(search: Any, root: PurePosixPath, name: str) -> list[str] | None:
     """Rebase sealed CommonJS search directories without changing their order or owner."""
     if (not isinstance(search, dict) or set(search) != {"kind", "paths"} or search["kind"] != "paths"
@@ -1583,15 +1602,7 @@ def node_search_paths(search: Any, root: PurePosixPath, name: str) -> list[str] 
         return None
     roots = []
     for path in search["paths"]:
-        try:
-            if path != "":
-                relative_path(path)
-        except ValueError:
-            return None
-        parts = path.split("/")
-        if (len(parts) > 64 or any(127 <= ord(char) <= 159 for char in path)
-                or any(part == ".beads" or part.lower() in (".franken-node", "franken_node.toml")
-                       for part in parts)):
+        if not node_directory(path):
             return None
         if relative:
             target = posixpath.normpath(posixpath.join(path, name))
@@ -1599,6 +1610,34 @@ def node_search_paths(search: Any, root: PurePosixPath, name: str) -> list[str] 
                 return None
         roots.append(str(root / path))
     return roots
+
+
+def node_dirname_operand(name: str, root: PurePosixPath, importer: str, normalized: bool) -> str | None:
+    """Rebase an absolute CommonJS operand without telling Node which file won."""
+    if normalized:
+        # Native POSIX path functions have already collapsed dot segments
+        # relative to the graph root. Only a terminal slash may remain.
+        if name != "." and (not name.startswith("./") or "//" in name
+                            or not node_directory(name[2:].removesuffix("/"))):
+            return None
+        base = root
+    else:
+        # Raw __dirname concatenation is relative to the source file. Check
+        # containment without changing the operand passed to Node.
+        if not name.startswith("./"):
+            return None
+        base = PurePosixPath(importer).parent
+        depth = len(base.relative_to(root).parts)
+        for part in name[2:].split("/"):
+            if part == "..":
+                if not depth:
+                    return None
+                depth -= 1
+            elif part not in ("", "."):
+                if not node_directory(part):
+                    return None
+                depth += 1
+    return name if base == PurePosixPath(".") else "./" + str(base) + name[1:]
 
 
 NODE_LOOKUP_FIELDS = {"importer", "site", "kind", "deferred_or_conditional", "specifier", "conditions",
@@ -1611,8 +1650,6 @@ def node_lookup(edge: dict, root: PurePosixPath, files: dict) -> tuple[list, lis
     # search base, or URL metadata. None can be treated as a plain lookup.
     extra = edge.keys() - NODE_LOOKUP_FIELDS
     explicit_paths = edge["kind"] == "require_resolve" and extra == {"commonjs_search"}
-    if extra and not explicit_paths and (edge["kind"] != "import_meta_resolve" or extra != {"resolved_url"}):
-        return None
     if edge["kind"] in ("require", "require_resolve"):
         mode = "require"
     elif edge["kind"] in ("static_import", "reexport", "dynamic_import"):
@@ -1626,13 +1663,23 @@ def node_lookup(edge: dict, root: PurePosixPath, files: dict) -> tuple[list, lis
     if (importer not in files or edge["importer"]["url_suffix"] or not isinstance(name, str)
             or not name or "\\" in name or name.startswith("/") or (":" in name and not name.startswith("node:"))):
         return None
+    if mode == "require" and extra in ({"dirname_request"}, {"normalized_dirname_request"}):
+        flag, = extra
+        if edge[flag] is not True:
+            return None
+        name = node_dirname_operand(name, root, importer, flag == "normalized_dirname_request")
+        if name is None:
+            return None
+        mode = "dirname_require"
+    elif extra and not explicit_paths and (mode != "import_meta_resolve" or extra != {"resolved_url"}):
+        return None
     request = [mode, importer, name]
     if explicit_paths:
         paths = node_search_paths(edge["commonjs_search"], root, name)
         if paths is None:
             return None
         request.append(paths)
-    elif name.startswith("."):
+    elif mode != "dirname_require" and name.startswith("."):
         relative = posixpath.normpath(posixpath.join(posixpath.dirname(importer), name))
         if relative == ".." or relative.startswith("../"):
             return None
@@ -1753,6 +1800,7 @@ def compare_node_resolution(graph: dict, case: dict, references: dict[str, Path]
                "url_requests": sum(request[0] == "import_meta_resolve" for request in requests),
                "search_path_requests": sum(len(request) == 4 for request in requests),
                "resolved_filename_requests": sum(request[0] == "resolved_require" for request in requests),
+               "dirname_requests": sum(request[0] == "dirname_require" for request in requests),
                "expected_sha256": digest(encoded(expected)), "references": checks}
     roles = ["reference", "node_current"] if "node_current" in references else ["reference"]
     for role in roles:

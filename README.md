@@ -4929,6 +4929,12 @@ root. For a relative filename the native graph records a separate lookup
 per directory, including misses and alternatives the guest may never try.
 The comparison checks each of those lookups independently.
 
+For a captured `__dirname + "/file"` request the base is the importer's
+directory. A captured POSIX `path.join` or `path.resolve` request already
+contains the normalized path relative to the graph root. The runner
+reconstructs the absolute operand inside the staged project and preserves
+a trailing slash so Node can distinguish `pick/` from `pick.js`.
+
 For `require(require.resolve(name))` and loads through a simple `const`
 filename, the runner links the load to the exact lookup in the same
 source file. Node repeats that lookup with its original search order,
@@ -4940,13 +4946,14 @@ checked against the source, the comparison stops before running the guest.
 
 The check cannot discover omitted edges or tell whether execution takes a
 conditional branch. An empty graph, an unsupported request such as
-`require.resolve.paths()` or an external URL, an incomplete probe or a mismatch stops that
-case before its guests run. Use the flag at comparison time, including with
+`require.resolve.paths()` or an external URL, an incomplete probe or a
+mismatch stops that case before its guests run. Use the flag at comparison time, including with
 `--prepared-project`. Preparation itself never starts Node.
 
 See `module_graph_review.node_resolution` in the report or
-`observations.jsonl`. Its `url_requests`, `search_path_requests` and
-`resolved_filename_requests` counts are included in `edges`.
+`observations.jsonl`. Its `url_requests`, `search_path_requests`,
+`dirname_requests` and `resolved_filename_requests` counts are included
+in `edges`.
 A reference's `first_mismatch` is a zero-based index
 into the native graph's `edges` and the corresponding answer array in
 `<case>/graph-review/reference-resolution/execution/stdout.log`. The
