@@ -2372,6 +2372,8 @@ LEDGER_DB = "evidence-ledger.db"
 
 def ledger_snapshot(workspace: Path, entry_dir: PurePosixPath) -> tuple[Path, dict[str, bytes]] | None:
     """Look along the same project ancestry as the execution receipt. Never open live SQLite."""
+    if entry_dir.is_absolute() or ".." in entry_dir.parts:
+        raise ValueError("invalid native ledger scope")
     snapshot = None
     with ExitStack() as stack:
         root = workspace
@@ -2479,7 +2481,8 @@ def signed_run_decision(doc: dict, project: Path, entry: str, policy: str, leg: 
             and type(payload["exit_code"]) is int and payload["exit_code"] == leg["exit_code"]
             and doc["decision_kind"] in ("admit", "deny", "quarantine", "escalate")):
         raise ValueError("decision does not match execution receipt")
-    return {"status": "matched", "decision_kind": doc["decision_kind"]}
+    status = "matched" if doc["decision_kind"] == "admit" else "execution_denied"
+    return {"status": status, "decision_kind": doc["decision_kind"]}
 
 
 def verify_project_ledger(binary: Path, candidate: Path, limits: dict, leg: dict, entry_dir: PurePosixPath,
@@ -2846,6 +2849,9 @@ def enroll_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, repo
             output_dirs = report.get("staged_output_dirs", {}).get(case["id"], ())
             initialize_candidate(case, binary, folder, profile, limits, output_dirs, record,
                                  scan_installed=True, refresh_scope=scope)
+            if report.get("verify_native_ledger"):
+                key = project_public_key(folder / "candidate/project")
+                record["setup"]["public_key_sha256"] = digest(bytes.fromhex(key))
             verify_inputs(case, folder)
 
         if scope is not None:
@@ -2882,9 +2888,11 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                       frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
                       scan_installed: bool = False, audit_native_worker: bool = False,
                       enrollment: dict | None = None,
-                      reviewed_capsule: dict | None = None, verify_native_replay: bool = False) -> dict[str, Any]:
+                      reviewed_capsule: dict | None = None, verify_native_replay: bool = False,
+                      verify_native_ledger: bool = False) -> dict[str, Any]:
     frozen_modules = frozen_modules or frozen_module_graph_hash is not None
-    require_native_receipt = require_native_receipt or frozen_modules or scan_installed or audit_native_worker
+    require_native_receipt = (require_native_receipt or frozen_modules or scan_installed
+                              or audit_native_worker or verify_native_ledger)
     candidate = directory / "candidate"
     workspace = candidate / "project"
     result = {**(enrollment or {}), "verdict": "ERROR"}
@@ -2915,12 +2923,19 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
         result["detail"] = f"candidate output configuration failed: {error}"
         return result
     command = [str(binary), "run", entry, "--policy", policy, "--runtime", "franken-engine", "--console-only"]
-    if verify_native_replay:
+    if verify_native_replay or verify_native_ledger:
         try:
             run_key = project_public_key(workspace)
+            if verify_native_ledger:
+                if enrollment is not None and result["setup"].get("public_key_sha256") != digest(bytes.fromhex(run_key)):
+                    raise ValueError("project public key changed after enrollment")
+                if ledger_snapshot(workspace, entry_dir) is not None:
+                    raise ValueError("expected an empty ledger after initialization")
         except (OSError, ValueError, locked.Refusal):
-            result["detail"] = "missing or invalid replay receipt authority"
+            result["detail"] = ("invalid initial ledger or project public key" if verify_native_ledger
+                                else "missing or invalid replay receipt authority")
             return result
+    if verify_native_replay:
         command.append("--capture-replay")
     command.extend(grants)
     apply_link_override = frozen_module_symlinks and bool(case.get("package_links"))
@@ -2955,6 +2970,13 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                 if receipt["status"] != "matched":
                     leg["differences"].append(field)
         if receipt.get("execution_failed"):
+            leg["differences"].append("native_execution_failure")
+    if verify_native_ledger:
+        ledger = leg["native_ledger"] = verify_project_ledger(
+            binary, candidate, limits, leg, entry_dir, entry, policy, (started_ns, ended_ns), run_key)
+        if ledger["status"] != "matched":
+            leg["differences"].append("native_ledger")
+        if ledger["status"] in ("preflight_denied", "execution_denied") and not receipt.get("execution_failed"):
             leg["differences"].append("native_execution_failure")
     if audit_native_worker:
         audit = leg["worker_audit"] = audit_worker(
@@ -3003,7 +3025,7 @@ def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
     )}
     result["differences"] = sorted({item.split(":", 1)[0] for item in leg.get("differences", [])})
     for field in ("output_grant_receipt", "native_receipt", "native_module_graph", "trust_scan", "trust_sync", "worker_audit",
-                  "native_replay"):
+                  "native_replay", "native_ledger", "public_key_sha256"):
         if field in leg:
             result[field] = leg[field]
     if "files" in leg:
@@ -3024,7 +3046,7 @@ def transcript_leg(leg: dict[str, Any]) -> dict[str, Any]:
 
 def native_evidence_only(leg: dict) -> bool:
     return bool(leg["differences"]) and set(leg["differences"]) <= {
-        "native_receipt", "native_module_graph", "worker_audit", "native_replay",
+        "native_receipt", "native_module_graph", "worker_audit", "native_replay", "native_ledger",
     }
 
 
@@ -3050,6 +3072,8 @@ def comparison_phase(row: dict, native: dict, references: dict) -> str:
         return "reference_disagreement"
     if native["verdict"] == "REFERENCE_FAILED":
         return "reference_expectation"
+    if candidate.get("native_ledger", {}).get("status") == "preflight_denied":
+        return "trust_preflight"
     if native_evidence_only(candidate):
         return "candidate_observation"
     return "match" if native["verdict"] == "PASS" else "candidate_comparison"
@@ -3089,7 +3113,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
                   "expected_install_sha256",
                   "native_receipt_required", "frozen_modules_requested",
                   "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph", "verify_node_resolution",
-                  "scan_installed", "npm_trust_refresh", "audit_native_worker", "verify_native_replay", "output_scope_sha256"):
+                  "scan_installed", "npm_trust_refresh", "audit_native_worker", "verify_native_replay",
+                  "verify_native_ledger", "output_scope_sha256"):
         if field in report:
             binding[field] = report[field]
     with path.open("xb") as output:
@@ -3175,7 +3200,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              reviewed: dict | None = None,
              audit_native_worker: bool = False, verify_native_graph: bool = False,
              verify_native_replay: bool = False, verify_node_resolution: bool = False,
-             prepared_capsule: dict | None = None) -> dict[str, Any]:
+             prepared_capsule: dict | None = None, verify_native_ledger: bool = False) -> dict[str, Any]:
     verify_native_graph = (verify_native_graph or prepared_capsule is not None
                            or verify_native_replay or verify_node_resolution)
     compare_filesystem = compare_filesystem or verify_native_replay
@@ -3230,7 +3255,7 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             frozen_module_graph_hash=frozen_module_graph_hash, scan_installed=profile in enrollments,
             enrollment=enrollments.get(profile),
             audit_native_worker=audit_native_worker, reviewed_capsule=reviewed_capsule,
-            verify_native_replay=verify_native_replay)
+            verify_native_replay=verify_native_replay, verify_native_ledger=verify_native_ledger)
 
     if policy != "all":
         result.update(run_profile(policy, directory))
@@ -3366,6 +3391,7 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 output_dirs=report.get("staged_output_dirs", {}).get(case_id, ()),
                 output_roots=report.get("output_roots", {}).get(case_id, ()),
                 require_native_receipt=report.get("native_receipt_required", False),
+                verify_native_ledger=report.get("verify_native_ledger", False),
                 frozen_modules=report.get("frozen_modules_requested", False),
                 reviewed=reviewed,
                 audit_native_worker=report.get("audit_native_worker", False),
@@ -3524,6 +3550,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
                refresh_npm_trust: str | None = None,
                audit_native_worker: bool = False, verify_native_graph: bool = False,
                verify_native_replay: bool = False, verify_node_resolution: bool = False,
+               verify_native_ledger: bool = False,
                output_scope_file: tuple[Path, str] | None = None,
                grant_outputs: Sequence[Sequence[str]] = (),
                stage_output_dirs: Sequence[Sequence[str]] = (),
@@ -3571,7 +3598,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         verify_native_graph = True
     if prepare_only:
         if (scan_installed or refresh_npm_trust is not None or compare_filesystem or require_native_receipt
-                or audit_native_worker or verify_native_replay or verify_node_resolution or policy != "balanced"
+                or audit_native_worker or verify_native_replay or verify_native_ledger
+                or verify_node_resolution or policy != "balanced"
                 or baseline_report is not None or reference_change is not None):
             raise ValueError("--prepare-only cannot perform trust setup, policy runs or comparison checks")
         verify_native_graph = True
@@ -3587,7 +3615,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         if not isinstance(frozen_module_graph_hash, str) or not SHA256_PIN.fullmatch(frozen_module_graph_hash):
             raise ValueError("--frozen-module-graph-hash requires sha256: and 64 lowercase hex digits")
         frozen_modules = True
-    require_native_receipt = require_native_receipt or frozen_modules or scan_installed or audit_native_worker
+    require_native_receipt = (require_native_receipt or frozen_modules or scan_installed
+                              or audit_native_worker or verify_native_ledger)
     if require_native_receipt and (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")):
         raise ValueError("--require-native-receipt requires Unix file admission")
     revision = None
@@ -3687,7 +3716,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         inputs = installed_project or (archive_project[:2] if archive_project else ())
         if any(artifacts.is_relative_to(path.resolve()) for path in inputs):
             raise ValueError("choose --artifacts-dir outside the project and offline cache")
-    artifacts.mkdir(mode=0o700 if prepare_only or prepared or verify_native_replay or archives or refresh_scope else 0o777,
+    private = prepare_only or prepared or verify_native_replay or verify_native_ledger or archives or refresh_scope
+    artifacts.mkdir(mode=0o700 if private else 0o777,
                     parents=True, exist_ok=False)
     if prepare_only or prepared is not None:
         publish_report(artifacts / "corpus.json", corpus)
@@ -3744,8 +3774,11 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
             report["claim_scope"] += "; all requested npm scans and refreshes required before any guest"
     if require_native_receipt:
         report["native_receipt_required"] = True
-        if not verify_native_replay:
+        if not verify_native_replay and not verify_native_ledger:
             report["claim_scope"] += "; checked native receipt consistency without signature verification"
+    if verify_native_ledger:
+        report["verify_native_ledger"] = True
+        report["claim_scope"] += "; local run decision verification with the initialized project key"
     if frozen_modules:
         report["frozen_modules_requested"] = True
     if verify_module_graph:
@@ -3804,18 +3837,23 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
     report["finished_at"] = datetime.now(timezone.utc).isoformat()
 
     report.update(summarize(report, cancellation))
-    if verify_native_replay:
+    for requested, field, statuses in (
+        (verify_native_replay, "native_replay", ("matched", "ineligible")),
+        (verify_native_ledger, "native_ledger", ("matched", "preflight_denied", "execution_denied", "missing")),
+    ):
+        if not requested:
+            continue
         # Count every requested policy/case pair, including cases stopped
-        # during admission or interrupted before a replay observation.
-        report["native_replay_counts"] = {}
+        # during admission or interrupted before evidence collection.
+        summary = report[field + "_counts"] = {}
         for profile in report.get("policies", [policy]):
-            counts = dict.fromkeys(("matched", "ineligible", "invalid", "incomplete", "cancelled"), 0)
+            counts = dict.fromkeys((*statuses, "invalid", "incomplete", "cancelled"), 0)
             for row in report["results"]:
                 leg = row.get("profiles", {}).get(profile, {}) if policy == "all" else row
-                if replay := leg.get("candidate", {}).get("native_replay"):
-                    counts[replay["status"]] += 1
+                if evidence := leg.get("candidate", {}).get(field):
+                    counts[evidence["status"]] += 1
             counts["unobserved"] = len(cases) - sum(counts.values())
-            report["native_replay_counts"][profile] = counts
+            summary[profile] = counts
     if policy == "all":
         report["policy_summaries"] = {profile: summarize(report, cancellation, profile)
                                       for profile in POLICIES}
@@ -3920,6 +3958,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="require these full embedded commits before executing any project")
     parser.add_argument("--require-native-receipt", action="store_true",
                         help="require a fresh matching execution receipt for each native run")
+    parser.add_argument("--verify-native-ledger", action="store_true",
+                        help="require the signed decision for each native receipt and explain signed preflight refusals")
     parser.add_argument("--baseline-report", type=Path, action=StoreOnce, help="require unchanged reference hashes and versions")
     parser.add_argument("--reference-change", action=StoreOnce, help="explicit reason for accepting reference drift from the baseline")
     parser.add_argument("--artifacts-dir", required=True, type=Path, action=StoreOnce)
@@ -4014,6 +4054,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 frozen_modules=args.frozen_modules, frozen_module_graph_hash=args.frozen_module_graph_hash,
                 verify_module_graph=args.verify_module_graph, verify_native_graph=args.verify_native_graph,
                 verify_native_replay=args.verify_native_replay, verify_node_resolution=args.verify_node_resolution,
+                verify_native_ledger=args.verify_native_ledger,
                 scan_installed=args.scan_installed,
                 refresh_npm_trust=args.refresh_npm_trust,
                 audit_native_worker=args.audit_native_worker,
