@@ -96,12 +96,11 @@ import platform
 import posixpath
 import re
 import shutil
-import sqlite3
 import stat
 import tempfile
 import time
 from collections.abc import Sequence
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
@@ -109,6 +108,7 @@ from urllib.parse import quote
 
 try:
     from scripts import install_locked_packages as locked
+    from scripts import project_run_ledger as run_ledger
     from scripts import project_workspace_effects as workspace_effects
     from scripts.install_locked_packages import StoreOnce
     from scripts.runtime_invoke_watchdog import (
@@ -120,6 +120,7 @@ try:
     )
 except ModuleNotFoundError:
     import install_locked_packages as locked
+    import project_run_ledger as run_ledger
     import project_workspace_effects as workspace_effects
     from install_locked_packages import StoreOnce
     from runtime_invoke_watchdog import (
@@ -482,14 +483,13 @@ def capture_project(directory: Path, contract_path: Path | Sequence[Path], *,
                 paths.append(PurePosixPath(required))
     files: dict[str, str | dict[str, str]] = {}
     links: dict[str, str] = {}
-    remaining = MAX_PROJECT_BYTES
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
     def identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
         return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
-    def capture(parent: int, path: PurePosixPath) -> None:
-        nonlocal remaining
+    def capture(parent: int, path: PurePosixPath, remaining: int) -> int:
+        """Return the shared byte budget left after capturing this subtree."""
         name = relative_path(str(path))
         if (include_lock or (include_installed and path.parts[0] != "node_modules")) and any(
                 part.casefold() == "node_modules" for part in path.parts):
@@ -503,7 +503,7 @@ def capture_project(directory: Path, contract_path: Path | Sequence[Path], *,
                 with os.scandir(fd) as entries:
                     file_count = len(files) + len(links)
                     for entry in entries:
-                        capture(fd, path / entry.name)
+                        remaining = capture(fd, path / entry.name, remaining)
                     if len(files) + len(links) == file_count and not (include_installed and name == "node_modules"):
                         raise ValueError(f"empty directory cannot be staged: {name}")
             finally:
@@ -532,7 +532,9 @@ def capture_project(directory: Path, contract_path: Path | Sequence[Path], *,
             raise ValueError(f"capture requires regular files and directories: {name}")
         if identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != identity(before):
             raise ValueError(f"project input changed during capture: {name}")
+        return remaining
 
+    remaining = MAX_PROJECT_BYTES
     with ExitStack() as root_stack:
         root = os.open(directory, dir_flags)
         root_stack.callback(os.close, root)
@@ -542,7 +544,7 @@ def capture_project(directory: Path, contract_path: Path | Sequence[Path], *,
                 for part in path.parts[:-1]:
                     parent = os.open(part, dir_flags, dir_fd=parent)
                     parents.callback(os.close, parent)
-                capture(parent, path)
+                remaining = capture(parent, path, remaining)
     # A digest describes frozen files. Only a separate cache verification
     # in this invocation can establish installation evidence.
     tree = locked.tree_digest(captured_modules(files)) if include_installed else None
@@ -2372,66 +2374,6 @@ def project_public_key(project: Path) -> str:
     return key
 
 
-LEDGER_DB = "evidence-ledger.db"
-
-
-def ledger_snapshot(workspace: Path, entry_dir: PurePosixPath) -> tuple[Path, dict[str, bytes]] | None:
-    """Look along the same project ancestry as the execution receipt. Never open live SQLite."""
-    if entry_dir.is_absolute() or ".." in entry_dir.parts:
-        raise ValueError("invalid native ledger scope")
-    snapshot = None
-    with ExitStack() as stack:
-        root = workspace
-        parent = stack.enter_context(locked.open_directory(workspace))
-        for component in (".", *entry_dir.parts):
-            if component != ".":
-                root /= component
-                parent = stack.enter_context(locked.open_directory(component, parent))
-            try:
-                hidden = stack.enter_context(locked.open_directory(".franken-node", parent))
-                state = stack.enter_context(locked.open_directory("state", hidden))
-            except FileNotFoundError:
-                continue
-            files = {}
-            for name in (LEDGER_DB, LEDGER_DB + "-wal", LEDGER_DB + "-journal", LEDGER_DB + "-shm"):
-                try:
-                    info = os.stat(name, dir_fd=state, follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or name.endswith("-journal"):
-                    raise ValueError("unexpected ledger file")
-                # The shared memory index is transient. SQLite reconstructs it from the WAL.
-                if not name.endswith("-shm"):
-                    files[name] = locked.read_file(Path(name), MAX_MANIFEST_BYTES, dir_fd=state)
-                elif not files:
-                    raise ValueError("orphaned ledger index")
-            if files:
-                if snapshot is not None or not files.get(LEDGER_DB):
-                    raise ValueError("ambiguous or incomplete ledger")
-                snapshot = root, files
-    return snapshot
-
-
-def single_ledger_entry(path: Path, cancellation: Cancellation) -> bytes:
-    """Extract one unmodified JSON row from a private copy for native verification."""
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-        db.execute("PRAGMA trusted_schema = OFF")
-        if hasattr(db, "setlimit"):
-            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_MANIFEST_BYTES)
-        deadline = time.monotonic() + 1
-        db.set_progress_handler(lambda: cancellation.signum is not None or time.monotonic() >= deadline, 1000)
-        schema = db.execute("SELECT type, rootpage FROM sqlite_schema WHERE name='evidence_entries'").fetchall()
-        if len(schema) != 1 or schema[0][0] != "table" or schema[0][1] <= 0:
-            raise ValueError("expected an evidence table")
-        rows = db.execute("SELECT entry_json FROM evidence_entries NOT INDEXED LIMIT 2").fetchall()
-        if len(rows) != 1 or not isinstance(rows[0][0], str):
-            raise ValueError("expected one decision")
-        raw = rows[0][0].encode("utf-8")
-        if not raw or len(raw) > MAX_MANIFEST_BYTES or b"\n" in raw or b"\r" in raw:
-            raise ValueError("expected one bounded JSON line")
-        return raw
-
-
 def verified_ledger_head(report: dict, expected: str | None) -> str:
     head = report["head_hash"]
     if not (report["schema_version"] == "franken-node/verify-transparency-log-cli/v1"
@@ -2502,7 +2444,7 @@ def verify_project_ledger(binary: Path, candidate: Path, limits: dict, leg: dict
         if (leg["outcome"] not in ("completed", "runtime_failed") or not leg["output_complete"]
                 or not leg["stdin_delivery_complete"]):
             return {**result, "status": "incomplete"}
-        snapshot = ledger_snapshot(workspace, entry_dir)
+        snapshot = run_ledger.snapshot(workspace, entry_dir)
         if snapshot is None:
             return {**result, "status": "missing"}
         project, files = snapshot
@@ -2510,7 +2452,7 @@ def verify_project_ledger(binary: Path, candidate: Path, limits: dict, leg: dict
         for name, data in files.items():
             with (directory / name).open("xb") as target:
                 target.write(data)
-        raw = single_ledger_entry(directory / LEDGER_DB, cancellation)
+        raw = run_ledger.single_entry(directory / run_ledger.DATABASE, cancellation)
         with (directory / "decision.jsonl").open("xb") as target:
             target.write(raw + b"\n")
         with (directory / "run.pub").open("x", encoding="ascii") as target:
@@ -2518,7 +2460,7 @@ def verify_project_ledger(binary: Path, candidate: Path, limits: dict, leg: dict
         # Cross-check the extracted row against the native reader's head. This
         # is a local consistency check, not an independently retained checkpoint.
         head = None
-        for label, source in (("database", LEDGER_DB), ("decision", "decision.jsonl")):
+        for label, source in (("database", run_ledger.DATABASE), ("decision", "decision.jsonl")):
             command = [str(binary), "verify", "transparency-log", source, "--public-key", "run.pub", "--json"]
             if head is not None:
                 command.extend(["--expected-head-hash", head])
@@ -2532,15 +2474,15 @@ def verify_project_ledger(binary: Path, candidate: Path, limits: dict, leg: dict
             if check["runtime_exit_code"] != 0:
                 return result
             head = verified_ledger_head(read_manifest(Path(check["stdout_path"])), head)
-        if (ledger_snapshot(workspace, entry_dir) != snapshot
+        if (run_ledger.snapshot(workspace, entry_dir) != snapshot
                 or not hmac.compare_digest(project_public_key(workspace), run_key)
                 or not hmac.compare_digest(locked.read_file(directory / "run.pub", 65), (run_key + "\n").encode())
-                or locked.read_file(directory / "decision.jsonl", MAX_MANIFEST_BYTES + 1) != raw + b"\n"):
+                or locked.read_file(directory / "decision.jsonl", run_ledger.MAX_BYTES + 1) != raw + b"\n"):
             return result
         decision = signed_run_decision(json.loads(raw, object_pairs_hook=unique_pairs), project,
                                        entry, policy, leg, window_ns)
         return {**result, "head_hash": head, **decision}
-    except (OSError, sqlite3.Error, locked.Refusal, KeyError, TypeError, ValueError, RecursionError, OverflowError):
+    except (OSError, locked.Refusal, KeyError, TypeError, ValueError, RecursionError, OverflowError):
         return {**result, "status": "cancelled" if cancellation.signum is not None else "invalid"}
 
 
@@ -2845,7 +2787,7 @@ def enroll_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, repo
             fingerprint = digest(bytes.fromhex(project_public_key(workspace)))
             if not matches_sha256(fingerprint, record["setup"].setdefault("public_key_sha256", fingerprint)):
                 raise ValueError("project public key changed during npm enrollment")
-            if ledger_snapshot(workspace, candidate_entry_dir(case)) is not None:
+            if run_ledger.snapshot(workspace, candidate_entry_dir(case)) is not None:
                 raise ValueError("expected an empty ledger during npm enrollment")
         if scope is not None:
             lock, manifest_bytes, lock_bytes = locked.capture(workspace)
@@ -2938,7 +2880,7 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                 if enrollment is not None and not matches_sha256(
                         digest(bytes.fromhex(run_key)), result["setup"].get("public_key_sha256")):
                     raise ValueError("project public key changed after enrollment")
-                if ledger_snapshot(workspace, entry_dir) is not None:
+                if run_ledger.snapshot(workspace, entry_dir) is not None:
                     raise ValueError("expected an empty ledger after initialization")
         except (OSError, ValueError, locked.Refusal):
             result["detail"] = ("invalid initial ledger or project public key" if verify_native_ledger
@@ -3244,8 +3186,9 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     if len(references) > 1:
         by_role = {role: reference_disagreements(result["reference"], result[role])
                    for role in references if role != "reference"}
-        result["reference_disagreements"] = list(dict.fromkeys(
-            channel for channels in by_role.values() for channel in channels))
+        # Preserve the first observation order when several references disagree.
+        result["reference_disagreements"] = list({
+            channel: None for channels in by_role.values() for channel in channels})
         if "node_current" in references:
             result["disagreements_with_primary_node"] = by_role
         if result["reference_disagreements"]:
@@ -3628,6 +3571,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
                               or audit_native_worker or verify_native_ledger)
     if require_native_receipt and (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")):
         raise ValueError("--require-native-receipt requires Unix file admission")
+    if verify_native_ledger:
+        run_ledger.require_sqlite()
     revision = None
     if expected_source is not None:
         if (len(expected_source) != 2
@@ -3856,7 +3801,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         # during admission or interrupted before evidence collection.
         summary = report[field + "_counts"] = {}
         for profile in report.get("policies", [policy]):
-            counts = dict.fromkeys((*statuses, "invalid", "incomplete", "cancelled"), 0)
+            counts = {status: 0 for status in (*statuses, "invalid", "incomplete", "cancelled")}
             for row in report["results"]:
                 leg = row.get("profiles", {}).get(profile, {}) if policy == "all" else row
                 if evidence := leg.get("candidate", {}).get(field):

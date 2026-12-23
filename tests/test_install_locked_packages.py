@@ -2447,6 +2447,21 @@ def test_native_ledger_reports_signed_policy_refusals(tmp_path, native_scanner_b
             assert row["candidate"]["native_receipt"]["status"] == "matched"
             assert "violation_kinds" not in ledger
 
+    if not scan:
+        # A real reference can produce byte-identical streams and exit 1.
+        # Those observations cannot turn a preflight denial into a guest run.
+        stderr = (dest / "installed-project/strict/candidate/execution/stderr.log").read_text()
+        corpus = runner.load_corpus(dest / "corpus.json")
+        case, = corpus["cases"]
+        case["files"]["main.js"] = f"process.stderr.write({json.dumps(stderr)}); process.exitCode = 1;\n"
+        case["expected"] = {"stdout": "", "stderr": stderr, "exit_code": 1}
+        same = runner.run_corpus(corpus, native_scanner_binary, runner.executable("node"),
+                                 tmp_path / "same-output", policy="strict", verify_native_ledger=True)
+        row, = same["results"]
+        assert row["reference"]["differences"] == []
+        assert set(row["candidate"]["differences"]) == {"native_receipt", "native_ledger", "native_execution_failure"}
+        assert row["verdict"] == "FAIL" and row["candidate"]["native_ledger"]["status"] == "preflight_denied"
+
 
 def test_npm_refresh_refuses_unreviewed_or_multiversion_locks_before_launch(tmp_path, capsys, monkeypatch):
     project, cache, archives = fixture(tmp_path)

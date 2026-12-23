@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
@@ -367,6 +368,12 @@ class ValidationTests(unittest.TestCase):
             (project / "src" / "b").write_text("two")
             with patch.object(runner, "MAX_FILES", 1), self.assertRaisesRegex(ValueError, "file count"):
                 runner.capture_project(project, contract(root / "case.json", ["src"]))
+            request = contract(root / "case.json", ["src", "main.js"])
+            with patch.object(runner, "MAX_PROJECT_BYTES", 10):
+                captured = runner.capture_project(project, request)
+                self.assertEqual(captured["cases"][0]["files"], {"main.js": "42\r\n", "src/a": "one", "src/b": "two"})
+            with patch.object(runner, "MAX_PROJECT_BYTES", 9), self.assertRaisesRegex(ValueError, "byte limit"):
+                runner.capture_project(project, request)
 
     def test_binary_capture_round_trips_without_changing_text_representation(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -958,6 +965,123 @@ else:
             self.assertIs(row["candidate"]["worker_audit"]["capsule_matched"], True)
             self.assertEqual(row["candidate"]["native_module_graph"]["graph_input_hash"], graph["input_hash"])
 
+    def test_native_ledger_is_a_comparison_option_only(self):
+        with self.assertRaisesRegex(ValueError, "--prepare-only"):
+            self.run_cases(prepare_only=True, verify_native_ledger=True)
+        self.assertFalse((self.root / "artifacts").exists())
+        with patch.dict(sys.modules, {"sqlite3": None}):
+            with self.assertRaisesRegex(ValueError, "requires Python sqlite3"):
+                self.run_cases(verify_native_ledger=True)
+            self.assertFalse((self.root / "artifacts").exists())
+            ordinary = self.run_cases()
+        self.assertNotIn("native_ledger_counts", ordinary)
+        self.assertNotIn("native_ledger", ordinary["results"][0]["candidate"])
+
+    @unittest.skipUnless(os.name == "posix", "requires no-follow directory handles")
+    def test_native_ledger_requires_one_private_bounded_store(self):
+        state = self.root / ".franken-node/state"
+        state.mkdir(parents=True)
+        read = runner.run_ledger.snapshot
+        self.assertIsNone(read(self.root, PurePosixPath(".")))
+        database = state / "evidence-ledger.db"
+        database.write_bytes(b"root")
+        for fault in ("duplicate", "orphan-wal", "symlink", "hardlink", "journal", "oversize"):
+            with self.subTest(fault=fault):
+                nested = self.root / fault / ".franken-node/state"
+                nested.mkdir(parents=True)
+                path = nested / database.name
+                if fault == "duplicate":
+                    path.write_bytes(b"second")
+                elif fault == "orphan-wal":
+                    (nested / "evidence-ledger.db-wal").write_bytes(b"wal")
+                elif fault == "symlink":
+                    path.symlink_to(database)
+                elif fault == "hardlink":
+                    source = nested / "other"
+                    source.write_bytes(b"other")
+                    path.hardlink_to(source)
+                elif fault == "journal":
+                    (nested / "evidence-ledger.db-journal").write_bytes(b"rollback")
+                else:
+                    with path.open("xb") as target:
+                        target.truncate(runner.run_ledger.MAX_BYTES + 1)
+                with self.assertRaises((ValueError, runner.locked.Refusal)):
+                    read(self.root, PurePosixPath(fault))
+                if fault != "duplicate":
+                    with self.assertRaises((ValueError, runner.locked.Refusal)):
+                        read(self.root / fault, PurePosixPath("."))
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real ledger verification")
+    def test_native_ledger_rejects_changed_or_incomplete_decisions(self):
+        import sqlite3
+
+        binary = runner.executable(NATIVE_BIN)
+        verify = runner.verify_project_ledger
+        extract = runner.run_ledger.single_entry
+
+        def perturb_copy(path, cancellation):
+            # Only change the verification copy. Leave the actual runtime's
+            # evidence in place and use the real verifier on the changed input.
+            if fault in ("duplicate", "tamper"):
+                with closing(sqlite3.connect(path)) as db, db:
+                    if fault == "duplicate":
+                        db.execute("INSERT INTO evidence_entries(recorded_at, entry_json) "
+                                   "SELECT recorded_at, entry_json FROM evidence_entries")
+                    else:
+                        doc = json.loads(db.execute("SELECT entry_json FROM evidence_entries").fetchone()[0])
+                        doc["payload"]["receipt_hash"] = "sha256:" + "0" * 64
+                        db.execute("UPDATE evidence_entries SET entry_json=?", (json.dumps(doc),))
+            raw = extract(path, cancellation)
+            if fault == "substitution":
+                doc = json.loads(raw)
+                doc["payload"]["profile"] = "strict"
+                return json.dumps(doc).encode()
+            return raw
+
+        def verify_with_fault(binary, candidate, limits, leg, entry_dir, entry, policy, window, key):
+            if fault == "cancel":
+                limits["cancellation"].request(15)
+            elif fault == "truncated":
+                limits = {**limits, "max_output_bytes": 4}
+            elif fault == "wrong-key":
+                key = "0" * 64
+            elif fault == "wrong-entry":
+                entry = "./different.js"
+            elif fault == "wrong-policy":
+                policy = "strict"
+            elif fault == "wrong-receipt":
+                leg = {**leg, "native_receipt": {"status": "matched", "sha256": "sha256:" + "0" * 64}}
+            elif fault == "stale":
+                window = (window[1] + 1, window[1] + 2)
+            return verify(binary, candidate, limits, leg, entry_dir, entry, policy, window, key)
+
+        for fault in ("wrong-entry", "wrong-policy", "wrong-receipt", "stale", "wrong-key", "duplicate",
+                      "tamper", "substitution", "cancel", "truncated"):
+            with (self.subTest(fault=fault),
+                  patch.object(runner, "verify_project_ledger", side_effect=verify_with_fault),
+                  patch.object(runner.run_ledger, "single_entry", side_effect=perturb_copy)):
+                dest = self.root / fault
+                report = runner.run_corpus(corpus(), binary, self.node, dest, verify_native_ledger=True)
+                row, = report["results"]
+                self.assertEqual(report["verdict"], "CANCELLED" if fault == "cancel" else "FAIL")
+                self.assertEqual(row["verdict"], "ERROR")
+                self.assertEqual(row["candidate"]["differences"], ["native_ledger"])
+                self.assertEqual(row["candidate"]["native_receipt"]["status"], "matched")
+                evidence = row["candidate"]["native_ledger"]
+                expected = {"cancel": "cancelled", "truncated": "incomplete"}.get(fault, "invalid")
+                self.assertEqual(evidence["status"], expected)
+                self.assertEqual(report["native_ledger_counts"]["balanced"][expected], 1)
+                self.assertNotIn("head_hash", evidence)
+                if fault in ("wrong-key", "tamper"):
+                    self.assertEqual(evidence["database"]["exit_code"], 1)
+                elif fault == "substitution":
+                    self.assertEqual(evidence["database"]["exit_code"], 0)
+                    self.assertEqual(evidence["decision"]["exit_code"], 1)
+                elif fault == "truncated":
+                    self.assertEqual(evidence["database"]["stdout_bytes"], 4)
+                elif fault in ("wrong-entry", "wrong-policy", "wrong-receipt", "stale"):
+                    self.assertEqual(evidence["decision"]["exit_code"], 0)
+
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
     def test_native_replay_checks_authenticated_timeline_policy_and_isolated_execution(self):
         dest = self.root / "private"
@@ -965,6 +1089,7 @@ else:
         nested = "directory-esm-package-scope"
         with patch("sys.stdout"):
             status = runner.main(["--bin", NATIVE_BIN, "--node", str(self.node), "--verify-native-replay",
+                                  "--verify-native-ledger",
                                   "--corpus-dir", str(runner.DEFAULT_CORPUS.parent), "--case", nested,
                                   "--case", write, "--grant-output", write, "result.json",
                                   "--artifacts-dir", str(dest)])
@@ -983,6 +1108,8 @@ else:
             self.assertTrue(all(row[key] for key in ("verify_native_replay", "verify_native_graph",
                                                      "audit_native_worker", "filesystem_comparison")))
             leg = row["candidate"]
+            self.assertTrue(row["verify_native_ledger"])
+            self.assertEqual(leg["native_ledger"]["status"], "matched")
             summary = leg["native_replay"]
             self.assertEqual((summary["status"], summary["event_count"]), ("matched", count))
             self.assertEqual(summary["verification_scope"], "guest_execution_and_policy")

@@ -5230,8 +5230,9 @@ the embedded product and engine revisions separately.
 #### Verify the signed run decision
 
 Use `--verify-native-ledger` to require a signed decision for each native
-execution receipt. For example, compare the policies offline against an
-already captured npm application.
+execution receipt. This option requires Python's `sqlite3` module.
+For example, compare the policies offline against an already captured npm
+application.
 
 ```bash
 trial="$(mktemp -d)"
