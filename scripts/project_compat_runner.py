@@ -1965,7 +1965,8 @@ def observe_native_receipt(workspace: Path, entry: str, policy: str, exit_code: 
                            files: Sequence[str], roots: Sequence[str], window_ns: tuple[int, int],
                            entry_dir: PurePosixPath = PurePosixPath("."), *,
                            frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
-                           contained_symlinks: bool = False) -> dict[str, Any]:
+                           contained_symlinks: bool = False,
+                           expected_process_shape: bool | None = None) -> dict[str, Any]:
     """Check receipt consistency and scope. This is not a signature or publisher check."""
     try:
         record = scoped_run_receipt(workspace, entry_dir, root_only=bool(files or roots))
@@ -1991,8 +1992,12 @@ def observe_native_receipt(workspace: Path, entry: str, policy: str, exit_code: 
                    and doc.get("runtime_used") == "franken_engine"
                    and doc.get("policy_mode") == doc.get("profile") == policy
                    and type(doc.get("exit_code")) is int and doc["exit_code"] == exit_code
+                   and (expected_process_shape is None
+                        or doc.get("process_shape_read_allowed") is expected_process_shape)
                    and receipt_scope_matches(doc, files, roots))
         result: dict[str, Any] = {"status": "matched" if matches else "mismatch", "sha256": digest(raw)}
+        if matches and expected_process_shape is not None:
+            result["process_shape_read_allowed"] = doc["process_shape_read_allowed"]
         if matches and (frozen_modules or frozen_module_graph_hash is not None):
             result["native_module_graph"] = receipt_module_graph(
                 doc.get("native_module_graph"), frozen_module_graph_hash, contained_symlinks)
@@ -2594,7 +2599,8 @@ def replay_matches(report: dict, incident: str, inputs: ReplayInputs) -> bool:
                 "nondeterminism_trace_match", "lane_match", "exit_code_match", "decisions_match")))
 
 
-def replay_inputs(candidate: Path, project: Path, leg: dict, run_key: str) -> ReplayInputs:
+def replay_inputs(candidate: Path, project: Path, leg: dict, run_key: str,
+                  guest_args: Sequence[str] | None = None) -> ReplayInputs:
     """Use only the original receipt, signed record and session matched to this launch."""
     with locked.open_directory(project) as parent:
         day, name, raw = read_receipt_store(parent, initialized=True)
@@ -2627,6 +2633,12 @@ def replay_inputs(candidate: Path, project: Path, leg: dict, run_key: str) -> Re
                    ("chain_head_hash", "effect_count", "allowed_count", "denied_count", "failed_count"))):
         raise ValueError("capture differs from terminal ledger")
     inputs = json.loads(payload, object_pairs_hook=unique_pairs)
+    if guest_args is not None:
+        allowed = leg["native_receipt"]["process_shape_read_allowed"]
+        argv = inputs["process_argv"]
+        if (inputs["ambient_authority"] != ("trusted_process_shape" if allowed else "deny_all")
+                or not isinstance(argv, list) or len(argv) < 2 or argv[2:] != list(guest_args)):
+            raise ValueError("capture differs from reviewed process authority or arguments")
     frozen = inputs["module_sources"]
     trace_id = inputs["expected"]["trace_id"]
     if (inputs["expected"]["terminal_state"] != "completed" or not isinstance(trace_id, str)
@@ -2645,7 +2657,7 @@ def replay_inputs(candidate: Path, project: Path, leg: dict, run_key: str) -> Re
 
 
 def verify_project_replay(binary: Path, candidate: Path, env: dict, limits: dict, leg: dict,
-                          project: Path, run_key: str) -> dict:
+                          project: Path, run_key: str, guest_args: Sequence[str] | None = None) -> dict:
     """Re-execute one authenticated run with fresh verifier state and public anchors."""
     checks = {}
     result = {"status": "ineligible", "phase": "original", "observations": checks}
@@ -2673,7 +2685,7 @@ def verify_project_replay(binary: Path, candidate: Path, env: dict, limits: dict
     result["status"] = "invalid"
     try:
         directory.mkdir(mode=0o700)
-        inputs = replay_inputs(candidate, project, leg, run_key)
+        inputs = replay_inputs(candidate, project, leg, run_key, guest_args)
         result.update(inputs.sizes)
         origin = inputs.origin
         effects = inputs.session["outcome"]["effects"]
@@ -2743,7 +2755,7 @@ def verify_project_replay(binary: Path, candidate: Path, env: dict, limits: dict
                 or any(locked.read_file(directory / (label + ".pub"), 66) != (key + "\n").encode("ascii")
                        for label, key in keys.items())
                 or locked.read_file(package, 64 << 20) != data
-                or replay_inputs(candidate, project, leg, run_key) != inputs):
+                or replay_inputs(candidate, project, leg, run_key, guest_args) != inputs):
             return result
         return {**result, "status": "matched", "verification_scope": "guest_execution_and_policy",
                 "event_count": events, "workspace_empty": True}
@@ -2891,10 +2903,11 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
                       scan_installed: bool = False, audit_native_worker: bool = False,
                       enrollment: dict | None = None,
                       reviewed_capsule: dict | None = None, verify_native_replay: bool = False,
-                      verify_native_ledger: bool = False) -> dict[str, Any]:
+                      verify_native_ledger: bool = False,
+                      process_shape_grant: bool | None = None) -> dict[str, Any]:
     frozen_modules = frozen_modules or frozen_module_graph_hash is not None
     require_native_receipt = (require_native_receipt or frozen_modules or scan_installed
-                              or audit_native_worker or verify_native_ledger)
+                              or audit_native_worker or verify_native_ledger or process_shape_grant is not None)
     candidate = directory / "candidate"
     workspace = candidate / "project"
     result = {**(enrollment or {}), "verdict": "ERROR"}
@@ -2950,18 +2963,22 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
     command.extend(f"--conditions={name}" for name in case.get("conditions", []))
     if case.get("args"):
         command.extend(["--", *case["args"]])
+    # Keep enrollment, comparisons and verifier commands on the original environment.
+    guest_env = {**env, "FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"} if process_shape_grant else env
     started_ns = time.time_ns()
-    leg = result["candidate"] = observe_project(case, command, candidate, limits, env,
+    leg = result["candidate"] = observe_project(case, command, candidate, limits, guest_env,
                                                  compare_filesystem="filesystem_delta" in reference,
                                                  record_pid=audit_native_worker)
     ended_ns = time.time_ns()
     if filesystem_mismatch(reference, leg):
         leg["differences"].append("filesystem_delta")
     if grants or require_native_receipt:
+        # In a scoped campaign check the other cases' profile defaults as well.
+        expected_shape = None if process_shape_grant is None else process_shape_grant or policy == "legacy-risky"
         receipt = observe_native_receipt(workspace, entry, policy, leg["exit_code"],
                                          output_files, output_roots, (started_ns, ended_ns), entry_dir,
                                          frozen_modules=frozen_modules, frozen_module_graph_hash=frozen_module_graph_hash,
-                                         contained_symlinks=apply_link_override)
+                                         contained_symlinks=apply_link_override, expected_process_shape=expected_shape)
         if graph := receipt.pop("native_module_graph", None):
             leg["native_module_graph"] = graph
             if graph["status"] != "matched":
@@ -2990,7 +3007,8 @@ def observe_candidate(case: dict[str, Any], binary: Path, entry: str, directory:
             leg["differences"].append("native_execution_failure")
     if verify_native_replay:
         replay = leg["native_replay"] = verify_project_replay(
-            binary, candidate, env, limits, leg, workspace / graph_operands(case)[0], run_key)
+            binary, candidate, env, limits, leg, workspace / graph_operands(case)[0], run_key,
+            case.get("args", []) if process_shape_grant is not None else None)
         if replay["status"] != "matched":
             leg["differences"].append("native_replay")
     leg["frozen_module_symlinks_override"] = apply_link_override
@@ -3116,7 +3134,7 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
                   "native_receipt_required", "frozen_modules_requested",
                   "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph", "verify_node_resolution",
                   "scan_installed", "npm_trust_refresh", "audit_native_worker", "verify_native_replay",
-                  "verify_native_ledger", "output_scope_sha256"):
+                  "verify_native_ledger", "output_scope_sha256", "process_shape_grants_sha256"):
         if field in report:
             binding[field] = report[field]
     with path.open("xb") as output:
@@ -3139,6 +3157,8 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
                     "frozen_module_symlinks_override":
                         native.get("candidate", {}).get("frozen_module_symlinks_override"),
                 }
+                if "process_shape_grants" in report:
+                    record["process_shape_grant_requested"] = case["id"] in report["process_shape_grants"]
                 if "prepared_input" in report:
                     record["prepared_input"] = prepared_input_for_case(report, case["id"])
                 if "module_graph_review" in row:
@@ -3202,7 +3222,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
              reviewed: dict | None = None,
              audit_native_worker: bool = False, verify_native_graph: bool = False,
              verify_native_replay: bool = False, verify_node_resolution: bool = False,
-             prepared_capsule: dict | None = None, verify_native_ledger: bool = False) -> dict[str, Any]:
+             prepared_capsule: dict | None = None, verify_native_ledger: bool = False,
+             process_shape_grant: bool | None = None) -> dict[str, Any]:
     verify_native_graph = (verify_native_graph or prepared_capsule is not None
                            or verify_native_replay or verify_node_resolution)
     compare_filesystem = compare_filesystem or verify_native_replay
@@ -3258,7 +3279,8 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
             frozen_module_graph_hash=frozen_module_graph_hash, scan_installed=profile in enrollments,
             enrollment=enrollments.get(profile),
             audit_native_worker=audit_native_worker, reviewed_capsule=reviewed_capsule,
-            verify_native_replay=verify_native_replay, verify_native_ledger=verify_native_ledger)
+            verify_native_replay=verify_native_replay, verify_native_ledger=verify_native_ledger,
+            process_shape_grant=process_shape_grant)
 
     if policy != "all":
         result.update(run_profile(policy, directory))
@@ -3395,6 +3417,8 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 output_roots=report.get("output_roots", {}).get(case_id, ()),
                 require_native_receipt=report.get("native_receipt_required", False),
                 verify_native_ledger=report.get("verify_native_ledger", False),
+                process_shape_grant=(case_id in report["process_shape_grants"]
+                                     if "process_shape_grants" in report else None),
                 frozen_modules=report.get("frozen_modules_requested", False),
                 reviewed=reviewed,
                 audit_native_worker=report.get("audit_native_worker", False),
@@ -3555,6 +3579,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
                verify_native_replay: bool = False, verify_node_resolution: bool = False,
                verify_native_ledger: bool = False,
                output_scope_file: tuple[Path, str] | None = None,
+               grant_process_shape: Sequence[str] = (),
                grant_outputs: Sequence[Sequence[str]] = (),
                stage_output_dirs: Sequence[Sequence[str]] = (),
                grant_output_roots: Sequence[Sequence[str]] = (),
@@ -3619,7 +3644,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
             raise ValueError("--frozen-module-graph-hash requires sha256: and 64 lowercase hex digits")
         frozen_modules = True
     require_native_receipt = (require_native_receipt or frozen_modules or scan_installed
-                              or audit_native_worker or verify_native_ledger)
+                              or audit_native_worker or verify_native_ledger or bool(grant_process_shape))
     if require_native_receipt and (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")):
         raise ValueError("--require-native-receipt requires Unix file admission")
     if verify_native_ledger:
@@ -3651,6 +3676,22 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
     if prepared is not None and (not matches_sha256(corpus_sha256, previous["corpus_sha256"])
                                  or not matches_sha256(selection_sha256, previous["selection_sha256"])):
         raise ValueError("prepared project input changed")
+    if (not isinstance(grant_process_shape, (list, tuple))
+            or any(not isinstance(item, str) or not item for item in grant_process_shape)):
+        raise ValueError("--grant-process-shape requires selected case IDs")
+    requested = set(grant_process_shape)
+    if len(requested) != len(grant_process_shape):
+        raise ValueError("duplicate --grant-process-shape case ID")
+    granted = [item["id"] for item in selection if item["id"] in requested]
+    if len(granted) != len(requested):
+        raise ValueError("--grant-process-shape requires selected case IDs")
+    process_scope = {}
+    if granted:
+        process_scope = {"process_shape_grants": granted, "process_shape_grants_sha256": digest(encoded(granted))}
+    if prepared is not None and any(
+            (field in previous) != (field in process_scope) or previous.get(field) != process_scope.get(field)
+            for field in ("process_shape_grants", "process_shape_grants_sha256")):
+        raise ValueError("repeat the exact reviewed --grant-process-shape case IDs")
     refresh_scope = (npm_refresh_scope(cases, refresh_npm_trust, cancellation)
                      if refresh_npm_trust is not None else None)
     if expected_npm_tree_sha256 is not None:
@@ -3721,7 +3762,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         inputs = installed_project or (archive_project[:2] if archive_project else ())
         if any(artifacts.is_relative_to(path.resolve()) for path in inputs):
             raise ValueError("choose --artifacts-dir outside the project and offline cache")
-    private = prepare_only or prepared or verify_native_replay or verify_native_ledger or archives or refresh_scope
+    private = (prepare_only or prepared or verify_native_replay or verify_native_ledger
+               or archives or refresh_scope or process_scope)
     artifacts.mkdir(mode=0o700 if private else 0o777,
                     parents=True, exist_ok=False)
     if prepare_only or prepared is not None:
@@ -3747,6 +3789,7 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         "environment_scope": "inherited; loader overrides rejected; not a hermetic environment replay",
     }
     report.update(scope)
+    report.update(process_scope)
     if installation is not None:
         report["installed_dependencies"] = installation
     if expected_npm_tree_sha256 is not None:
@@ -3781,6 +3824,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
         report["native_receipt_required"] = True
         if not verify_native_replay and not verify_native_ledger:
             report["claim_scope"] += "; checked native receipt consistency without signature verification"
+    if process_scope:
+        report["claim_scope"] += "; checked process metadata grants and remaining profile defaults on native receipts"
     if verify_native_ledger:
         report["verify_native_ledger"] = True
         report["claim_scope"] += "; local run decision verification with the initialized project key"
@@ -3977,6 +4022,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output-scope", action=StoreOnce, nargs=2, metavar=("FILE", "SHA256"),
                         help="apply reviewed output grants and staging for this exact corpus and selection. "
                              "Pin the file bytes with sha256:<hex>. Replaces individual output options.")
+    parser.add_argument("--grant-process-shape", action="append", metavar="CASE_ID", default=[],
+                        help="allow static process metadata reads including argv in this native case and its "
+                             "dependencies under each selected policy. Repeat per case and after preparation. "
+                             "Requires native receipts for all selected cases.")
     parser.add_argument("--grant-output", action="append", nargs=2, metavar=("CASE_ID", "PATH"), default=[],
                         help="request a named output for this case only (repeatable, Unix). "
                              "Implies --compare-filesystem. Applies to every selected native policy.")
@@ -4069,6 +4118,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 refresh_npm_trust=args.refresh_npm_trust,
                 audit_native_worker=args.audit_native_worker,
                 output_scope_file=scope_file,
+                grant_process_shape=args.grant_process_shape,
                 grant_outputs=args.grant_output, stage_output_dirs=args.stage_output_dir,
                 grant_output_roots=args.grant_output_root,
                 max_output_bytes=args.max_output_bytes, cancellation=cancellation,

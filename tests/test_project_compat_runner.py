@@ -1104,6 +1104,100 @@ else:
                 elif fault in ("wrong-entry", "wrong-policy", "wrong-receipt", "stale"):
                     self.assertEqual(evidence["decision"]["exit_code"], 0)
 
+    def test_process_shape_requires_explicit_distinct_selected_ids_before_staging(self):
+        source = corpus(case("one"), case("two"))
+        dest = self.root / "invalid"
+        for requested in (["two"], ["missing"], ["one", "one"], [""], [True], "one"):
+            with self.subTest(requested=requested), self.assertRaisesRegex(ValueError, "grant-process-shape"):
+                runner.run_corpus(source, self.native, self.node, dest, selected=["one"],
+                                  grant_process_shape=requested)
+            self.assertFalse(dest.exists())
+        with patch.dict(os.environ, {"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"}):
+            with self.assertRaisesRegex(ValueError, "unset ambient runtime overrides"):
+                runner.run_corpus(source, self.native, self.node, dest, grant_process_shape=["one"])
+        self.assertFalse(dest.exists())
+        source["cases"][0]["grant_process_shape"] = True
+        with self.assertRaises(ValueError):
+            runner.validate_corpus(source)
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for native process grants")
+    def test_native_process_shape_scopes_arguments_and_checks_profile_defaults(self):
+        binary = runner.executable(NATIVE_BIN)
+        first = case("granted")
+        first["args"] = ["private-argument", "42"]
+        first["files"]["answer.js"] = "module.exports = process.argv[3];\n"
+        # Both entries execute the same dependency with the same arguments.
+        source = corpus(first, {**first, "id": "default"})
+        dest = self.root / "matrix"
+        report = runner.run_corpus(source, binary, self.node, dest, policy="all",
+                                   grant_process_shape=["granted"])
+        self.assertTrue(report["native_receipt_required"])
+        self.assertNotIn("filesystem_comparison", report)
+        self.assertEqual(dest.stat().st_mode & 0o077, 0)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["process_shape_grants"], ["granted"])
+        observations = (dest / "observations.jsonl").read_text()
+        self.assertNotIn("private-argument", observations)
+        self.assertNotIn("private-argument", (dest / "report.json").read_text())
+        rows = list(map(json.loads, observations.splitlines()))
+        self.assertEqual({(r["id"], r["policy"]) for r in rows},
+                         {(key, policy) for key in ("granted", "default") for policy in runner.POLICIES})
+        for row in rows:
+            requested = row["id"] == "granted"
+            allowed = requested or row["policy"] == "legacy-risky"
+            self.assertIs(row["process_shape_grant_requested"], requested)
+            self.assertEqual(row["process_shape_grants_sha256"], report["process_shape_grants_sha256"])
+            receipt = row["candidate"]["native_receipt"]
+            self.assertEqual(receipt["status"], "matched")
+            self.assertIs(receipt["process_shape_read_allowed"], allowed)
+            self.assertEqual(row["verdict"], "PASS" if allowed else "FAIL")
+            if not allowed:
+                self.assertTrue(receipt["execution_failed"])
+        for name, wrong in (("granted", False), ("default", True)):
+            project = dest / name / "balanced/candidate/project"
+            result = runner.observe_native_receipt(project, first["entry"], "balanced",
+                                                   next(r["candidate"]["exit_code"] for r in rows
+                                                        if r["id"] == name and r["policy"] == "balanced"),
+                                                   [], [], (0, time.time_ns()), expected_process_shape=wrong)
+            self.assertEqual(result["status"], "mismatch")
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for native process grants")
+    def test_native_process_shape_rechecks_preparation_receipts_and_replay_arguments(self):
+        source = self.root / "input.json"
+        first = case("cli")
+        first["files"]["cli.js"] = first["files"]["main.js"]
+        first["files"]["main.js"] = "console.log(process.argv[2]);\n"
+        first["args"] = ["42", "--private-value"]
+        source.write_bytes(runner.encoded(corpus(first, {**first, "id": "plain", "entry": "cli.js", "args": []})))
+        prep, dest = self.root / "prep", self.root / "checked"
+        common = ["--bin", NATIVE_BIN, "--node", str(self.node)]
+        grant = ["--grant-process-shape", "cli"]
+        with patch("sys.stdout"):
+            self.assertEqual(runner.main([*common, "--corpus", str(source), "--case", "cli", "--case", "plain",
+                                          *grant, "--prepare-only", "--artifacts-dir", str(prep)]), 0)
+        data = (prep / "preparation.json").read_bytes()
+        self.assertIs(json.loads(data)["execution_performed"], False)
+        prepared = ["--prepared-project", str(prep), "sha256:" + hashlib.sha256(data).hexdigest()]
+        for changed in ([], ["--grant-process-shape", "plain"], [*grant, "--grant-process-shape", "plain"]):
+            with self.subTest(changed=changed), patch("sys.stdout"):
+                self.assertEqual(runner.main([*common, *prepared, *changed, "--artifacts-dir", str(dest)]), 2)
+            self.assertFalse(dest.exists())
+        with patch("sys.stdout"):
+            self.assertEqual(runner.main([*common, *prepared, *grant, "--verify-native-ledger",
+                                          "--verify-native-replay", "--artifacts-dir", str(dest)]), 0)
+        report = runner.read_manifest(dest / "report.json")
+        self.assertEqual(report["native_ledger_counts"]["balanced"]["matched"], 2)
+        self.assertEqual(report["native_replay_counts"]["balanced"]["matched"], 2)
+        self.assertNotIn("--private-value", (dest / "observations.jsonl").read_text())
+        leg = report["results"][0]["candidate"]
+        candidate = dest / "cli/candidate"
+        run_key = (candidate / "replay/run.pub").read_text().strip()
+        with self.assertRaisesRegex(ValueError, "process authority or arguments"):
+            runner.replay_inputs(candidate, candidate / "project", leg, run_key, ["42"])
+        stale = {**leg, "native_receipt": {**leg["native_receipt"], "process_shape_read_allowed": False}}
+        with self.assertRaisesRegex(ValueError, "process authority or arguments"):
+            runner.replay_inputs(candidate, candidate / "project", stale, run_key, first["args"])
+
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
     def test_native_replay_checks_authenticated_timeline_policy_and_isolated_execution(self):
         dest = self.root / "private"
