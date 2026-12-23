@@ -920,6 +920,82 @@ def test_native_node_resolution_distinguishes_equal_output_routes_and_bounds_obs
     assert not limited["references"]["reference"]["observation"]["output_complete"]
 
 
+def test_native_node_resolution_checks_ordered_commonjs_search_paths(tmp_path, native_scanner_binary):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    (project / "src").mkdir()
+    (project / "unused.cjs").write_text('throw new Error("metadata is not a load");\n')
+    (project / "src/check.cjs").write_text(
+        'require.resolve("leaf", {paths:["node_modules/@fixture/dual", "."]});\n'
+        'require.resolve("leaf", {paths:[".", "node_modules/@fixture/dual"]});\n'
+        'require.resolve("../unused.cjs", {paths:[__dirname]});\n'
+        'require.resolve("./unused.cjs", {paths:["missing", "."]});\n'
+        'try { require.resolve("leaf", {paths:[]}); } catch (e) { console.log(e.code); }\n'
+        'console.log(require.resolve("node:fs", {paths:[]}));\n')
+    request = project_request(tmp_path, "src/check.cjs", ["src", "unused.cjs"])
+    inputs = runner.capture_project(project, request, include_installed=True)
+    case, = inputs["cases"]
+    case["expected"]["stdout"] = "MODULE_NOT_FOUND\nnode:fs\n"
+    node = runner.executable("node")
+    output = tmp_path / "comparison"
+    report = runner.run_corpus(inputs, native_scanner_binary, node, output,
+                               verify_node_resolution=True, verify_native_replay=True)
+    row, = report["results"]
+    assert report["verdict"] == "PASS", row
+    assert row["candidate"]["native_replay"]["status"] == "matched"
+    proof = row["module_graph_review"]["node_resolution"]
+    assert proof["search_path_requests"] == 6 and proof["edges"] == 7
+    assert proof["references"]["reference"]["matched"] == 7
+    assert "leaf" not in json.dumps(proof) and str(tmp_path) not in json.dumps(proof)
+    assert json.loads((output / "observations.jsonl").read_bytes())["module_graph_review"]["node_resolution"] == proof
+    folder = output / case["id"] / "graph-review"
+    answers = runner.read_manifest(folder / "reference-resolution/execution/stdout.log")
+    inner = ["file", "node_modules/@fixture/dual/node_modules/leaf/index.js"]
+    outer = ["file", "node_modules/leaf/index.js"]
+    assert answers == [inner, outer, ["file", "unused.cjs"], ["error", "MODULE_NOT_FOUND"],
+                       ["file", "unused.cjs"], ["error", "MODULE_NOT_FOUND"], ["builtin", "fs"]]
+
+    # The guest prints neither filename. Only independent resolution can
+    # detect this change in package selection.
+    graph = runner.read_manifest(folder / "replay/execution/stdout.log")
+    edge = graph["edges"][0]
+    edge["commonjs_search"]["paths"].reverse()
+    limits = {"cancellation": runner.Cancellation(), "wall_time_ms": 10000}
+    stale = runner.compare_node_resolution(graph, case, {"reference": node}, tmp_path / "stale", limits, ())
+    check = stale["references"]["reference"]
+    assert stale["status"] == "mismatch" and check["first_mismatch"] == 0 and check["matched"] == 6
+    assert stale["requests_sha256"] != proof["requests_sha256"]
+    assert stale["expected_sha256"] == proof["expected_sha256"]
+    assert runner.read_manifest(tmp_path / "stale/reference-resolution/execution/stdout.log")[0] == outer
+
+    for fields in ({"kind": "require"}, {"kind": "static_import"}, {"dirname_request": True},
+                   {"commonjs_search": {"kind": "lookup_paths"}}, {"commonjs_search": None},
+                   {"commonjs_search": {"kind": "paths", "paths": [], "other": 1}}):
+        assert runner.node_lookup({**edge, **fields}, Path("."), case["files"]) is None
+    # Relative requests are contained by each search directory's project,
+    # even with a nested entrypoint and a different importer directory.
+    relative = graph["edges"][2]
+    relative["commonjs_search"]["paths"] = [""]
+    refused = runner.compare_node_resolution(graph, case, {"reference": node}, tmp_path / "bad", limits, ())
+    assert refused == {"status": "unsupported_edge", "edge_index": 2}
+    assert not (tmp_path / "bad").exists()
+
+
+def test_node_search_paths_rebase_only_canonical_directories():
+    root = Path("packages/app")
+    search = {"kind": "paths", "paths": ["deps", "", "deps"]}
+    assert runner.node_search_paths(search, root, "leaf") == [
+        "packages/app/deps", "packages/app", "packages/app/deps"]
+    assert runner.node_search_paths(search, root, "./file") is None
+    assert runner.node_search_paths({"kind": "paths", "paths": [""]}, root, "../outside") is None
+    assert runner.node_search_paths({"kind": "paths", "paths": []}, root, "leaf") == []
+    assert runner.node_search_paths({"kind": "paths", "paths": [""] * 32}, root, "leaf") == ["packages/app"] * 32
+    for paths in (".", [None], [""] * 33, [".."], ["/abs"], ["."], ["a//b"], ["a/../b"],
+                  ["a\\b"], ["a/.beads"], ["a/.Franken-Node"], ["a/FRANKEN_NODE.toml"],
+                  ["bad\x7f"], ["a/" * 64 + "b"], ["x" * 1025]):
+        assert runner.node_search_paths({"kind": "paths", "paths": paths}, root, "leaf") is None
+
+
 def test_native_node_resolution_checks_urls_without_loading_targets(tmp_path, native_scanner_binary):
     project, cache, archives = fixture(tmp_path)
     invoke(project, cache, archives)

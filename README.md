@@ -4922,14 +4922,22 @@ exactly. A URL may point to a directory or missing file.
 Resolving it never loads that target or proves that it can be imported.
 Ordinary imports still require a matching file or supported resolution error.
 
+For `require.resolve(name, {paths: [...]})`, Node receives the original
+importer and the captured search directories in order. An empty list
+stays empty. An empty directory name in the graph denotes the project
+root. For a relative filename the native graph records a separate lookup
+per directory, including misses and alternatives the guest may never try.
+The comparison checks each of those lookups independently.
+
 The check cannot discover omitted edges or tell whether execution takes a
-conditional branch. An empty graph, an unsupported request such as a custom
-search path or external URL, an incomplete probe or a mismatch stops that
+conditional branch. An empty graph, an unsupported request such as
+`require.resolve.paths()` or an external URL, an incomplete probe or a mismatch stops that
 case before its guests run. Use the flag at comparison time, including with
 `--prepared-project`. Preparation itself never starts Node.
 
 See `module_graph_review.node_resolution` in the report or
-`observations.jsonl`. Its `url_requests` count is included in `edges`.
+`observations.jsonl`. Its `url_requests` and `search_path_requests` counts
+are included in `edges`.
 A reference's `first_mismatch` is a zero-based index
 into the native graph's `edges` and the corresponding answer array in
 `<case>/graph-review/reference-resolution/execution/stdout.log`. The
