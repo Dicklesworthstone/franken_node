@@ -41,6 +41,8 @@ first lookup, and all refreshes before any reference or native guest starts.
 Native execution still checks policy.
 Use --require-native-receipt on capture and replay to check the native run
 against a fresh execution receipt in the initialized project's state store.
+Use --verify-native-ledger to authenticate the signed decision for that
+receipt or report a signed preflight refusal without retrying the guest.
 Use --audit-native-worker to compare the fleet inventory, retained incident
 records and both runtime audits for the worker and its local provider calls.
 Use --frozen-modules to run the native resolver on a captured source graph.
@@ -94,11 +96,12 @@ import platform
 import posixpath
 import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 import time
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
@@ -2362,6 +2365,174 @@ def project_public_key(project: Path) -> str:
     if not re.fullmatch(r"[a-f0-9]{64}", key):
         raise ValueError("invalid project public key")
     return key
+
+
+LEDGER_DB = "evidence-ledger.db"
+
+
+def ledger_snapshot(workspace: Path, entry_dir: PurePosixPath) -> tuple[Path, dict[str, bytes]] | None:
+    """Look along the same project ancestry as the execution receipt. Never open live SQLite."""
+    snapshot = None
+    with ExitStack() as stack:
+        root = workspace
+        parent = stack.enter_context(locked.open_directory(workspace))
+        for component in (".", *entry_dir.parts):
+            if component != ".":
+                root /= component
+                parent = stack.enter_context(locked.open_directory(component, parent))
+            try:
+                hidden = stack.enter_context(locked.open_directory(".franken-node", parent))
+                state = stack.enter_context(locked.open_directory("state", hidden))
+            except FileNotFoundError:
+                continue
+            files = {}
+            for name in (LEDGER_DB, LEDGER_DB + "-wal", LEDGER_DB + "-journal", LEDGER_DB + "-shm"):
+                try:
+                    info = os.stat(name, dir_fd=state, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or name.endswith("-journal"):
+                    raise ValueError("unexpected ledger file")
+                # The shared memory index is transient. SQLite reconstructs it from the WAL.
+                if not name.endswith("-shm"):
+                    files[name] = locked.read_file(Path(name), MAX_MANIFEST_BYTES, dir_fd=state)
+                elif not files:
+                    raise ValueError("orphaned ledger index")
+            if files:
+                if snapshot is not None or not files.get(LEDGER_DB):
+                    raise ValueError("ambiguous or incomplete ledger")
+                snapshot = root, files
+    return snapshot
+
+
+def single_ledger_entry(path: Path, cancellation: Cancellation) -> bytes:
+    """Extract one unmodified JSON row from a private copy for native verification."""
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        db.execute("PRAGMA trusted_schema = OFF")
+        if hasattr(db, "setlimit"):
+            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_MANIFEST_BYTES)
+        deadline = time.monotonic() + 1
+        db.set_progress_handler(lambda: cancellation.signum is not None or time.monotonic() >= deadline, 1000)
+        schema = db.execute("SELECT type, rootpage FROM sqlite_schema WHERE name='evidence_entries'").fetchall()
+        if len(schema) != 1 or schema[0][0] != "table" or schema[0][1] <= 0:
+            raise ValueError("expected an evidence table")
+        rows = db.execute("SELECT entry_json FROM evidence_entries NOT INDEXED LIMIT 2").fetchall()
+        if len(rows) != 1 or not isinstance(rows[0][0], str):
+            raise ValueError("expected one decision")
+        raw = rows[0][0].encode("utf-8")
+        if not raw or len(raw) > MAX_MANIFEST_BYTES or b"\n" in raw or b"\r" in raw:
+            raise ValueError("expected one bounded JSON line")
+        return raw
+
+
+def verified_ledger_head(report: dict, expected: str | None) -> str:
+    head = report["head_hash"]
+    if not (report["schema_version"] == "franken-node/verify-transparency-log-cli/v1"
+            and report["command"] == "verify.transparency-log" and report["status"] == "valid"
+            and type(report["total_entries"]) is int and report["total_entries"] == 1
+            and type(report["total_errors"]) is int and report["total_errors"] == 0
+            and report["signatures_verified"] is True and report["chain_links_authenticated"] is True
+            and report["checkpoint_verified"] is (expected is not None)
+            and all(report[key] == [] for key in ("hash_chain_errors", "signature_errors",
+                                                  "unbound_signature_entries", "checkpoint_errors"))
+            and re.fullmatch(r"[a-f0-9]{64}", head) and (expected is None or expected == head)):
+        raise ValueError("ledger verification failed")
+    return head
+
+
+def signed_run_decision(doc: dict, project: Path, entry: str, policy: str, leg: dict,
+                        window_ns: tuple[int, int]) -> dict:
+    """Bind the authenticated decision to this invocation. Export only known categories."""
+    payload = doc["payload"]
+    when = receipt_time_ns(doc["decision_time"])
+    if not (window_ns[0] <= when <= window_ns[1] and type(doc["timestamp_ms"]) is int
+            and doc["timestamp_ms"] == when // 1_000_000 and doc["decision_id"] == doc["entry_id"]
+            and doc["prev_entry_hash"] == "" and payload["app_path"] == entry):
+        raise ValueError("decision does not match invocation")
+    receipt = leg["native_receipt"]
+    if doc["schema_version"] == "franken-node/run-preflight-denial-evidence/v1":
+        verdict = payload["verdict"]
+        kinds = {}
+        if not (doc["decision_kind"] == "deny" and payload["policy_mode"] == policy
+                and receipt["status"] == "missing" and leg["exit_code"] == 1
+                and verdict["status"] == "blocked" and isinstance(verdict["violations"], list)
+                and verdict["violations"]):
+            raise ValueError("inconsistent preflight denial")
+        for violation in verdict["violations"]:
+            kind = violation["kind"]
+            if kind not in {"registry_corrupt", "artifact_mismatch", "untracked", "revoked", "quarantined",
+                            "sentinel_quarantined", "revocation_stale", "registry_missing", "high_risk"}:
+                raise ValueError("unknown trust violation")
+            kinds[kind] = kinds.get(kind, 0) + 1
+        return {"status": "preflight_denied", "violation_kinds": kinds}
+
+    if receipt["status"] != "matched":
+        raise ValueError("missing matching execution receipt")
+    with locked.open_directory(project) as root:
+        day, name, raw = read_receipt_store(root, initialized=True)
+    record = json.loads(raw, object_pairs_hook=unique_pairs)
+    path = project.resolve() / ".franken-node/state/execution-receipts" / day / name
+    if not (doc["schema_version"] == "franken-node/run-decision-evidence/v1"
+            and doc["decision_id"] == name[:-5] and digest(raw) == receipt["sha256"]
+            and payload["receipt_hash"] == record["receipt_hash"] and payload["receipt_path"] == str(path)
+            and payload["profile"] == policy and payload["runtime"] == "franken_engine"
+            and type(payload["exit_code"]) is int and payload["exit_code"] == leg["exit_code"]
+            and doc["decision_kind"] in ("admit", "deny", "quarantine", "escalate")):
+        raise ValueError("decision does not match execution receipt")
+    return {"status": "matched", "decision_kind": doc["decision_kind"]}
+
+
+def verify_project_ledger(binary: Path, candidate: Path, limits: dict, leg: dict, entry_dir: PurePosixPath,
+                          entry: str, policy: str, window_ns: tuple[int, int], run_key: str) -> dict:
+    workspace = candidate / "project"
+    directory = candidate / "native-ledger"
+    cancellation = limits["cancellation"]
+    result = {"status": "invalid", "public_key_sha256": digest(bytes.fromhex(run_key))}
+    try:
+        if cancellation.signum is not None:
+            return {**result, "status": "cancelled"}
+        if (leg["outcome"] not in ("completed", "runtime_failed") or not leg["output_complete"]
+                or not leg["stdin_delivery_complete"]):
+            return {**result, "status": "incomplete"}
+        snapshot = ledger_snapshot(workspace, entry_dir)
+        if snapshot is None:
+            return {**result, "status": "missing"}
+        project, files = snapshot
+        directory.mkdir(mode=0o700)
+        for name, data in files.items():
+            with (directory / name).open("xb") as target:
+                target.write(data)
+        raw = single_ledger_entry(directory / LEDGER_DB, cancellation)
+        with (directory / "decision.jsonl").open("xb") as target:
+            target.write(raw + b"\n")
+        with (directory / "run.pub").open("x", encoding="ascii") as target:
+            target.write(run_key + "\n")
+        # Cross-check the extracted row against the native reader's head. This
+        # is a local consistency check, not an independently retained checkpoint.
+        head = None
+        for label, source in (("database", LEDGER_DB), ("decision", "decision.jsonl")):
+            command = [str(binary), "verify", "transparency-log", source, "--public-key", "run.pub", "--json"]
+            if head is not None:
+                command.extend(["--expected-head-hash", head])
+            check = supervise(command, directory / label, cwd=directory, env=candidate_environment(candidate), **limits)
+            result[label] = transcript_leg(observation(check))
+            if cancellation.signum is not None:
+                return {**result, "status": "cancelled"}
+            if (not check["output_complete"] or not check["stdin_delivery_complete"]
+                    or check["outcome"] not in ("completed", "runtime_failed")):
+                return {**result, "status": "incomplete"}
+            if check["runtime_exit_code"] != 0:
+                return result
+            head = verified_ledger_head(read_manifest(Path(check["stdout_path"])), head)
+        if (ledger_snapshot(workspace, entry_dir) != snapshot or project_public_key(workspace) != run_key
+                or locked.read_file(directory / "run.pub", 65) != (run_key + "\n").encode()
+                or locked.read_file(directory / "decision.jsonl", MAX_MANIFEST_BYTES + 1) != raw + b"\n"):
+            return result
+        decision = signed_run_decision(json.loads(raw, object_pairs_hook=unique_pairs), project,
+                                       entry, policy, leg, window_ns)
+        return {**result, "head_hash": head, **decision}
+    except (OSError, sqlite3.Error, locked.Refusal, KeyError, TypeError, ValueError, RecursionError, OverflowError):
+        return {**result, "status": "cancelled" if cancellation.signum is not None else "invalid"}
 
 
 def replay_timeline(record: dict) -> list[dict]:
