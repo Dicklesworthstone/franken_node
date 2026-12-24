@@ -237,14 +237,82 @@ def test_order_statistics_match_exact_binomial_tail_counts(n, percentile):
 
 @pytest.mark.skipif(not hasattr(os, "wait4"), reason="POSIX wait4 required for ru_maxrss")
 def test_run_once_with_rusage_reports_positive_rss(tmp_path):
-    elapsed_ms, maxrss_kb, completed = bench._run_once_with_rusage(
+    trial = bench._run_once_with_rusage(
         [sys.executable, "-c", "buf = bytearray(4 * 1024 * 1024); print(len(buf))"],
         tmp_path,
     )
-    assert completed.returncode == 0
-    assert completed.stdout.strip() == b"4194304"
-    assert elapsed_ms > 0.0
-    assert maxrss_kb > 1024
+    assert trial.completed.returncode == 0
+    assert trial.completed.stdout.strip() == b"4194304"
+    assert trial.elapsed_ms > 0.0
+    assert trial.maxrss_kb > 1024
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux task high-water mark")
+def test_peak_rss_tracks_the_child_even_with_a_larger_driver(tmp_path):
+    # Read the kernel's post-exec high-water mark inside the target. Neither
+    # the harness nor its caller knows the number we expect in advance.
+    program = """
+import sys
+payload = bytearray(int(sys.argv[1]) << 20)
+with open('/proc/self/status') as status:
+    print(next(line.split()[1] for line in status if line.startswith('VmHWM:')))
+"""
+    driver = bytearray(80 << 20)
+    peaks = []
+    for size in (8, 40, 8):
+        trial = bench._run_once_with_rusage([sys.executable, "-IS", "-c", program, str(size)], tmp_path)
+        actual = trial.maxrss_kb
+        child = trial.completed
+        assert child.returncode == 0, child.stderr
+        assert abs(actual - int(child.stdout)) < 2048
+        assert 0 < trial.launcher_rss_kb < actual
+        peaks.append(actual)
+    assert peaks[1] > max(peaks[0], peaks[2]) + 24 * 1024
+    assert max(peaks) * 1024 < len(driver)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux isolated launcher")
+@pytest.mark.parametrize("env", [{}, {"LC_CTYPE": "C"}, {"LC_CTYPE": ""}])
+def test_rss_launcher_does_not_export_its_python_locale(tmp_path, env):
+    # A second Python interpreter could mask the change by coercing it again.
+    command = ["/usr/bin/env", "-0"]
+    expected = subprocess.check_output(command, cwd=tmp_path, env=env, timeout=5)
+    trial = bench._run_once_with_rusage(command, tmp_path, env=env)
+    assert trial.completed.returncode == 0
+    assert trial.completed.stdout == expected
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux isolated launcher")
+def test_measurement_preserves_target_clock_streams_cwd_and_status(tmp_path, monkeypatch):
+    program = """
+import os, sys, time
+assert os.getcwd() == sys.argv[1]
+assert os.environ['TRIAL'] == sys.argv[2]
+os.write(1, b'out' + bytes([0, 255]))
+os.write(2, b'err' + bytes([254]))
+time.sleep(0.03)
+sys.exit(23)
+"""
+    argv = [sys.executable, "-IS", "-c", program, str(tmp_path), "a b $c"]
+    trial = bench._run_once_with_rusage(argv, tmp_path, env={"TRIAL": argv[-1]})
+    assert trial.elapsed_ms >= 30
+    child = trial.completed
+    assert child.args == argv
+    assert child.returncode == 23
+    assert child.stdout == b"out\x00\xff"
+    assert child.stderr == b"err\xfe"
+    with pytest.raises(FileNotFoundError):
+        bench._run_once_with_rusage([str(tmp_path / "absent")], tmp_path)
+    signal_exit = bench._run_once_with_rusage(
+        [sys.executable, "-IS", "-c", "import os; os.kill(os.getpid(), 15)"], tmp_path
+    )
+    assert signal_exit.completed.returncode == -15
+    monkeypatch.setattr(bench, "RUN_TIMEOUT_SECONDS", 0.5)
+    sleepy = [sys.executable, "-IS", "-c", "import time; print('started', flush=True); time.sleep(20)"]
+    with pytest.raises(subprocess.TimeoutExpired) as expired:
+        bench._run_once_with_rusage(sleepy, tmp_path)
+    assert expired.value.cmd == sleepy
+    assert expired.value.output == b"started\n"
 
 
 def test_ed25519_report_signing_and_tamper_rejection():
@@ -467,6 +535,11 @@ def test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt(tmp_path):
         assert fn_rt["warm_dispatch"]["p95_ms"] >= fn_rt["warm_dispatch"]["p50_ms"]
         assert fn_rt["warm_dispatch"]["p99_ms"] >= fn_rt["warm_dispatch"]["p95_ms"]
         assert fn_rt["rss_kb"]["max_kb"] > 0
+        if sys.platform == "linux":
+            for measured in entry["runtimes"].values():
+                assert measured["cold_launcher_rss_kb"] > 0
+                assert len(measured["rss_kb"]["launcher_samples_kb"]) == 3
+                assert all(kb > 0 for kb in measured["rss_kb"]["launcher_samples_kb"])
         if report["host"]["bun_available"]:
             assert "bun" in entry["runtimes"]
             assert "bun_median_ms" in entry

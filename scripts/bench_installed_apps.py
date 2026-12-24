@@ -224,9 +224,11 @@ def trial(argv: list[str]) -> dict:
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_FSIZE, (48 << 20, 48 << 20))
-    ms, rss, result = bench._run_once_with_rusage(argv, Path("/project"))
+    sample = bench._run_once_with_rusage(argv, Path("/project"))
+    result = sample.completed
     return {
-        "exit": result.returncode, "ms": ms, "peak_rss_kib": rss,
+        "exit": result.returncode, "ms": sample.elapsed_ms, "peak_rss_kib": sample.maxrss_kb,
+        "launcher_rss_kib": sample.launcher_rss_kb,
         "bytes": len(result.stdout), "sha256": hashlib.sha256(result.stdout).hexdigest(),
         "stderr_bytes": len(result.stderr),
         "diagnostic": result.stderr[:768].decode(errors="replace"),

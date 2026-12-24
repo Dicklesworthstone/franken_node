@@ -20,7 +20,9 @@ Rules:
     The signed report keeps the Bun result separate from the HC-003 verdict.
   * Each runtime records cold-start latency + RSS, warm-dispatch p50/p95/p99
     with exact distribution-free binomial order-statistic confidence intervals,
-    and per-invocation peak RSS (`ru_maxrss` via `os.wait4`).
+    and per-invocation peak RSS (`ru_maxrss` via `os.wait4`). Linux records
+    the launcher's resident footprint alongside each sample. Peaks at or
+    below that footprint are upper bounds on the target's own usage.
   * A PASS requires all workloads, distinct runtimes, and a candidate with
     embedded source revisions. A failed trial preserves the other observations
     and excludes the incomplete workload from latency comparisons.
@@ -43,6 +45,7 @@ import platform
 import random
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -52,7 +55,7 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 BUDGETS_PATH = ROOT / "perf" / "budgets.toml"
@@ -392,17 +395,95 @@ def _normalize_ru_maxrss_kb(raw_maxrss: int) -> int:
     return int(raw_maxrss)
 
 
+class RuntimeTrial(NamedTuple):
+    elapsed_ms: float
+    maxrss_kb: int
+    completed: subprocess.CompletedProcess[bytes]
+    launcher_rss_kb: int | None = None
+
+
+# Linux can charge the pre-exec address space to the child's ru_maxrss.
+# Spawn from a fresh, isolated interpreter with no benchmark or site imports.
+# Only this small program's stdout carries measurements. The target gets
+# regular files for both streams so even large outputs cannot block wait4.
+_LINUX_TRIAL = """
+import os, sys, time
+out, err, pipe, xfsz = map(int, sys.argv[1:5])
+locale, argv = sys.argv[5], sys.argv[6:]
+if locale:
+    os.environ['LC_CTYPE'] = locale.partition('=')[2]
+else:
+    os.environ.pop('LC_CTYPE', None)
+actions = [(os.POSIX_SPAWN_DUP2, out, 1), (os.POSIX_SPAWN_DUP2, err, 2),
+           (os.POSIX_SPAWN_CLOSE, out), (os.POSIX_SPAWN_CLOSE, err)]
+try:
+    start = time.perf_counter_ns()
+    pid = os.posix_spawnp(argv[0], argv, os.environ, file_actions=actions, setsigdef=(pipe, xfsz))
+except OSError as exc:
+    print('error', exc.errno)
+else:
+    _, status, usage = os.wait4(pid, 0)
+    elapsed = time.perf_counter_ns() - start
+    with open('/proc/self/status') as fields:
+        resident_kb = int(next(line.split()[1] for line in fields if line.startswith('VmHWM:')))
+    print(elapsed, usage.ru_maxrss, os.waitstatus_to_exitcode(status), resident_kb)
+"""
+
+
+def _linux_trial(argv: list[str], cwd: Path, env: dict[str, str] | None) -> RuntimeTrial:
+    # CPython can coerce a missing or C locale during interpreter startup.
+    # Preserve the distinction between an absent variable and an empty one.
+    environ = os.environ if env is None else env
+    locale = f"LC_CTYPE={environ['LC_CTYPE']}" if "LC_CTYPE" in environ else ""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        launcher = [
+            sys.executable, "-IS", "-c", _LINUX_TRIAL,
+            str(out.fileno()), str(err.fileno()), str(int(signal.SIGPIPE)), str(int(signal.SIGXFSZ)),
+            locale, *argv,
+        ]
+        with subprocess.Popen(
+            launcher, cwd=cwd, env=env, pass_fds=(out.fileno(), err.fileno()),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        ) as proc:
+            try:
+                record, diagnostic = proc.communicate(timeout=RUN_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired as exc:
+                # The launcher and the timed process share this private group.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                out.seek(0)
+                err.seek(0)
+                raise subprocess.TimeoutExpired(
+                    argv, RUN_TIMEOUT_SECONDS, output=out.read(), stderr=err.read()
+                ) from exc
+        if proc.returncode:
+            raise OSError(f"RSS launcher failed ({proc.returncode}): {diagnostic[-600:].decode(errors='replace')}")
+        if record.startswith(b"error "):
+            errno = int(record.split()[1])
+            raise OSError(errno, os.strerror(errno), argv[0])
+        elapsed_ns, rss_kb, code, launcher_kb = map(int, record.split())
+        out.seek(0)
+        err.seek(0)
+        completed = subprocess.CompletedProcess(argv, code, stdout=out.read(), stderr=err.read())
+        return RuntimeTrial(elapsed_ns / 1e6, rss_kb, completed, launcher_kb)
+
+
 def _run_once_with_rusage(
     argv: list[str], cwd: Path, env: dict[str, str] | None = None
-) -> tuple[float, int, subprocess.CompletedProcess[bytes]]:
+) -> RuntimeTrial:
     """Execute `argv` and capture wall-clock ms + child peak RSS (`ru_maxrss` KiB)."""
+    if sys.platform == "linux":
+        return _linux_trial(argv, cwd, env)
     if not hasattr(os, "wait4"):
         start = time.perf_counter_ns()
         completed = subprocess.run(
             argv, cwd=cwd, env=env, capture_output=True, timeout=RUN_TIMEOUT_SECONDS, check=False
         )
         elapsed_ms = (time.perf_counter_ns() - start) / 1e6
-        return elapsed_ms, 0, completed
+        return RuntimeTrial(elapsed_ms, 0, completed)
 
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
         timed_out = threading.Event()
@@ -443,12 +524,12 @@ def _run_once_with_rusage(
             stdout=stdout_bytes,
             stderr=stderr_bytes,
         )
-        return elapsed_ms, _normalize_ru_maxrss_kb(int(rusage.ru_maxrss)), completed
+        return RuntimeTrial(elapsed_ms, _normalize_ru_maxrss_kb(int(rusage.ru_maxrss)), completed)
 
 
 def _run_once(argv: list[str], cwd: Path) -> tuple[float, subprocess.CompletedProcess[bytes]]:
-    elapsed_ms, _, completed = _run_once_with_rusage(argv, cwd)
-    return elapsed_ms, completed
+    trial = _run_once_with_rusage(argv, cwd)
+    return trial.elapsed_ms, trial.completed
 
 
 def _setup_workspace(
@@ -814,7 +895,7 @@ def _measure_in(
         schedule = [
             rng.sample(active_runtimes, k=len(active_runtimes)) for _ in range(warmup + runs)
         ]
-        cold_runs: dict[str, tuple[float, int, subprocess.CompletedProcess[bytes]]] = {}
+        cold_runs: dict[str, RuntimeTrial] = {}
         for runtime in cold_order:
             rt_env = franken_env if runtime == "franken-node" else None
             try:
@@ -830,8 +911,8 @@ def _measure_in(
         if name in results:
             continue
 
-        _, _, reference = cold_runs["node"]
-        _, _, candidate = cold_runs["franken-node"]
+        reference = cold_runs["node"].completed
+        candidate = cold_runs["franken-node"].completed
         entry: dict[str, Any] = {
             "node_stdout": reference.stdout.decode(errors="replace").strip(),
             "node_exit_code": reference.returncode,
@@ -840,7 +921,7 @@ def _measure_in(
         }
         bun_mismatch = False
         if bun:
-            _, _, bun_proc = cold_runs["bun"]
+            bun_proc = cold_runs["bun"].completed
             entry["bun_stdout"] = bun_proc.stdout.decode(errors="replace").strip()
             entry["bun_exit_code"] = bun_proc.returncode
             bun_mismatch = bun_proc.returncode != 0 or bun_proc.stdout != reference.stdout
@@ -855,7 +936,7 @@ def _measure_in(
             entry["detail"] = (
                 "runtime output/exit differs from node; latency not measured "
                 f"(node exit {reference.returncode}, franken exit {candidate.returncode}"
-                + (f", bun exit {cold_runs['bun'][2].returncode})" if bun else ")")
+                + (f", bun exit {cold_runs['bun'].completed.returncode})" if bun else ")")
             )
             entry["franken_stderr_tail"] = candidate.stderr.decode(errors="replace")[-600:]
             results[name] = entry
@@ -863,18 +944,20 @@ def _measure_in(
 
         samples_ms: dict[str, list[float]] = {rt: [] for rt in active_runtimes}
         samples_rss_kb: dict[str, list[int]] = {rt: [] for rt in active_runtimes}
+        launcher_rss_kb: dict[str, list[int]] = {rt: [] for rt in active_runtimes}
         for iteration, perm in enumerate(schedule):
             # Randomized permutation per iteration prevents drift/periodic host
             # load from systematically favoring any runtime in the triad.
             for runtime in perm:
                 rt_env = franken_env if runtime == "franken-node" else None
                 try:
-                    elapsed_ms, maxrss_kb, completed = _run_once_with_rusage(
+                    trial = _run_once_with_rusage(
                         argvs[runtime], workspace, env=rt_env
                     )
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     entry["detail"] = f"{runtime} {script} failed mid-measurement ({exc})"
                     break
+                completed = trial.completed
                 if completed.returncode != 0 or completed.stdout != reference.stdout:
                     entry.update({
                         "detail": f"{runtime} {script} failed or drifted mid-measurement (exit {completed.returncode})",
@@ -885,8 +968,10 @@ def _measure_in(
                     })
                     break
                 if iteration >= warmup:
-                    samples_ms[runtime].append(elapsed_ms)
-                    samples_rss_kb[runtime].append(maxrss_kb)
+                    samples_ms[runtime].append(trial.elapsed_ms)
+                    samples_rss_kb[runtime].append(trial.maxrss_kb)
+                    if trial.launcher_rss_kb is not None:
+                        launcher_rss_kb[runtime].append(trial.launcher_rss_kb)
             if "detail" in entry:
                 entry.update({
                     "verdict": "INVALID",
@@ -903,13 +988,17 @@ def _measure_in(
         ci_low, ci_high = bootstrap_ratio_ci(samples_ms["franken-node"], samples_ms["node"])
         runtimes_summary = {
             rt: summarize_runtime_samples(
-                cold_start_ms=cold_runs[rt][0],
-                cold_maxrss_kb=cold_runs[rt][1],
+                cold_start_ms=cold_runs[rt].elapsed_ms,
+                cold_maxrss_kb=cold_runs[rt].maxrss_kb,
                 warm_samples_ms=samples_ms[rt],
                 warm_rss_kb=samples_rss_kb[rt],
             )
             for rt in active_runtimes
         }
+        for rt, cold in cold_runs.items():
+            if cold.launcher_rss_kb is not None:
+                runtimes_summary[rt]["cold_launcher_rss_kb"] = cold.launcher_rss_kb
+                runtimes_summary[rt]["rss_kb"]["launcher_samples_kb"] = launcher_rss_kb[rt]
 
         entry.update(
             {
