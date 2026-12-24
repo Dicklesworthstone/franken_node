@@ -26,6 +26,9 @@ Rules:
   * A PASS requires all workloads, distinct runtimes, and a candidate with
     embedded source revisions. A failed trial preserves the other observations
     and excludes the incomplete workload from latency comparisons.
+  * `--include-load-controls` follows the scored suite with a fresh workspace
+    and live Node/Bun comparisons to separate module startup from file reads.
+    These diagnostics never count toward either speed verdict.
   * `--enforce-cold-start-budget <profile>` additionally enforces
     `perf/budgets.toml` (`min_iterations`, `warmup_iterations`, and
     `profiles.<profile>.cold_start_ms` on both the first launch and the
@@ -107,6 +110,29 @@ WORKLOADS: dict[str, str] = {
     ),
 }
 FS_READ_BYTES = 1 << 20
+
+# Keep the same observable work in the first five probes. In particular a
+# string containing CommonJS syntax should not cause a builtin to load.
+LOAD_CONTROLS = {
+    "plain": "console.log(42);\n",
+    "string_only": """const text = "require('fs')"; console.log(42);\n""",
+    "path_only": "require('path'); console.log(42);\n",
+    "fs_only": "require('fs'); console.log(42);\n",
+    "node_fs_only": "require('node:fs'); console.log(42);\n",
+}
+for _name, _file, _count in (
+    ("small_once", "records.txt", 1),
+    ("large_once", "bench-data.txt", 1),
+    ("large_eight", "bench-data.txt", 8),
+):
+    LOAD_CONTROLS[_name] = (
+        "const fs = require('fs');\n"
+        "let total = 0;\n"
+        f"for (let i = 0; i < {_count}; i++) {{\n"
+        f"  total += fs.readFileSync('{_file}', 'utf8').length;\n"
+        "}\n"
+        "console.log(total);\n"
+    )
 
 VENDORED_BENCH_PKG_JSON = json.dumps(
     {
@@ -377,6 +403,12 @@ def bun_speed_verdict(workloads: dict[str, Any]) -> str:
 def benchmark_exit_code(report: dict[str, Any], *, require_faster: bool, enforce_cold: bool) -> int:
     if report["verdict"] == "ERROR":
         return 2
+    if "load_controls" in report:
+        controls = report["load_controls"]["workloads"]
+        if controls.keys() != LOAD_CONTROLS.keys() or any(
+            bun_workload_verdict(entry) == "INVALID" for entry in controls.values()
+        ):
+            return 2
     if require_faster:
         if report.get("bun_verdict") not in ("PASS", "FAIL"):
             return 2
@@ -538,7 +570,9 @@ def _setup_workspace(
     policy: str,
     loopback_port: int,
     env: dict[str, str] | None = None,
-) -> None:
+    *,
+    load_controls: bool = False,
+) -> dict[str, str]:
     init = subprocess.run(
         [str(binary), "init", "--profile", policy, "--out-dir", "."],
         cwd=workspace,
@@ -569,10 +603,14 @@ def _setup_workspace(
     (pkg_dir / "package.json").write_text(VENDORED_BENCH_PKG_JSON, encoding="utf-8")
     (pkg_dir / "index.js").write_text(VENDORED_BENCH_PKG_INDEX, encoding="utf-8")
 
-    for name, source in WORKLOADS.items():
+    if load_controls:
+        (workspace / "records.txt").write_bytes(b"record!\n" * 1023 + b"last...")  # 8191 bytes
+    workloads = LOAD_CONTROLS if load_controls else WORKLOADS
+    for name, source in workloads.items():
         rendered = source.replace(LOOPBACK_PORT_PLACEHOLDER, str(loopback_port))
         (workspace / f"{name}.js").write_text(rendered, encoding="utf-8")
     (workspace / "bench-data.txt").write_text("x" * FS_READ_BYTES, encoding="utf-8")
+    return workloads
 
 
 def _compiled_revisions(binary: Path) -> tuple[str | None, str | None]:
@@ -826,6 +864,8 @@ def measure(
     runs: int,
     warmup: int,
     bun: str | None = None,
+    *,
+    load_controls: bool = False,
 ) -> tuple[dict[str, Any], bytes | None]:
     with (
         tempfile.TemporaryDirectory(prefix="fn-bench-vs-node-") as tmp,
@@ -844,9 +884,13 @@ def measure(
             server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
             server_thread.start()
             try:
-                _setup_workspace(workspace, binary, policy, loopback_port, env=franken_env)
+                workloads = _setup_workspace(
+                    workspace, binary, policy, loopback_port, env=franken_env,
+                    load_controls=load_controls,
+                )
                 measured = _measure_in(
-                    workspace, binary, node, policy, runs, warmup, bun=bun, franken_env=franken_env
+                    workspace, binary, node, policy, runs, warmup, bun=bun, franken_env=franken_env,
+                    workloads=workloads,
                 )
                 key_path = workspace / ".franken-node" / "keys" / "receipt-signing.key"
                 workspace_key = key_path.read_bytes() if key_path.is_file() else None
@@ -865,13 +909,15 @@ def _measure_in(
     warmup: int,
     bun: str | None = None,
     franken_env: dict[str, str] | None = None,
+    *,
+    workloads: dict[str, str],
 ) -> dict[str, Any]:
     results: dict[str, Any] = {}
     load_before = os.getloadavg()
     rng = random.Random(INTERLEAVE_SEED)
     active_runtimes = ["node", "franken-node"] + (["bun"] if bun else [])
 
-    for name in WORKLOADS:
+    for name in workloads:
         script = f"{name}.js"
         argvs: dict[str, list[str]] = {
             "node": [node, script],
@@ -1006,6 +1052,11 @@ def _measure_in(
                 "warmup": warmup,
                 "interleave_mode": "randomized_triad" if bun else "randomized_pair",
                 "interleave_seed": INTERLEAVE_SEED,
+                "sampling_order": {
+                    "cold": cold_order,
+                    "warmup": schedule[:warmup],
+                    "measured": schedule[warmup:],
+                },
                 "node_median_ms": round(statistics.median(samples_ms["node"]), 3),
                 "franken_median_ms": round(statistics.median(samples_ms["franken-node"]), 3),
                 "median_ratio": round(
@@ -1059,6 +1110,10 @@ def main() -> int:
     parser.add_argument("--no-bun", action="store_true", help="skip bun even if installed")
     parser.add_argument(
         "--require-bun", action="store_true", help="fail with ERROR if bun is not installed"
+    )
+    parser.add_argument(
+        "--include-load-controls", action="store_true",
+        help="after the six scored workloads, diagnose CommonJS load and read costs with live Bun and Node",
     )
     parser.add_argument(
         "--require-faster-than-bun",
@@ -1143,7 +1198,7 @@ def main() -> int:
             return 2
         signing_key_bytes = key_file.read_bytes()
 
-    require_bun = args.require_bun or args.require_faster_than_bun
+    require_bun = args.require_bun or args.require_faster_than_bun or args.include_load_controls
     if binary is None or node is None or (require_bun and bun is None):
         report["verdict"] = "ERROR"
         if binary is None:
@@ -1164,6 +1219,10 @@ def main() -> int:
             )
             measured, workspace_key = measure(binary, node, args.policy, runs, warmup, bun=bun)
             report.update(measured)
+            if args.include_load_controls:
+                report["load_controls"], _ = measure(
+                    binary, node, args.policy, runs, warmup, bun=bun, load_controls=True
+                )
             for label, path in (("franken_node", binary), ("node", node), ("bun", bun)):
                 if path and report["host"][f"{label}_sha256"] != sha256_file(Path(path)):
                     raise ValueError(f"{label} executable changed during measurement")
@@ -1235,6 +1294,18 @@ def main() -> int:
                 )
         if "bun_verdict" in report:
             print(f"  faster than Bun on every workload: {report['bun_verdict']}")
+        if "load_controls" in report:
+            print("  Diagnostic module load and file reads (unscored)")
+            for name, entry in report["load_controls"]["workloads"].items():
+                if entry["verdict"] == "INVALID":
+                    print(f"  {name:15s} INVALID  {entry['detail']}")
+                    continue
+                print(
+                    f"  {name:15s} node {entry['node_median_ms']:7.1f} ms"
+                    f"  bun {entry['bun_median_ms']:7.1f} ms"
+                    f"  franken {entry['franken_median_ms']:7.1f} ms"
+                    f"  rss {entry['runtimes']['franken-node']['rss_kb']['p50_kb']:6d} KiB"
+                )
         if "cold_start_budget" in report:
             cs = report["cold_start_budget"]
             print(

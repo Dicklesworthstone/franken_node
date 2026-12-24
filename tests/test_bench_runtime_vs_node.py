@@ -167,10 +167,11 @@ def test_strict_bun_exit_requires_both_incumbents_even_with_cold_start_canary():
 
 
 @pytest.mark.parametrize("bun_args", [("--no-bun",), ("--bun", "/nonexistent/bun")])
-def test_require_faster_than_bun_never_falls_back_to_pair(bun_args):
+@pytest.mark.parametrize("flag", ["--require-faster-than-bun", "--include-load-controls"])
+def test_required_triad_never_falls_back_to_pair(bun_args, flag):
     result = run_script(
         "--bin", sys.executable, "--node", sys.executable,
-        "--require-faster-than-bun", *bun_args, "--json",
+        flag, *bun_args, "--json",
     )
     report = json.loads(result.stdout)
     assert result.returncode == 2
@@ -473,10 +474,26 @@ def test_wrong_output_is_invalid_and_never_timed(tmp_path):
     for entry in report["workloads"].values():
         assert entry["verdict"] == "INVALID"
         assert "franken_samples_ms" not in entry
+    if shutil.which("bun"):
+        controls, _ = bench.measure(
+            fake, shutil.which("node"), "balanced", 3, 0,
+            bun=shutil.which("bun"), load_controls=True,
+        )
+        for entry in controls["workloads"].values():
+            assert entry["verdict"] == "INVALID"
+            assert entry["node_stdout"] == entry["bun_stdout"] != entry["franken_stdout"]
+            assert "franken_samples_ms" not in entry
+        # A requested diagnostic must fail closed even if the scored run passed.
+        scored = {"verdict": "PASS", "bun_verdict": "PASS", "load_controls": controls}
+        assert bench.benchmark_exit_code(scored, require_faster=True, enforce_cold=False) == 2
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="reference runtime node not installed")
-def test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt(tmp_path):
+@pytest.mark.parametrize("controls", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(shutil.which("bun") is None, reason="needs live Bun")),
+])
+def test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt(tmp_path, controls):
     node_bin = shutil.which("node")
     assert node_bin is not None
     shim = tmp_path / "franken-node"
@@ -510,6 +527,7 @@ def test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt(tmp_path):
         "--json",
         "--out",
         str(out_file),
+        *(["--include-load-controls"] if controls else []),
     )
     assert out_file.is_file()
     report = json.loads(result.stdout)
@@ -562,10 +580,35 @@ def test_triad_interleaved_e2e_all_six_workloads_and_signed_receipt(tmp_path):
             assert entry[interval] == [ratios[49], ratios[1949]]
     assert report["workloads"]["loopback_http"]["node_stdout"] == "loopback-bench-ok:42"
     assert report["workloads"]["require_pkg"]["node_stdout"].startswith("fnv1a:")
+    assert ("load_controls" in report) == controls
+    for panel in [report, report["load_controls"]] if controls else [report]:
+        rng = random.Random(20261118)
+        runtimes = panel["active_runtimes"]
+        names = bench.WORKLOADS if panel is report else bench.LOAD_CONTROLS
+        for name in names:
+            order = panel["workloads"][name]["sampling_order"]
+            assert order["cold"] == rng.sample(runtimes, len(runtimes))
+            assert order["warmup"] == [rng.sample(runtimes, len(runtimes))]
+            assert order["measured"] == [rng.sample(runtimes, len(runtimes)) for _ in range(3)]
+    if controls:
+        probes = report["load_controls"]["workloads"]
+        assert {k: v["node_stdout"] for k, v in probes.items()} == {
+            "plain": "42", "string_only": "42", "path_only": "42",
+            "fs_only": "42", "node_fs_only": "42", "small_once": "8191",
+            "large_once": "1048576", "large_eight": "8388608",
+        }
+        for entry in probes.values():
+            assert entry["verdict"] in ("PASS", "FAIL")
+            assert entry["node_stdout"] == entry["franken_stdout"] == entry["bun_stdout"]
+            assert all(len(entry[f"{rt}_samples_ms"]) == 3 for rt in ("node", "franken", "bun"))
+        assert bench.bun_speed_verdict(probes) == "ERROR"
     if importlib.util.find_spec("cryptography") is not None:
         assert bench.verify_report_ed25519(report) is True
         redated = dict(report, generated_at_utc="2000-01-01T00:00:00Z")
         assert bench.verify_report_ed25519(redated) is False
+        if controls:
+            probes["fs_only"]["sampling_order"]["measured"][0].reverse()
+            assert bench.verify_report_ed25519(report) is False
 
 
 def test_franken_engine_commit_override_and_rejection(tmp_path):
