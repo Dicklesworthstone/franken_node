@@ -1,5 +1,5 @@
 use crate::control_plane::fleet_transport::{
-    ActiveFleetPolicy, enforce_active_fleet_policy_with_operator,
+    ActiveFleetPolicy, prepare_active_fleet_policy,
     validate_fleet_policy_project_root_with_operator,
 };
 #[cfg(feature = "engine")]
@@ -82,6 +82,7 @@ use frankenengine_extension_host::process_spawn::{
     ProcessSpawnProvider, ProcessSpawnRequest, ProcessSpawnResponse, ProcessStdioMode,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::ffi::OsString;
 #[cfg(feature = "engine")]
 use std::io::Write;
@@ -6954,31 +6955,38 @@ pub fn enforce_execution_fleet_policy(
     config: &mut Config,
     expected: Option<&ActiveFleetPolicy>,
 ) -> Result<Option<ActiveFleetPolicy>> {
-    enforce_execution_fleet_policy_with_operator(project_root, config, expected, None)
+    let mut effective = Cow::Borrowed(&*config);
+    let active =
+        enforce_execution_fleet_policy_with_operator(project_root, &mut effective, expected, None)?;
+    if let Cow::Owned(updated) = effective {
+        *config = updated;
+    }
+    Ok(active)
 }
 
+// A worker or observer can keep borrowing its admitted settings when the
+// live enrollment walk finds no policy. An operator policy always starts
+// from the release's effective settings, including any tighter limits.
 fn enforce_execution_fleet_policy_with_operator(
     project_root: &Path,
-    config: &mut Config,
+    config: &mut Cow<'_, Config>,
     expected: Option<&ActiveFleetPolicy>,
     operator_project: Option<&Path>,
 ) -> Result<Option<ActiveFleetPolicy>> {
-    let profile = config.profile;
-    let mut effective = config.clone();
-    let active = enforce_active_fleet_policy_with_operator(
-        project_root,
-        &mut effective,
-        profile,
-        operator_project,
-    )?;
+    let Some((active, effective)) =
+        prepare_active_fleet_policy(project_root, config, config.profile, operator_project)?
+    else {
+        anyhow::ensure!(
+            expected.is_none(),
+            "fleet policy disappeared after execution admission"
+        );
+        return Ok(None);
+    };
     if let Some(expected) = expected {
-        let current = active
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("fleet policy disappeared after execution admission"))?;
-        current.ensure_successor_of(expected)?;
+        active.ensure_successor_of(expected)?;
     }
-    *config = effective;
-    Ok(active)
+    *config = Cow::Owned(effective);
+    Ok(Some(active))
 }
 
 /// Parent-observed reason for terminating an admitted native session. These
@@ -7112,7 +7120,7 @@ fn recheck_native_run_controls_with_options(
         return Ok(());
     }
 
-    let mut effective = config.clone();
+    let mut effective = Cow::Borrowed(config);
     let current_fleet = enforce_execution_fleet_policy_with_operator(
         project_paths.project_root(),
         &mut effective,
@@ -7124,10 +7132,11 @@ fn recheck_native_run_controls_with_options(
         .operator_fleet_project_root
         .as_deref()
         .map(|project| {
-            enforce_execution_fleet_policy(
+            enforce_execution_fleet_policy_with_operator(
                 project,
                 &mut effective,
                 operator_fleet_high_water.as_ref(),
+                None,
             )
         })
         .transpose()
@@ -12788,7 +12797,6 @@ impl EngineDispatcher {
             execution_config: Config,
         }
         let pre_admission = || -> Result<PreAdmissionOutcome> {
-            let mut execution_config = execution_config;
             // `enforce_execution_fleet_policy_with_operator` immediately below
             // performs the full Unix O_NOFOLLOW|O_DIRECTORY ancestor walk and
             // active policy load for `project_paths.project_root()`, so skip
@@ -12813,6 +12821,7 @@ impl EngineDispatcher {
                 )?,
             };
             project_paths.enforce_safe_mode_after_resolution()?;
+            let mut execution_config = Cow::Owned(execution_config);
             let active_fleet_policy = enforce_execution_fleet_policy_with_operator(
                 project_paths.project_root(),
                 &mut execution_config,
@@ -12821,10 +12830,11 @@ impl EngineDispatcher {
             )?;
             let operator_fleet_policy =
                 if let Some(operator_project) = &self.operator_fleet_project_root {
-                    enforce_execution_fleet_policy(
+                    enforce_execution_fleet_policy_with_operator(
                         operator_project,
                         &mut execution_config,
                         self.preflight_operator_fleet_policy.as_ref(),
+                        None,
                     )?
                 } else {
                     anyhow::ensure!(
@@ -12833,6 +12843,7 @@ impl EngineDispatcher {
                     );
                     None
                 };
+            let mut execution_config = execution_config.into_owned();
             let operator_protected_paths = Self::operator_protected_paths_with_defaults(
                 &self.operator_protected_paths,
                 project_paths.project_root(),
@@ -16957,7 +16968,7 @@ impl EngineDispatcher {
         #[cfg(not(target_os = "linux"))]
         let _ = module_preparation;
         let mut telemetry_guard = Some(telemetry_guard);
-        let mut execution_config = config.clone();
+        let mut execution_config = Cow::Borrowed(config);
         enforce_execution_fleet_policy_with_operator(
             project_paths.project_root(),
             &mut execution_config,
@@ -16971,10 +16982,11 @@ impl EngineDispatcher {
             )
         })?;
         if let Some(operator_project) = &trust_requirements.operator_fleet_project_root {
-            enforce_execution_fleet_policy(
+            enforce_execution_fleet_policy_with_operator(
                 operator_project,
                 &mut execution_config,
                 trust_requirements.operator_fleet_policy.as_ref(),
+                None,
             )
             .map_err(|error| {
                 native_engine_spawn_error_with_telemetry_cleanup(
@@ -16983,7 +16995,7 @@ impl EngineDispatcher {
                 )
             })?;
         }
-        let config = &execution_config;
+        let config = execution_config.as_ref();
 
         let _span = tracing::info_span!(
             "engine_execution",
@@ -23267,6 +23279,30 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn live_control_unmanaged_policy_preserves_borrowed_and_owned_settings() -> Result<()> {
+        let project = TempDir::new()?;
+        let root = project.path().canonicalize()?;
+        let mut config = Config::for_profile(Profile::Balanced);
+        config.runtime.module_conditions = vec!["production".to_owned()];
+        let conditions = config.runtime.module_conditions.as_ptr();
+        let mut borrowed = Cow::Borrowed(&config);
+        assert!(
+            enforce_execution_fleet_policy_with_operator(&root, &mut borrowed, None, None)?
+                .is_none()
+        );
+        assert!(matches!(borrowed, Cow::Borrowed(value) if std::ptr::eq(value, &config)));
+        assert!(enforce_execution_fleet_policy(&root, &mut config, None)?.is_none());
+        assert_eq!(config.runtime.module_conditions.as_ptr(), conditions);
+        let mut owned = Cow::Owned(config);
+        assert!(
+            enforce_execution_fleet_policy_with_operator(&root, &mut owned, None, None)?.is_none()
+        );
+        let retained = owned.into_owned();
+        assert_eq!(retained.runtime.module_conditions.as_ptr(), conditions);
+        Ok(())
+    }
+
     #[cfg(feature = "engine")]
     #[test]
     fn live_control_compares_effective_policy_and_each_worker_restriction() {
@@ -25067,6 +25103,33 @@ mod tests {
             for (path, bytes) in retained_documents {
                 fs::write(path, bytes).unwrap();
             }
+            // The older document would change this fresh configuration if
+            // the staged restriction were committed before rollback detection.
+            let mut fresh = Config::for_profile(Profile::Balanced);
+            fresh.runtime.max_instructions = Some(25_000);
+            let original = fresh.clone();
+            let refusal = enforce_execution_fleet_policy(
+                &operator_root,
+                &mut fresh,
+                Some(&next_operator_policy),
+            )
+            .expect_err("admission must refuse revision 2 after observing revision 3");
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("rollback from revision 3 to 2")
+            );
+            assert_eq!(fresh, original);
+
+            let unmanaged = TempDir::new().unwrap();
+            let missing = enforce_execution_fleet_policy(
+                &unmanaged.path().canonicalize().unwrap(),
+                &mut fresh,
+                Some(&next_operator_policy),
+            )
+            .expect_err("missing enrollment cannot erase the worker's observation");
+            assert!(missing.to_string().contains("fleet policy disappeared"));
+            assert_eq!(fresh, original);
             let trigger = recheck_native_run_controls(
                 &paths,
                 &config,

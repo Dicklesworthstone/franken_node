@@ -1239,6 +1239,23 @@ pub fn enforce_active_fleet_policy_with_operator(
     profile: Profile,
     operator: Option<&Path>,
 ) -> Result<Option<ActiveFleetPolicy>, FleetTransportError> {
+    let Some((active, effective)) =
+        prepare_active_fleet_policy(project, config, profile, operator)?
+    else {
+        return Ok(None);
+    };
+    *config = effective;
+    Ok(Some(active))
+}
+
+/// Stage the effective configuration only for an enrolled project. The
+/// dispatcher must check its own observed revision before committing it.
+pub(crate) fn prepare_active_fleet_policy(
+    project: &Path,
+    config: &Config,
+    profile: Profile,
+    operator: Option<&Path>,
+) -> Result<Option<(ActiveFleetPolicy, Config)>, FleetTransportError> {
     // Capture relative aliases once so ancestry admission and the activation
     // read cannot resolve different projects. Absolute inputs retain the
     // descriptor reader's existing refusal of symlinked path components.
@@ -1260,24 +1277,24 @@ pub fn enforce_active_fleet_policy_with_operator(
         validate_fleet_policy_project_root_with_operator(project, operator)?;
         load_active_fleet_policy(project)?
     };
-    if let Some(active) = &active {
-        if config.profile != profile {
-            return Err(FleetTransportError::stale_state(
-                "fleet policy admission profile does not match the executable runtime config",
-            ));
-        }
-        let mut effective = config.clone();
-        for artifact in active.policies.values() {
-            artifact.policy.enforce(&mut effective, profile)?;
-        }
-        effective
-            .runtime
-            .validate_execution_budget()
-            .and_then(|()| effective.runtime.validate_parse_budget())
-            .map_err(|error| FleetTransportError::serialization(error.to_string()))?;
-        *config = effective;
+    let Some(active) = active else {
+        return Ok(None);
+    };
+    if config.profile != profile {
+        return Err(FleetTransportError::stale_state(
+            "fleet policy admission profile does not match the executable runtime config",
+        ));
     }
-    Ok(active)
+    let mut effective = config.clone();
+    for artifact in active.policies.values() {
+        artifact.policy.enforce(&mut effective, profile)?;
+    }
+    effective
+        .runtime
+        .validate_execution_budget()
+        .and_then(|()| effective.runtime.validate_parse_budget())
+        .map_err(|error| FleetTransportError::serialization(error.to_string()))?;
+    Ok(Some((active, effective)))
 }
 
 /// Activate the complete desired policy once per poll, before acknowledging any
