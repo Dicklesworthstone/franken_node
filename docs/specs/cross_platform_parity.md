@@ -25,7 +25,7 @@
      lockstep syscall audit, and native `--execute` replay fail closed explicitly
      rather than silently bypassing containment.
 
-## Machine-Checked Gate Matrix (28 Files, 426 Occurrences)
+## Machine-Checked Gate Matrix (28 Files, 428 Occurrences)
 
 The Linux and Not-Linux columns count the polarity of each Linux predicate.
 An odd number of enclosing `not(...)` operators makes it negative, including
@@ -56,7 +56,7 @@ inside `any(...)` or `all(...)`. The strict check compares both counts.
 | `crates/franken-node/src/runtime/executable_identity.rs` | 2 | 1 | 1 | `kernel_and_containment` | `cross_platform_fallback` | Linux `rustix::fs::open` regular-file verification (`O_NOFOLLOW`) with `not(target_os = "linux")` `symlink_metadata` + `File::open` fallback for admitted runtime identity checks. |
 | `crates/franken-node/src/runtime/lockstep_harness.rs` | 26 | 9 | 17 | `kernel_and_containment` | `cross_platform_fallback` | Linux `strace` syscall-audit capture, Linux-only `/proc/self/fd` execution pinning, and `--compare-filesystem` workspace capture (`not(target_os = "linux")` fails closed on `--compare-filesystem`) vs cross-platform/Unix pipe-draining fallback (`not(target_os = "linux")`). |
 | `crates/franken-node/src/security/impossible_default.rs` | 3 | 2 | 1 | `kernel_and_containment` | `fail_closed_non_linux` | Active Linux containment trust-anchor loader; paired `not(target_os = "linux")` refuses unverified process-spawn containment claims. |
-| `crates/franken-node/src/security/isolation_backend.rs` | 23 | 20 | 3 | `kernel_and_containment` | `fail_closed_non_linux` | Bubblewrap (`bwrap`) binary probing, SHA-256 pinning, and Linux namespace flags; `not(target_os = "linux")` reports containment unavailable and fails closed. |
+| `crates/franken-node/src/security/isolation_backend.rs` | 25 | 22 | 3 | `kernel_and_containment` | `fail_closed_non_linux` | Bubblewrap (`bwrap`) probing, SHA-256 pinning, and namespace flags require Linux. Linux tests check the fixed probe environment with `external-commands` enabled and refusal of explicit containment paths with it disabled. Other platforms report containment unavailable and fail closed. |
 | `crates/franken-node/src/supply_chain/module_dependency_topology.rs` | 19 | 18 | 1 | `module_graph_linux_only` | `cross_platform_fallback` | Linux-only root-override fields in topology capture; `not(target_os = "linux")` omits unsupported override metadata cleanly. |
 | `crates/franken-node/src/supply_chain/module_file_resolution.rs` | 2 | 2 | 0 | `module_graph_linux_only` | `cross_platform_fallback` | Linux can pin an absolute directory in one `openat2` lookup with `RESOLVE_NO_SYMLINKS`. Other Unix hosts and ineligible paths check the literal and canonical spellings and open the original directory with `O_NOFOLLOW`. All paths exclude operator state. |
 | `crates/franken-node/src/supply_chain/module_graph_capsule.rs` | 3 | 3 | 0 | `module_graph_linux_only` | `cross_platform_fallback` | The Linux supervisor seals the live source bytes once when it verifies a signed source-free report. Other Unix systems seal their fresh capture in inventory retention. Both paths verify identical capsule bytes on disk. Workers check the frame digest without retaining a second payload. |

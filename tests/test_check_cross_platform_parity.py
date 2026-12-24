@@ -23,9 +23,10 @@ class TestCheckCrossPlatformParity(unittest.TestCase):
         self.assertEqual(report["stale_spec_files"], [])
         self.assertEqual(report["count_drifts"], [])
         self.assertEqual(report["observed_file_count"], 28)
-        self.assertEqual(report["observed_total_gates"], 426)
+        self.assertEqual(report["observed_total_gates"], 428)
         dispatcher = "crates/franken-node/src/ops/engine_dispatcher.rs"
         inventory = "crates/franken-node/src/ops/native_session_inventory.rs"
+        isolation = "crates/franken-node/src/security/isolation_backend.rs"
         capture = "crates/franken-node/src/supply_chain/module_file_resolution.rs"
         capsule = "crates/franken-node/src/supply_chain/module_graph_capsule.rs"
         observed = gate.scan_source_gates()
@@ -44,6 +45,10 @@ class TestCheckCrossPlatformParity(unittest.TestCase):
         self.assertEqual(
             observed[inventory],
             {"total": 7, "linux": 6, "not_linux": 1},
+        )
+        self.assertEqual(
+            observed[isolation],
+            {"total": 25, "linux": 22, "not_linux": 3},
         )
 
     def test_compound_cfgs_count_negations_per_operand(self) -> None:

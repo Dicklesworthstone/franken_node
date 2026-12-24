@@ -393,6 +393,18 @@ struct NativeSessionRequest {
 
 #[cfg(feature = "engine")]
 impl NativeSessionRequest {
+    // Consume the request immediately after framing. Only the live controls
+    // survive this call. In particular the signing grant and preparation key
+    // run their zeroizing destructors before any worker setup.
+    fn into_control_inputs(self) -> NativeRunControlInputs {
+        NativeRunControlInputs {
+            project_paths: self.project_paths,
+            config: self.config,
+            trust_requirements: self.trust_requirements,
+            fleet_policy: self.fleet_policy,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn needs_system_snapshot(config: &Config) -> bool {
         config
@@ -7359,6 +7371,16 @@ fn poll_native_supervisor_fds(
     }
 }
 
+/// The supervisor carries one owned set of controls from preflight through
+/// the final authority check, worker request and live observation.
+#[cfg(feature = "engine")]
+struct NativeRunControlInputs {
+    project_paths: RunProjectPaths,
+    config: Config,
+    trust_requirements: RunTrustRequirements,
+    fleet_policy: Option<ActiveFleetPolicy>,
+}
+
 /// One owned observer per native session. Potentially contended store reads
 /// never run in the process supervisor. Cancellation wakes the between-check
 /// wait and skips remaining stores; Drop closes the bounded result channel and
@@ -7377,13 +7399,16 @@ struct NativeRunControlMonitor {
 #[cfg(feature = "engine")]
 impl NativeRunControlMonitor {
     fn spawn(
-        project_paths: RunProjectPaths,
-        config: Config,
-        requirements: RunTrustRequirements,
-        mut fleet_high_water: Option<ActiveFleetPolicy>,
+        controls: NativeRunControlInputs,
         mut wakeup: NativeRunControlWakeup,
         supervisor_wakeup: Option<NativeSupervisorWakeup>,
     ) -> io::Result<Self> {
+        let NativeRunControlInputs {
+            project_paths,
+            config,
+            trust_requirements: requirements,
+            fleet_policy: mut fleet_high_water,
+        } = controls;
         let mut operator_fleet_high_water = requirements.operator_fleet_policy.clone();
         let (stop, stop_receiver) = std::sync::mpsc::channel();
         let (update_sender, updates) = std::sync::mpsc::sync_channel(1);
@@ -13303,10 +13328,13 @@ impl EngineDispatcher {
             let native_session_worker_path = self.resolve_native_session_worker_path()?;
             let native_result = Self::run_engine_native_with_error_handling_and_finalizer(
                 app_path,
-                &project_paths,
-                &trust_requirements,
-                active_fleet_policy.as_ref(),
-                config,
+                NativeRunControlInputs {
+                    // The dispatch report and panic handler still need these paths.
+                    project_paths: project_paths.clone(),
+                    config: execution_config,
+                    trust_requirements,
+                    fleet_policy: active_fleet_policy,
+                },
                 policy_mode,
                 &native_session_worker_path,
                 process_spawn_admission.as_ref(),
@@ -13966,10 +13994,7 @@ impl EngineDispatcher {
     #[allow(clippy::option_option)]
     fn run_engine_native_with_error_handling_and_finalizer(
         app_path: &Path,
-        project_paths: &RunProjectPaths,
-        trust_requirements: &RunTrustRequirements,
-        fleet_policy: Option<&ActiveFleetPolicy>,
-        config: &Config,
+        controls: NativeRunControlInputs,
         policy_mode: &str,
         native_session_worker_path: &Path,
         process_spawn_admission: Option<&ChildProcessSpawnAdmission>,
@@ -13995,10 +14020,7 @@ impl EngineDispatcher {
 
         Self::run_engine_native_with_timeout_and_finalizer(
             app_path,
-            project_paths,
-            trust_requirements,
-            fleet_policy,
-            config,
+            controls,
             policy_mode,
             native_session_worker_path,
             process_spawn_admission,
@@ -14035,10 +14057,12 @@ impl EngineDispatcher {
     ) -> Result<NativeEngineDispatchSuccess> {
         Self::run_engine_native_with_timeout_and_finalizer(
             app_path,
-            project_paths,
-            trust_requirements,
-            fleet_policy,
-            config,
+            NativeRunControlInputs {
+                project_paths: project_paths.clone(),
+                config: config.clone(),
+                trust_requirements: trust_requirements.clone(),
+                fleet_policy: fleet_policy.cloned(),
+            },
             policy_mode,
             native_session_worker_path,
             process_spawn_admission,
@@ -14060,10 +14084,7 @@ impl EngineDispatcher {
     #[allow(clippy::too_many_arguments)]
     fn run_engine_native_with_timeout_and_finalizer(
         app_path: &Path,
-        project_paths: &RunProjectPaths,
-        trust_requirements: &RunTrustRequirements,
-        fleet_policy: Option<&ActiveFleetPolicy>,
-        config: &Config,
+        mut controls: NativeRunControlInputs,
         policy_mode: &str,
         native_session_worker_path: &Path,
         process_spawn_admission: Option<&ChildProcessSpawnAdmission>,
@@ -14475,6 +14496,9 @@ impl EngineDispatcher {
             (!failures.is_empty()).then(|| failures.join("; "))
         }
 
+        let project_paths = &controls.project_paths;
+        let config = &controls.config;
+        let trust_requirements = &controls.trust_requirements;
         let app_path_buf = app_path.to_path_buf();
         let working_dir = std::env::current_dir().map_err(|error| {
             let dispatch_error = EngineDispatchError::EngineExecutionError {
@@ -14541,7 +14565,6 @@ impl EngineDispatcher {
                 Ok((project_root.clone(), admission_generation))
             })
             .transpose()?;
-        let mut admitted_fleet_policy = fleet_policy.cloned();
         let mut admitted_operator_policy = trust_requirements.operator_fleet_policy.clone();
         // `native_session_admission_ticket` just verified the drain fence for
         // every control scope above, and `NativeSessionInventoryGuard::admit`
@@ -14550,7 +14573,7 @@ impl EngineDispatcher {
             project_paths,
             config,
             trust_requirements,
-            &mut admitted_fleet_policy,
+            &mut controls.fleet_policy,
             &mut admitted_operator_policy,
             &AtomicBool::new(false),
             false,
@@ -14572,10 +14595,9 @@ impl EngineDispatcher {
         // mark. Carry the final observations through signed admission, the
         // authenticated worker request and the live monitor without reverting
         // either scope to its earlier preflight revision.
-        let fleet_policy = admitted_fleet_policy.as_ref();
-        let mut admitted_requirements = trust_requirements.clone();
-        admitted_requirements.operator_fleet_policy = admitted_operator_policy;
-        let trust_requirements = &admitted_requirements;
+        let fleet_policy = controls.fleet_policy.as_ref();
+        controls.trust_requirements.operator_fleet_policy = admitted_operator_policy;
+        let trust_requirements = &controls.trust_requirements;
         let control_scopes = operator_admission
             .into_iter()
             .map(|(project_root, admission_generation)| -> Result<_> {
@@ -14837,11 +14859,10 @@ impl EngineDispatcher {
             nonce: nonce.clone(),
             app_path: app_path_buf.clone(),
             working_dir: working_dir.clone(),
-            project_paths: project_paths.clone(),
-            trust_requirements: trust_requirements.clone(),
-            fleet_policy: fleet_policy.cloned(),
+            project_paths: controls.project_paths,
+            trust_requirements: controls.trust_requirements,
+            fleet_policy: controls.fleet_policy,
             policy_mode: policy_mode.to_string(),
-            config: config.clone(),
             process_spawn_trust_key_hex: process_spawn_trust_key_hex.map(str::to_string),
             #[cfg(target_os = "linux")]
             trusted_system_snapshot,
@@ -14853,6 +14874,7 @@ impl EngineDispatcher {
             module_conditions: config.runtime.module_conditions.clone(),
             filesystem_write_roots: config.runtime.filesystem_write_roots.clone(),
             filesystem_write_files: config.runtime.filesystem_write_files.clone(),
+            config: controls.config,
             admitted_source_graph_hash,
             module_preparation,
             #[cfg(unix)]
@@ -14893,7 +14915,7 @@ impl EngineDispatcher {
             }
             .to_actionable()
         })?);
-        drop(request);
+        let controls = request.into_control_inputs();
 
         // Hold the private snapshot through every worker/containment cleanup
         // path. Ordinary sessions continue to execute their pinned path
@@ -14999,7 +15021,7 @@ impl EngineDispatcher {
                     &runtime_evidence_state_root,
                 )
                 .context("mask runtime evidence state inside Bubblewrap")?;
-                let execution_root = project_paths.project_root();
+                let execution_root = controls.project_paths.project_root();
                 command
                     .arg("--bind")
                     .arg(execution_root)
@@ -15052,7 +15074,7 @@ impl EngineDispatcher {
         // capture and its independent re-execution both take the cold path.
         configure_native_factory_cache(
             &mut command,
-            config,
+            &controls.config,
             (process_spawn_admission.is_none() && !capture_replay)
                 .then_some(runtime_evidence_state_root.as_path()),
         );
@@ -15069,22 +15091,18 @@ impl EngineDispatcher {
         let supervisor_wakeup = NativeSupervisorWakeup::new();
         // Establish ownership before spawning a guest: failure to start the
         // required control observer cannot leave an unsupervised child behind.
-        let mut control_monitor = NativeRunControlMonitor::spawn(
-            project_paths.clone(),
-            config.clone(),
-            trust_requirements.clone(),
-            fleet_policy.cloned(),
-            control_wakeup,
-            supervisor_wakeup.clone(),
-        )
-        .map_err(|error| {
-            EngineDispatchError::EngineExecutionError {
-                app_path: app_path_buf.clone(),
-                error_message: format!("failed starting live execution control monitor: {error}"),
-                phase: "worker startup".to_string(),
-            }
-            .to_actionable()
-        })?;
+        let mut control_monitor =
+            NativeRunControlMonitor::spawn(controls, control_wakeup, supervisor_wakeup.clone())
+                .map_err(|error| {
+                    EngineDispatchError::EngineExecutionError {
+                        app_path: app_path_buf.clone(),
+                        error_message: format!(
+                            "failed starting live execution control monitor: {error}"
+                        ),
+                        phase: "worker startup".to_string(),
+                    }
+                    .to_actionable()
+                })?;
 
         let mut child = command.spawn().map_err(|error| {
             EngineDispatchError::EngineExecutionError {
@@ -34159,13 +34177,15 @@ exec "$2" pinned-worker-image"#,
         }
     }
 
-    /// Regression for e5467b4b and bd-45ck9: the explicit supervisor deadline
-    /// kills and reaps an infinite native session before returning.
     #[cfg(feature = "engine")]
-    #[test]
-    fn bd_wwjxn_native_session_frame_is_versioned_bounded_and_digest_checked() {
+    fn native_session_frame_fixture(
+        operator: &TempDir,
+    ) -> (
+        NativeSessionRequest,
+        crate::runtime::safe_mode::AdmittedSafeModeScope,
+        PathBuf,
+    ) {
         let nonce = uuid::Uuid::now_v7().to_string();
-        let operator = TempDir::new().expect("native request operator scope");
         let anchor = operator
             .path()
             .canonicalize()
@@ -34227,6 +34247,81 @@ exec "$2" pinned-worker-image"#,
             #[cfg(unix)]
             admitted_source_snapshot: None,
         };
+        (request, operator_scope, operator_project)
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn native_session_frame_transfers_both_policy_owners_to_live_control() -> Result<()> {
+        use crate::control_plane::fleet_transport::{
+            ACTIVE_FLEET_POLICY_SCHEMA, FleetPolicyArtifact, FleetRuntimePolicy,
+        };
+
+        let operator = TempDir::new()?;
+        let (mut request, _, _) = native_session_frame_fixture(&operator);
+        let policy = |zone: &str, revision, limit| -> Result<ActiveFleetPolicy> {
+            let artifact = FleetPolicyArtifact::new(
+                revision,
+                FleetRuntimePolicy {
+                    max_instructions: Some(limit),
+                    ..FleetRuntimePolicy::default()
+                },
+            )?;
+            Ok(ActiveFleetPolicy {
+                schema_version: ACTIVE_FLEET_POLICY_SCHEMA.to_owned(),
+                zone_id: zone.to_owned(),
+                policies: [(zone.to_owned(), artifact)].into(),
+            })
+        };
+        request.fleet_policy = Some(policy("release-zone", 20, 10_000)?);
+        request.trust_requirements.operator_fleet_policy = Some(policy("operator-zone", 3, 5_000)?);
+        request.config.runtime.max_instructions = Some(5_000);
+        request.config.runtime.module_conditions = vec!["production".to_owned()];
+        request.module_conditions = request.config.runtime.module_conditions.clone();
+        let frame = Zeroizing::new(
+            encode_native_session_frame(&request, NATIVE_SESSION_MAX_REQUEST_BYTES)
+                .map_err(anyhow::Error::msg)?,
+        );
+        let path_ptr = |path: &Path| path.as_os_str().as_encoded_bytes().as_ptr();
+        let root = path_ptr(request.project_paths.project_root());
+        let ids = request.trust_requirements.dependency_ids.as_ptr();
+        let conditions = request.config.runtime.module_conditions.as_ptr();
+        let controls = request.into_control_inputs();
+        let worker: NativeSessionRequest =
+            decode_native_session_frame(&frame, NATIVE_SESSION_MAX_REQUEST_BYTES, false)
+                .map_err(anyhow::Error::msg)?;
+        worker.validate_module_requirements()?;
+        worker.trust_requirements.validate()?;
+        assert_eq!(controls.project_paths, worker.project_paths);
+        assert_eq!(controls.config, worker.config);
+        assert_eq!(controls.trust_requirements, worker.trust_requirements);
+        assert_eq!(controls.fleet_policy, worker.fleet_policy);
+        assert_eq!(path_ptr(controls.project_paths.project_root()), root);
+        assert_eq!(controls.trust_requirements.dependency_ids.as_ptr(), ids);
+        assert_eq!(
+            controls.config.runtime.module_conditions.as_ptr(),
+            conditions
+        );
+        let stale = policy("operator-zone", 2, 5_000)?;
+        let high_water = controls
+            .trust_requirements
+            .operator_fleet_policy
+            .as_ref()
+            .context("missing operator policy after framing")?;
+        let refusal = stale.ensure_successor_of(high_water).expect_err("rollback");
+        assert!(
+            refusal
+                .to_string()
+                .contains("rollback from revision 3 to 2")
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn bd_wwjxn_native_session_frame_is_versioned_bounded_and_digest_checked() {
+        let operator = TempDir::new().expect("native request operator scope");
+        let (request, operator_scope, operator_project) = native_session_frame_fixture(&operator);
         let frame = encode_native_session_frame(&request, NATIVE_SESSION_MAX_REQUEST_BYTES)
             .expect("encode request frame");
         let decoded: NativeSessionRequest =
@@ -36144,6 +36239,8 @@ exec "$2" pinned-worker-image"#,
         );
     }
 
+    /// Regression for e5467b4b and bd-45ck9: the explicit supervisor deadline
+    /// kills and reaps an infinite native session before returning.
     #[cfg(feature = "engine")]
     #[test]
     fn bd_45ck9_engine_timeout_is_fail_closed_and_quiescent() {
