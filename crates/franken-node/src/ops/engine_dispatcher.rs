@@ -5560,11 +5560,17 @@ impl RunProjectPaths {
                 .with_context(|| format!("inspect run target {}", requested.display()))?
         };
         validate_guest_source_spelling(&anchored)?;
-        let target = canonicalize_under_known_canonical_root(&anchored, &invocation_root)
+        let (target, observed) = inspect_under_known_canonical_root(&anchored, &invocation_root)
             .with_context(|| format!("resolve run target {}", anchored.display()))?;
         validate_guest_source_spelling(&target)?;
-        let target_metadata = std::fs::metadata(&target)
-            .with_context(|| format!("inspect run target {}", target.display()))?;
+        // A complete no-link walk already inspected this exact leaf and
+        // parent. Each later authority check starts a fresh walk.
+        let plain_target = observed.is_some();
+        let target_metadata = match observed {
+            Some(metadata) => metadata,
+            None => std::fs::metadata(&target)
+                .with_context(|| format!("inspect run target {}", target.display()))?,
+        };
         if anchored != requested && !target_metadata.is_file() {
             // A candidate changed after probing. Inference must never turn
             // into directory selection with a different authority boundary.
@@ -5588,16 +5594,23 @@ impl RunProjectPaths {
             .map_err(anyhow::Error::msg)?;
             (target.clone(), entrypoint, false)
         } else if target_metadata.is_file() {
-            // Use the selected path's parent before following the final file
-            // symlink. Otherwise a symlink could choose its own broader root.
-            let anchored_parent = anchored
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("run file has no parent directory"))?;
-            let parent = canonicalize_under_known_canonical_root(anchored_parent, &invocation_root)
-                .context("resolve run entrypoint parent")?;
-            let mut project_root = parent.clone();
-            if !app_path.is_absolute() {
-                if !parent.starts_with(&invocation_root) {
+            let mut project_root = if plain_target {
+                target
+                    .parent()
+                    .context("run file has no parent directory")?
+                    .to_path_buf()
+            } else {
+                // A final symlink must not select its own broader authority.
+                let parent = anchored
+                    .parent()
+                    .context("run file has no parent directory")?;
+                canonicalize_under_known_canonical_root(parent, &invocation_root)
+                    .context("resolve run entrypoint parent")?
+            };
+            // A direct child has only one possible root. Its package
+            // manifest still determines the entrypoint format below.
+            if !app_path.is_absolute() && project_root != invocation_root {
+                if !project_root.starts_with(&invocation_root) {
                     anyhow::bail!(
                         "relative run entrypoint {} escapes invocation directory {}; \
                          select the project directory explicitly",
@@ -5605,7 +5618,7 @@ impl RunProjectPaths {
                         invocation_root.display()
                     );
                 }
-                let mut candidate = parent.as_path();
+                let mut candidate = project_root.as_path();
                 loop {
                     if candidate.join("package.json").is_file()
                         || candidate.join("franken_node.toml").is_file()
@@ -5633,11 +5646,14 @@ impl RunProjectPaths {
             entrypoint
         } else {
             validate_guest_source_spelling(&entrypoint)?;
-            let canonical_entry =
-                canonicalize_under_known_canonical_root(&entrypoint, &project_root)
+            let (canonical_entry, observed) =
+                inspect_under_known_canonical_root(&entrypoint, &project_root)
                     .with_context(|| format!("resolve run entrypoint {}", entrypoint.display()))?;
             validate_guest_source_spelling(&canonical_entry)?;
-            if !canonical_entry.is_file() {
+            let regular_file = observed
+                .as_ref()
+                .map_or_else(|| canonical_entry.is_file(), std::fs::Metadata::is_file);
+            if !regular_file {
                 anyhow::bail!(
                     "run entrypoint {} is not a regular file",
                     canonical_entry.display()
@@ -28182,6 +28198,53 @@ exec "$2" pinned-worker-image"#,
             assert_eq!(absolute.entrypoint_format, RunEntrypointFormat::Ambiguous);
             assert!(absolute.package_manifests.is_empty());
         }
+    }
+
+    #[test]
+    fn run_project_paths_recheck_package_format_and_nearer_markers() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let direct = Path::new("app.js");
+        std::fs::write(root.join(direct), "console.log(42);")?;
+        let plain = RunProjectPaths::resolve(direct, &root)?;
+        assert_eq!(plain.project_root(), root);
+        assert_eq!(plain.entrypoint_format, RunEntrypointFormat::Ambiguous);
+
+        // A direct child still takes its format from package.json, even
+        // though no marker can change which directory owns this file.
+        std::fs::write(root.join("package.json"), r#"{"type":"module"}"#)?;
+        let error = plain
+            .verify_target_with_operator_project(direct, &root, None, None)
+            .expect_err("new package format must invalidate the original admission");
+        assert!(
+            error
+                .to_string()
+                .contains("authority changed after preflight")
+        );
+        let module = RunProjectPaths::resolve(direct, &root)?;
+        assert_eq!(module.entrypoint_format, RunEntrypointFormat::EsModule);
+        assert_eq!(module.package_manifests.len(), 1);
+
+        let nested = Path::new("pkg/src/app.js");
+        std::fs::create_dir_all(root.join("pkg/src"))?;
+        std::fs::write(root.join(nested), "console.log(43);")?;
+        let initial = RunProjectPaths::resolve(nested, &root)?;
+        assert_eq!(initial.project_root(), root);
+        assert_eq!(initial.entrypoint_format, RunEntrypointFormat::EsModule);
+        std::fs::write(root.join("pkg/franken_node.toml"), "profile = 'balanced'\n")?;
+        let error = initial
+            .verify_target_with_operator_project(nested, &root, None, None)
+            .expect_err("a closer project marker must invalidate the previous root");
+        assert!(
+            error
+                .to_string()
+                .contains("authority changed after preflight")
+        );
+        let changed = RunProjectPaths::resolve(nested, &root)?;
+        assert_eq!(changed.project_root(), root.join("pkg"));
+        assert_eq!(changed.entrypoint_format, RunEntrypointFormat::Ambiguous);
+        assert!(changed.package_manifests.is_empty());
+        Ok(())
     }
 
     #[test]
