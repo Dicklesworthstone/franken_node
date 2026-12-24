@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import hashlib
 import importlib.util
 import json
 import os
@@ -100,6 +101,28 @@ def _performance_panel(
     }
 
 
+def _bind_test_observations(compat: dict) -> None:
+    """Supply the same evidence fields as a lockstep triad for the threshold tests."""
+    def observation(output: bytes) -> dict:
+        return {
+            "stdout_bytes": len(output), "stderr_bytes": 0,
+            "stdout_digest": "sha256:" + hashlib.sha256(output).hexdigest(),
+            "stderr_digest": "sha256:" + hashlib.sha256(b"").hexdigest(),
+            "stdout_truncated": False, "stderr_truncated": False,
+            "exit_code": 0, "termination_kind": "exited", "timed_out": False, "elapsed_ms": 1,
+        }
+
+    for row in compat["per_test_results"]:
+        row["runtime_observations"] = {
+            "bun": observation(b"ok"),
+            "node": observation(b"ok"),
+            "franken-engine-native": observation(b"ok" if row["status"] == "pass" else b"other"),
+        }
+    corpus = compat["corpus"]
+    corpus["result_digest"] = mod.corpus_gate.compute_result_digest(compat["per_test_results"])
+    corpus["runtime_observations_digest"] = mod.corpus_gate.compute_runtime_observations_digest(compat)
+
+
 def _make_passing_six_family_inputs(
     tmp_path: Path,
     *,
@@ -138,7 +161,12 @@ def _make_passing_six_family_inputs(
             "generated_at_utc": ts,
             "policy_mode": "legacy-risky",
             "product_runtime": {"runtime_id": "franken-engine-native", "version": version},
-            "reference_runtimes": [{"runtime_name": "node", "version": "v26.3.0"}],
+            "lockstep_topology": "triad",
+            "runtime_observations_schema_version": "ccg-runtime-observations-v1",
+            "reference_runtimes": [
+                {"runtime_id": "node", "runtime_name": "node", "version": "v26.3.0"},
+                {"runtime_id": "bun", "runtime_name": "bun", "version": "1.4.4"},
+            ],
         },
         "thresholds": {
             "overall_pass_rate_min_pct": 95.0,
@@ -161,6 +189,7 @@ def _make_passing_six_family_inputs(
         "ci_gate": {"threshold_met": True},
         "per_test_results": tests,
     }
+    _bind_test_observations(compat)
 
     # 2. bd-ka0n: Performance under hardening (ratio exactly 1.10 equality, hello 200.0ms equality)
     perf = _performance_panel(ts, binary_sha, commit, version)
@@ -239,7 +268,7 @@ def _make_passing_six_family_inputs(
         "velocity_ratio_bp": 30000,
         "holdout_ratio_bp": 30000,
         "required_velocity_ratio_bp": 30000,
-        "bootstrap_ci95": {"ci95_low_bp": 29500, "ci95_high_bp": 31000, "resamples": 1000},
+        "bootstrap_ci95": {"ci95_low_bp": 30000, "ci95_high_bp": 30000, "resamples": 10000, "seed": 20260820},
     }
     mig_evidence = {
         "schema_version": "franken-node/migration-throughput-evidence/v1",
@@ -275,6 +304,97 @@ def _make_passing_six_family_inputs(
         "bd-2fkq": _write_json(tmp_path / "migration.json", mig_delta),
         "bd-2fkq_evidence": _write_json(tmp_path / "migration_evidence.json", mig_evidence),
     }
+
+
+def test_compatibility_binds_named_runtimes_and_streams(tmp_path: Path):
+    path = _make_passing_six_family_inputs(tmp_path)["bd-18ie"]
+    original = json.loads(path.read_bytes())
+
+    def evaluate(data):
+        return mod.evaluate_compatibility_family(
+            _write_json(path, data), expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW
+        )
+
+    for edit in ("duplicate", "mislabeled", "swapped", "missing", "stream", "risk_band", "version", "absent"):
+        changed = copy.deepcopy(original)
+        corpus = changed["corpus"]
+        refs = corpus["reference_runtimes"]
+        row = changed["per_test_results"][0]
+        if edit == "duplicate":
+            refs[1] = refs[0]
+        elif edit == "mislabeled":
+            refs[1]["runtime_name"] = "node"
+        elif edit == "swapped":
+            refs[1], corpus["product_runtime"] = corpus["product_runtime"], refs[1]
+        elif edit == "missing":
+            row["runtime_observations"].pop("bun")
+        elif edit == "stream":
+            row["runtime_observations"]["bun"]["stdout_digest"] = "sha256:" + "1" * 64
+        elif edit == "risk_band":
+            row["risk_band"] = "critical"
+        elif edit == "version":
+            refs[0]["version"] = "v26.15.0"
+        else:
+            corpus.pop("runtime_observations_digest")
+        assert evaluate(changed)["publication_status"] == "MALFORMED", edit
+
+    # Bun may differ on a triad where the candidate matches Node. The
+    # observation must still belong to this precise measurement.
+    rows = original["per_test_results"]
+    rows[0]["runtime_observations"]["bun"]["stdout_digest"] = "sha256:" + "2" * 64
+    original["corpus"]["runtime_observations_digest"] = mod.corpus_gate.compute_runtime_observations_digest(original)
+    rows.reverse()
+    assert evaluate(original)["publication_status"] == "VALID_PASS"
+    rows[-1]["runtime_observations"]["node"]["stdout_digest"] = "sha256:" + "3" * 64
+    assert evaluate(original)["publication_status"] == "MALFORMED"
+
+
+def test_compatibility_bun_only_uses_bun_as_reference(tmp_path: Path):
+    path = _make_passing_six_family_inputs(tmp_path)["bd-18ie"]
+    data = json.loads(path.read_bytes())
+    corpus = data["corpus"]
+    corpus["lockstep_topology"] = "dyad"
+    corpus["reference_runtimes"].pop(0)
+    for row in data["per_test_results"]:
+        row["runtime_observations"].pop("node")
+    corpus["runtime_observations_digest"] = mod.corpus_gate.compute_runtime_observations_digest(data)
+    result = mod.evaluate_compatibility_family(
+        _write_json(path, data), expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW
+    )
+    assert result["publication_status"] == "VALID_PASS"
+    assert result["references"] == [{"name": "bun", "version": "1.4.4"}]
+    data["per_test_results"][0]["runtime_observations"]["bun"]["exit_code"] = 1
+    result = mod.evaluate_compatibility_family(
+        _write_json(path, data), expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW
+    )
+    assert result["publication_status"] == "MALFORMED"
+
+
+def test_migration_interval_replays_the_actual_pairs(tmp_path: Path):
+    inputs = _make_passing_six_family_inputs(tmp_path)
+    summary = json.loads(inputs["bd-2fkq"].read_bytes())
+    for alteration in (
+        {"ci95_low_bp": 30001}, {"ci95_high_bp": 30001}, {"seed": None},
+        {"resamples": True}, {"resamples": 10**12},
+    ):
+        changed = copy.deepcopy(summary)
+        changed["bootstrap_ci95"].update(alteration)
+        result = mod.evaluate_migration_speed_failure_family(
+            _write_json(tmp_path / "altered.json", changed), inputs["bd-2fkq_evidence"],
+            expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW,
+        )
+        assert result["publication_status"] == "MALFORMED", alteration
+    # A change in the raw population leaves the medians untouched but
+    # widens the interval. Report the independently recovered endpoints.
+    evidence = json.loads(inputs["bd-2fkq_evidence"].read_bytes())
+    evidence["fixtures"][0]["runs"][0]["baseline_ms"] = 80
+    result = mod.evaluate_migration_speed_failure_family(
+        inputs["bd-2fkq"], _write_json(tmp_path / "altered-pairs.json", evidence),
+        expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW,
+    )
+    assert result["publication_status"] == "MALFORMED"
+    assert result["raw_recomputed"]["velocity_ratio_bp"] == 30000
+    assert result["uncertainty"]["ci95_low_bp"] == 25000
 
 
 class TestSelfTest:
@@ -761,6 +881,7 @@ class TestEdgeCasesAndBoundaryConditions:
         c["bands"][0]["pass_rate_pct"] = 98.0
         c["api_families"][1]["passed"] = 49
         c["ci_gate"]["threshold_met"] = False
+        _bind_test_observations(c)
         r1 = mod.evaluate_compatibility_family(
             _write_json(tmp_path / "one_under_compat.json", c), expected_candidate=TARGET_CANDIDATE, now_utc=FIXED_NOW
         )
@@ -822,6 +943,7 @@ class TestEdgeCasesAndBoundaryConditions:
         mg["median_baseline_ms"] = 119
         mg["velocity_ratio_bp"] = 29750
         mg["holdout_ratio_bp"] = 29750
+        mg["bootstrap_ci95"].update(ci95_low_bp=29750, ci95_high_bp=29750)
         r6 = mod.evaluate_migration_speed_failure_family(
             _write_json(tmp_path / "one_under_mig.json", mg),
             _write_json(tmp_path / "one_under_mig_ev.json", me),

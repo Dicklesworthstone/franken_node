@@ -39,6 +39,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from scripts import bench_runtime_vs_node as runtime_bench
+from scripts import check_compatibility_corpus_pass_gate as corpus_gate
+from scripts import check_migration_velocity_gate as migration_gate
 from scripts.lib.test_logger import configure_test_logging
 
 BEAD_ID = "bd-2l4i"
@@ -516,17 +518,27 @@ def evaluate_compatibility_family(
     }
 
     prod_rt = corpus.get("product_runtime") if isinstance(corpus.get("product_runtime"), dict) else {}
+    product_id = prod_rt.get("runtime_id")
+    if (product_id != "franken-engine-native"
+            or prod_rt.get("runtime_name", product_id) != product_id
+            or prod_rt.get("is_reference", False) is not False):
+        malformed.append("invalid_product_runtime")
     candidate = {
         "version": _normalize_version(prod_rt.get("version") or corpus.get("franken_node_version")),
         "binary_sha256": prov.get("binary_sha256"),
         "commit": prov.get("franken_node_build_git_sha") or prov.get("source_revision"),
         "corpus_version": corpus.get("corpus_version"),
     }
-    references = [
-        {"name": str(r.get("runtime_name", r.get("runtime_id", ""))), "version": str(r.get("version", ""))}
-        for r in (corpus.get("reference_runtimes") or [])
-        if isinstance(r, dict)
-    ]
+    references = []
+    runtimes = corpus.get("reference_runtimes")
+    if isinstance(runtimes, list):
+        for runtime in runtimes:
+            if not isinstance(runtime, dict):
+                continue  # The observation verifier rejects malformed references below.
+            identity = runtime.get("runtime_id")
+            if runtime.get("runtime_name", identity) != identity or runtime.get("is_reference", True) is not True:
+                malformed.append("invalid_reference_runtime")
+            references.append({"name": str(identity), "version": str(runtime.get("version", ""))})
     mode = corpus.get("policy_mode")
 
     run_window, rw_disq = _evaluate_run_window(corpus.get("generated_at_utc"), now, max_age_days)
@@ -559,6 +571,18 @@ def evaluate_compatibility_family(
             disqualification_reasons=disq,
             same_version_different_digest=same_ver_diff_dig,
         )
+
+    # Bind the semantic rows as well as the actual runtime versions and
+    # observations. A triad can legitimately disagree with Bun when it matches
+    # Node. The corpus verifier also handles Bun-only reference dyads.
+    try:
+        observations = corpus_gate.compute_runtime_observations_digest(payload)
+        if observations != corpus.get("runtime_observations_digest"):
+            contradictions.append("runtime_observations_digest_mismatch")
+        if corpus_gate.compute_result_digest(results) != corpus.get("result_digest"):
+            contradictions.append("result_digest_mismatch")
+    except (TypeError, ValueError, OverflowError) as error:
+        malformed.append(f"invalid_runtime_observations:{error}")
 
     seen_ids: set[str] = set()
     band_counts: dict[str, list[int]] = {}
@@ -1914,10 +1938,10 @@ def evaluate_migration_speed_failure_family(
         )
 
     seen_ids: set[str] = set()
-    all_base: list[float] = []
-    all_tool: list[float] = []
-    hold_base: list[float] = []
-    hold_tool: list[float] = []
+    all_base: list[int] = []
+    all_tool: list[int] = []
+    hold_base: list[int] = []
+    hold_tool: list[int] = []
     cohort_count = 0
     holdout_count = 0
 
@@ -1950,17 +1974,20 @@ def evaluate_migration_speed_failure_family(
                 continue
             b_ms = run.get("baseline_ms")
             t_ms = run.get("tool_ms")
-            if not _is_finite_number(b_ms) or float(b_ms) <= 0.0:
+            if type(b_ms) is not int or type(t_ms) is not int:
+                malformed.append(f"fixture_{fid}_noninteger_duration_ms")
+                continue
+            if b_ms <= 0:
                 malformed.append(f"fixture_{fid}_nonpositive_baseline_ms:{b_ms}")
                 continue
-            if not _is_finite_number(t_ms) or float(t_ms) <= 0.0:
+            if t_ms <= 0:
                 malformed.append(f"fixture_{fid}_nonpositive_tool_ms:{t_ms}")
                 continue
-            all_base.append(float(b_ms))
-            all_tool.append(float(t_ms))
+            all_base.append(b_ms)
+            all_tool.append(t_ms)
             if role == "holdout":
-                hold_base.append(float(b_ms))
-                hold_tool.append(float(t_ms))
+                hold_base.append(b_ms)
+                hold_tool.append(t_ms)
 
     if cohort_count == 0 or holdout_count == 0 or not all_base or not hold_base:
         malformed.append("missing_cohort_or_holdout_runs")
@@ -2038,7 +2065,19 @@ def evaluate_migration_speed_failure_family(
     if losses:
         disq.append(f"migration_budget_losses:{len(losses)}")
 
-    uncertainty = payload.get("bootstrap_ci95") if isinstance(payload.get("bootstrap_ci95"), dict) else {}
+    # Replay the v1 harness's fixed paired bootstrap in census order. Never
+    # let a submitted summary choose the work factor or the resampling seed.
+    declared_ci = payload.get("bootstrap_ci95")
+    uncertainty = {}
+    if not malformed:
+        uncertainty = migration_gate._bootstrap_ci_bp(
+            list(zip(all_tool, all_base, strict=True)), resamples=10_000, seed=20260820,
+        )
+        if not isinstance(declared_ci, dict) or any(
+            type(declared_ci.get(key)) is not int or declared_ci[key] != value
+            for key, value in uncertainty.items()
+        ):
+            contradictions.append("migration_bootstrap_ci95_mismatch")
     uncertainty = {
         **uncertainty,
         "evidence_digest": ev_digest,
