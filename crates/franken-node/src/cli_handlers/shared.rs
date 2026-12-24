@@ -763,12 +763,14 @@ pub(crate) struct RunExecutionReceipt {
     pub(crate) receipt_hash: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct RunCommandOutput {
+/// A synchronous view of the completed run. The dispatch can contain the
+/// entire guest console and effect ledger, both still owned by the caller.
+#[derive(Debug, Serialize)]
+pub(crate) struct RunCommandOutput<'a> {
     pub(crate) success: bool,
-    pub(crate) preflight: RunPreFlightReport,
-    pub(crate) dispatch: ops::engine_dispatcher::RunDispatchReport,
-    pub(crate) receipt: RunExecutionReceipt,
+    pub(crate) preflight: &'a RunPreFlightReport,
+    pub(crate) dispatch: &'a ops::engine_dispatcher::RunDispatchReport,
+    pub(crate) receipt: &'a RunExecutionReceipt,
     pub(crate) receipt_path: String,
     /// The engine's containment verdict when the exit code is one
     /// (`native_containment_action`); absent for ordinary program exits.

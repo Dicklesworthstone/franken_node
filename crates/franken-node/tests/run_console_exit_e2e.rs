@@ -3798,6 +3798,50 @@ fn clean_compute_run_surfaces_real_exit_zero_and_signed_receipt() {
     assert_no_debug_dump(&outcome.stdout, "process stdout");
 }
 
+#[test]
+fn large_guest_streams_survive_json_and_console_only() -> Result<(), Box<dyn std::error::Error>> {
+    let expected = format!("{}\n", "payload!".repeat(65_537));
+    for (ending, code) in [("", 0), ("throw new Error('after-output');", 1)] {
+        let source =
+            format!("console.log('payload!'.repeat(65537));\nconsole.error('edge');\n{ending}\n");
+        let (dir, outcome) = run_app(&source, &["--json"]);
+        assert_eq!(outcome.exit_code, Some(code), "{}", outcome.stderr);
+        let report: Value = serde_json::from_str(&outcome.stdout)?;
+        assert_eq!(report["success"], code == 0);
+        let streams = &report["dispatch"]["captured_output"];
+        assert!(streams["stdout"].as_str() == Some(expected.as_str()));
+        assert_eq!(streams["stderr"], "edge\n");
+        if code == 0 {
+            let path = dir.path().join(
+                report["receipt_path"]
+                    .as_str()
+                    .ok_or("missing receipt path")?,
+            );
+            let persisted: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            assert_eq!(persisted, report["receipt"]);
+        } else {
+            persisted_failed_run_receipt(dir.path(), &outcome, &report);
+            assert!(
+                report["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("after-output"))
+            );
+        }
+
+        let (_dir, console) = run_app(&source, &["--console-only"]);
+        assert_eq!(console.exit_code, Some(code));
+        assert!(console.stdout == expected);
+        if code == 0 {
+            assert_eq!(console.stderr, "edge\n");
+        } else {
+            assert!(console.stderr.starts_with("edge\n"));
+            assert!(console.stderr.contains("after-output"));
+            assert!(!console.stderr.contains("run-failure-effect-evidence"));
+        }
+    }
+    Ok(())
+}
+
 /// bd-w1xhn: a denied host effect must be surfaced fail-VISIBLY in the signed
 /// host-effect ledger, never silently dropped. The exit code derives from the
 /// containment verdict (a single denied effect does not escalate containment,

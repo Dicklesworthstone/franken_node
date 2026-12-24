@@ -1822,7 +1822,7 @@ enum FailedRunEffects {
 
 fn failed_run_effects(
     ledger: Option<&ops::engine_dispatcher::HostEffectLedger>,
-    persisted: Option<(&Path, &RunCommandOutput)>,
+    persisted: Option<(&Path, &RunCommandOutput<'_>)>,
     persistence_error: Option<&str>,
 ) -> FailedRunEffects {
     use runtime::effect_receipt::{EffectKind, PolicyOutcome};
@@ -1851,7 +1851,7 @@ fn failed_run_effects(
     else {
         return unknown("RECEIPT_INVALID");
     };
-    if serde_json::to_value(&output.receipt).as_ref().ok() != Some(&receipt) {
+    if serde_json::to_value(output.receipt).as_ref().ok() != Some(&receipt) {
         return unknown("RECEIPT_MISMATCH");
     }
     let Ok(authenticated) = load_authenticated_run_ledger_record(project_root, &receipt) else {
@@ -1916,7 +1916,7 @@ pub(crate) fn emit_failed_run_effect_evidence(
     error: &str,
     json: bool,
     console_only: bool,
-    persisted: Option<(&Path, &RunCommandOutput)>,
+    persisted: Option<(&Path, &RunCommandOutput<'_>)>,
     persistence_error: Option<&str>,
 ) -> Result<()> {
     if console_only {
@@ -1945,9 +1945,9 @@ pub(crate) fn emit_failed_run_effect_evidence(
             {
                 evidence["refusal_stage"] = serde_json::to_value(stage)?;
             }
-            evidence["preflight"] = serde_json::to_value(&output.preflight)?;
-            evidence["dispatch"] = serde_json::to_value(&output.dispatch)?;
-            evidence["receipt"] = serde_json::to_value(&output.receipt)?;
+            evidence["preflight"] = serde_json::to_value(output.preflight)?;
+            evidence["dispatch"] = serde_json::to_value(output.dispatch)?;
+            evidence["receipt"] = serde_json::to_value(output.receipt)?;
             evidence["receipt_path"] = serde_json::Value::String(output.receipt_path.clone());
         }
         if let Some(error) = persistence_error {
@@ -1963,7 +1963,7 @@ pub(crate) fn emit_failed_run_effect_evidence(
     if let Some((_, output)) = persisted {
         println!(
             "{}",
-            render_run_execution_receipt_summary(&output.receipt, Path::new(&output.receipt_path),)
+            render_run_execution_receipt_summary(output.receipt, Path::new(&output.receipt_path))
         );
         use ops::engine_dispatcher::NativeWriteRefusal;
         match output.receipt.core.write_refusal {
@@ -2013,7 +2013,7 @@ pub(crate) fn emit_interrupted_run_effect_evidence(
     interruption: &ops::engine_dispatcher::NativeRunInterruption,
     json: bool,
     console_only: bool,
-    persisted: Option<&RunCommandOutput>,
+    persisted: Option<&RunCommandOutput<'_>>,
     persistence_error: Option<&str>,
 ) -> Result<()> {
     if console_only {
@@ -2034,9 +2034,9 @@ pub(crate) fn emit_interrupted_run_effect_evidence(
                 .context("failed serializing the cooperative stop's verified final ledger")?;
         }
         if let Some(output) = persisted {
-            envelope["preflight"] = serde_json::to_value(&output.preflight)?;
-            envelope["dispatch"] = serde_json::to_value(&output.dispatch)?;
-            envelope["receipt"] = serde_json::to_value(&output.receipt)?;
+            envelope["preflight"] = serde_json::to_value(output.preflight)?;
+            envelope["dispatch"] = serde_json::to_value(output.dispatch)?;
+            envelope["receipt"] = serde_json::to_value(output.receipt)?;
             envelope["receipt_path"] = serde_json::Value::String(output.receipt_path.clone());
         } else if let Some(dispatch) = interruption.dispatch_report() {
             // Retain the product-signed identity capture needed to verify a
@@ -2056,7 +2056,7 @@ pub(crate) fn emit_interrupted_run_effect_evidence(
     if let Some(output) = persisted {
         println!(
             "{}",
-            render_run_execution_receipt_summary(&output.receipt, Path::new(&output.receipt_path),)
+            render_run_execution_receipt_summary(output.receipt, Path::new(&output.receipt_path))
         );
     }
     if let Some(ledger) = verified_final_ledger {
@@ -2123,9 +2123,9 @@ pub(crate) fn emit_run_completion_output(
     if json {
         let output = RunCommandOutput {
             success: dispatch.exit_code == Some(0) && !dispatch.terminated_by_signal,
-            preflight: preflight.clone(),
-            dispatch: dispatch.clone(),
-            receipt: receipt.clone(),
+            preflight,
+            dispatch,
+            receipt,
             receipt_path: receipt_path.display().to_string(),
             containment_verdict: native_containment_action(&dispatch.runtime, dispatch.exit_code),
         };
@@ -4322,40 +4322,46 @@ pub(crate) fn dispatch_run_command(args: cli::RunArgs) -> Result<()> {
                 eprint!("{}", dispatch.captured_output.stderr);
             }
         }
-        let output = RunCommandOutput {
-            success: false,
-            preflight: preflight.clone(),
-            dispatch: dispatch.clone(),
-            receipt: receipt.clone(),
-            receipt_path: receipt_path.display().to_string(),
-            containment_verdict: native_containment_action(&dispatch.runtime, dispatch.exit_code),
-        };
-        #[cfg(feature = "engine")]
-        let interruption = error.downcast_ref::<ops::engine_dispatcher::NativeRunInterruption>();
-        #[cfg(feature = "engine")]
-        if let Some(interruption) = interruption {
-            emit_interrupted_run_effect_evidence(
-                interruption,
-                json,
-                console_only,
-                Some(&output),
-                None,
-            )?;
-        }
-        #[cfg(feature = "engine")]
-        let emit_failure = interruption.is_none();
-        #[cfg(not(feature = "engine"))]
-        let emit_failure = true;
-        if emit_failure {
-            emit_failed_run_effect_evidence(
-                dispatch.host_effect_ledger.as_ref(),
-                &dispatch.captured_output,
-                &error.to_string(),
-                json,
-                console_only,
-                Some((&project_root, &output)),
-                None,
-            )?;
+        if !console_only {
+            let output = RunCommandOutput {
+                success: false,
+                preflight: &preflight,
+                dispatch: &dispatch,
+                receipt: &receipt,
+                receipt_path: receipt_path.display().to_string(),
+                containment_verdict: native_containment_action(
+                    &dispatch.runtime,
+                    dispatch.exit_code,
+                ),
+            };
+            #[cfg(feature = "engine")]
+            let interruption =
+                error.downcast_ref::<ops::engine_dispatcher::NativeRunInterruption>();
+            #[cfg(feature = "engine")]
+            if let Some(interruption) = interruption {
+                emit_interrupted_run_effect_evidence(
+                    interruption,
+                    json,
+                    console_only,
+                    Some(&output),
+                    None,
+                )?;
+            }
+            #[cfg(feature = "engine")]
+            let emit_failure = interruption.is_none();
+            #[cfg(not(feature = "engine"))]
+            let emit_failure = true;
+            if emit_failure {
+                emit_failed_run_effect_evidence(
+                    dispatch.host_effect_ledger.as_ref(),
+                    &dispatch.captured_output,
+                    &error.to_string(),
+                    json,
+                    console_only,
+                    Some((&project_root, &output)),
+                    None,
+                )?;
+            }
         }
     } else {
         emit_run_completion_output(
