@@ -744,8 +744,10 @@ pub struct DsrReleaseLinkage {
     pub profile: String,
     pub binary_path: String,
     pub binary_sha256: String,
-    pub l1_recomputed_digest: String,
-    pub l2_recomputed_digest: String,
+    /// Only digests computed from local observations belong in these fields.
+    /// A signed claim alone cannot supply a missing measurement.
+    pub l1_recomputed_digest: Option<String>,
+    pub l2_recomputed_digest: Option<String>,
     pub consumption_authenticated: bool,
     pub receipt_verdict: OracleColor,
     pub qualifies_for_release: bool,
@@ -1137,8 +1139,8 @@ fn close_condition_structured_log_line(
         dsr_signer_key_id: dsr.map(|d| d.signer_key_id.clone()),
         dsr_signer_id: dsr.map(|d| d.signer_id.clone()),
         dsr_receipt_sha256: dsr.map(|d| d.dsr_receipt_sha256.clone()),
-        l1_recomputed_digest: dsr.map(|d| d.l1_recomputed_digest.clone()),
-        l2_recomputed_digest: dsr.map(|d| d.l2_recomputed_digest.clone()),
+        l1_recomputed_digest: dsr.and_then(|d| d.l1_recomputed_digest.clone()),
+        l2_recomputed_digest: dsr.and_then(|d| d.l2_recomputed_digest.clone()),
         consumption_authenticated: dsr.map(|d| d.consumption_authenticated),
     }
 }
@@ -2611,14 +2613,15 @@ pub fn compute_l1_oracle_input_digest(
     corpus_path: &Path,
     l1_verdict_path: &Path,
 ) -> Result<RecomputedOracleDigest> {
-    read_l1_oracle_input(corpus_path, l1_verdict_path, None)
+    read_l1_oracle_input(corpus_path, l1_verdict_path).map(|(digest, _)| digest)
 }
 
+// Keep the exact document used to compute the digest for the release checks.
+// A policy failure must not discard a successfully computed observation digest.
 fn read_l1_oracle_input(
     corpus_path: &Path,
     l1_verdict_path: &Path,
-    release: Option<(&Path, &CloseConditionEvalOptions<'_>)>,
-) -> Result<RecomputedOracleDigest> {
+) -> Result<(RecomputedOracleDigest, Value)> {
     let corpus_doc = read_json_value(corpus_path)
         .map_err(|detail| anyhow::anyhow!("L1 corpus results unreadable: {detail}"))?;
     let verdict_doc = read_json_value(l1_verdict_path)
@@ -2648,30 +2651,6 @@ fn read_l1_oracle_input(
     let verdict = parse_oracle_color_str(verdict_str)?;
 
     let total_cases = u64::try_from(per_tests.len()).unwrap_or(u64::MAX);
-    if let Some((root, options)) = release {
-        if total_cases < RELEASE_MIN_L1_CASES {
-            bail!(
-                "/dsr receipt L1 case_count {total_cases} is below release minimum {RELEASE_MIN_L1_CASES}"
-            );
-        }
-        let thresholds =
-            super::compat_corpus_run::CorpusThresholds::from_report(Some(&corpus_doc))?;
-        validate_release_corpus(root, &corpus_doc, &thresholds)?;
-        let generated = chrono::DateTime::parse_from_rfc3339(
-            get_str(&corpus_doc, &["corpus", "generated_at_utc"])
-                .context("missing release corpus generated_at_utc")?,
-        )?
-        .with_timezone(&chrono::Utc);
-        let age = options.now_utc.unwrap_or_else(chrono::Utc::now) - generated;
-        if age < -chrono::Duration::minutes(5) {
-            bail!("release corpus generated_at_utc is more than five minutes in the future");
-        }
-        if let Some(hours) = options.max_age_hours
-            && age.to_std().is_ok_and(|d| d.as_secs_f64() > hours * 3600.0)
-        {
-            bail!("release corpus generated_at_utc is stale");
-        }
-    }
     let mut passed_cases = 0_u64;
     let mut failed_cases = 0_u64;
     for row in per_tests {
@@ -2697,13 +2676,38 @@ fn read_l1_oracle_input(
     hasher.update(passed_cases.to_le_bytes());
     hasher.update(failed_cases.to_le_bytes());
 
-    Ok(RecomputedOracleDigest {
+    let digest = RecomputedOracleDigest {
         digest: format!("sha256:{}", hex::encode(hasher.finalize())),
         case_count: total_cases,
         passed_cases,
         failed_cases,
         verdict,
-    })
+    };
+    Ok((digest, corpus_doc))
+}
+
+fn validate_dsr_release_corpus(
+    root: &Path,
+    options: &CloseConditionEvalOptions<'_>,
+    corpus_doc: &Value,
+) -> Result<()> {
+    let thresholds = super::compat_corpus_run::CorpusThresholds::from_report(Some(corpus_doc))?;
+    validate_release_corpus(root, corpus_doc, &thresholds)?;
+    let generated = chrono::DateTime::parse_from_rfc3339(
+        get_str(corpus_doc, &["corpus", "generated_at_utc"])
+            .context("missing release corpus generated_at_utc")?,
+    )?
+    .with_timezone(&chrono::Utc);
+    let age = options.now_utc.unwrap_or_else(chrono::Utc::now) - generated;
+    if age < -chrono::Duration::minutes(5) {
+        bail!("release corpus generated_at_utc is more than five minutes in the future");
+    }
+    if let Some(hours) = options.max_age_hours
+        && age.to_std().is_ok_and(|d| d.as_secs_f64() > hours * 3600.0)
+    {
+        bail!("release corpus generated_at_utc is stale");
+    }
+    Ok(())
 }
 
 /// Recompute the canonical L2 oracle input digest directly from raw Test262
@@ -3426,9 +3430,22 @@ fn verify_dsr_release_receipt_against_workspace(
     let l1_verdict_path = root.join(L1_PRODUCT_VERDICT_PATH);
     // Supplying a receipt directly also exposes qualifies_for_release.
     // Neither caller can opt a GREEN receipt out of checkout verification.
-    let release = (core.verdict == OracleColor::Green).then_some((root, options));
-    let recomputed_l1 = match read_l1_oracle_input(&l1_corpus_path, &l1_verdict_path, release) {
-        Ok(digest) => {
+    let recomputed_l1 = match read_l1_oracle_input(&l1_corpus_path, &l1_verdict_path) {
+        Ok((digest, corpus_doc)) => {
+            if digest.case_count < RELEASE_MIN_L1_CASES
+                && (core.verdict == OracleColor::Green
+                    || (options.release_mode
+                        && core.oracles.l1_product.verdict == OracleColor::Green))
+            {
+                errors.push(format!(
+                    "/dsr receipt L1 case_count {} is below release minimum {RELEASE_MIN_L1_CASES}",
+                    digest.case_count
+                ));
+            } else if core.verdict == OracleColor::Green
+                && let Err(err) = validate_dsr_release_corpus(root, options, &corpus_doc)
+            {
+                errors.push(format!("failed validating L1 release corpus: {err:#}"));
+            }
             if !crate::security::constant_time::ct_eq(
                 &core.oracles.l1_product.recomputed_digest,
                 &digest.digest,
@@ -3450,16 +3467,6 @@ fn verify_dsr_release_receipt_against_workspace(
                     core.oracles.l1_product.verdict, digest.verdict
                 ));
             }
-            if options.release_mode
-                && digest.case_count < RELEASE_MIN_L1_CASES
-                && (core.oracles.l1_product.verdict == OracleColor::Green
-                    || core.verdict == OracleColor::Green)
-            {
-                errors.push(format!(
-                    "/dsr receipt L1 case_count {} is below release minimum {RELEASE_MIN_L1_CASES}",
-                    digest.case_count
-                ));
-            }
             Some(digest)
         }
         Err(err) => {
@@ -3479,7 +3486,7 @@ fn verify_dsr_release_receipt_against_workspace(
                 || doc["source_revision"]["franken_engine_commit"]
                     != core.source_pins.franken_engine
             {
-                bail!("L2 source_revision disagrees with /dsr source pins");
+                errors.push("L2 source_revision disagrees with /dsr source pins".to_string());
             }
             recompute_l2_observations(&doc, &path)
         });
@@ -3579,12 +3586,8 @@ fn verify_dsr_release_receipt_against_workspace(
         profile: core.build.profile.clone(),
         binary_path: core.build.binary_path.clone(),
         binary_sha256: core.build.binary_sha256.clone(),
-        l1_recomputed_digest: recomputed_l1
-            .map(|r| r.digest)
-            .unwrap_or_else(|| core.oracles.l1_product.recomputed_digest.clone()),
-        l2_recomputed_digest: recomputed_l2
-            .map(|r| r.digest)
-            .unwrap_or_else(|| core.oracles.l2_engine_boundary.recomputed_digest.clone()),
+        l1_recomputed_digest: recomputed_l1.map(|r| r.digest),
+        l2_recomputed_digest: recomputed_l2.map(|r| r.digest),
         consumption_authenticated,
         receipt_verdict: core.verdict.clone(),
         qualifies_for_release,
@@ -6591,7 +6594,13 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
         let stale = evaluate_release_policy_linkage_with_options(tmp.path(), &base_opts)
             .expect("stale signed measurements");
         assert_eq!(stale.verdict, OracleColor::Red);
-        assert!(!stale.dsr_linkage.unwrap().qualifies_for_release);
+        let stale_link = stale.dsr_linkage.expect("stale linkage");
+        assert!(!stale_link.qualifies_for_release);
+        assert!(!stale_link.consumption_authenticated);
+        assert_eq!(
+            stale_link.l1_recomputed_digest,
+            dsr_meta.l1_recomputed_digest
+        );
         let mut direct = base_opts.clone();
         direct.release_mode = false;
         let direct = evaluate_release_policy_linkage_with_options(tmp.path(), &direct)
@@ -6679,5 +6688,53 @@ frankenengine-extension-host = { path = "../franken_engine/crates/franken-extens
                 .iter()
                 .any(|f| f.contains("below release minimum 1000"))
         );
+    }
+
+    #[test]
+    fn dsr_linkage_never_substitutes_claims_for_observations() {
+        let tmp = TempDir::new().expect("workspace");
+        let root = tmp.path();
+        let (pins, key_path, key) = write_dsr_test_workspace(root, 3, false);
+        let receipt = build_signed_dsr_receipt(root, &pins, &key, false);
+        let mut core = receipt.core;
+        let actual_l2 = core.oracles.l2_engine_boundary.recomputed_digest.clone();
+        core.oracles.l2_engine_boundary.recomputed_digest = format!("sha256:{}", "0".repeat(64));
+        core.source_pins.franken_engine = "f".repeat(40);
+        let skewed = sign_dsr_release_receipt(core, &key, "test-only").expect("signed test vector");
+        let path = root.join("skewed.json");
+        fs::write(&path, serde_json::to_vec(&skewed).unwrap()).unwrap();
+        let options = CloseConditionEvalOptions {
+            dsr_receipt_path: Some(&path),
+            trusted_dsr_public_key_path: Some(&key_path),
+            expected_source_pins: Some(&pins),
+            ..CloseConditionEvalOptions::default()
+        };
+        let evaluate = || {
+            let (link, errors) =
+                verify_dsr_release_receipt_against_workspace(root, &options).expect("linkage");
+            assert!(!link.consumption_authenticated);
+            assert!(!link.qualifies_for_release);
+            (link, errors.join("\n"))
+        };
+        let (link, errors) = evaluate();
+        assert!(errors.contains("L2 source_revision disagrees"), "{errors}");
+        assert!(errors.contains("L2 recomputed_digest"), "{errors}");
+        assert_eq!(
+            link.l2_recomputed_digest.as_deref(),
+            Some(actual_l2.as_str())
+        );
+        assert!(link.l1_recomputed_digest.is_some());
+
+        fs::write(root.join(COMPATIBILITY_CORPUS_RESULTS_PATH), "{}").unwrap();
+        let (link, errors) = evaluate();
+        assert!(errors.contains("failed recomputing L1"), "{errors}");
+        assert_eq!(link.l1_recomputed_digest, None);
+        assert_eq!(link.l2_recomputed_digest, Some(actual_l2));
+
+        fs::write(root.join(DEFAULT_L2_CASE_LOG_PATH), "{}\n").unwrap();
+        let (link, errors) = evaluate();
+        assert!(errors.contains("case_log_sha256"), "{errors}");
+        assert_eq!(link.l1_recomputed_digest, None);
+        assert_eq!(link.l2_recomputed_digest, None);
     }
 }

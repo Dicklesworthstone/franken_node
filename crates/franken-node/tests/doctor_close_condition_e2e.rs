@@ -1246,42 +1246,51 @@ fn online_per_test_results(passed: u64, failed: u64) -> Vec<Value> {
         .collect()
 }
 
-/// bd-ihusm: corpus metadata attesting a genuine oracle run, with a digest
-/// recomputed from `per_tests` by the same helper the gate uses — so the
-/// fixture represents a valid (not synthesized) artifact.
-fn online_corpus_meta(per_tests: &[Value]) -> Value {
+/// Synthetic observations for reader tests. Only the release fixture has a
+/// captured input tree and a Node reference in addition to Bun.
+fn online_corpus_meta(per_tests: &[Value], release_version: Option<&str>) -> Value {
     let result_digest =
         frankenengine_node::ops::close_condition::compute_compatibility_corpus_result_digest(
             per_tests,
         );
-    let runtime_versions = BTreeMap::from([
+    let mut runtime_versions = BTreeMap::from([
         ("bun".to_string(), "1.3.14-test".to_string()),
         (
             "franken-engine-native".to_string(),
             "0.1.0-test".to_string(),
         ),
     ]);
+    let topology = if release_version.is_some() {
+        runtime_versions.insert("node".to_string(), "v22.14.0-test".to_string());
+        "triad"
+    } else {
+        "dyad"
+    };
+    let references: Vec<_> = runtime_versions
+        .iter()
+        .filter(|(id, _)| id.as_str() != "franken-engine-native")
+        .map(|(id, version)| {
+            serde_json::json!({
+                "runtime_id": id, "runtime_name": id, "version": version, "is_reference": true,
+            })
+        })
+        .collect();
     let observations_digest = frankenengine_node::ops::close_condition::compute_compatibility_corpus_runtime_observations_digest(
         per_tests,
         frankenengine_node::ops::close_condition::COMPATIBILITY_RUNTIME_OBSERVATIONS_SCHEMA_VERSION,
         &result_digest,
-        "dyad",
+        topology,
         &runtime_versions,
     )
     .expect("fixture runtime observations digest");
     serde_json::json!({
-        "corpus_version": "compat-corpus-test",
+        "corpus_version": release_version.unwrap_or("compat-corpus-test"),
         "provenance": frankenengine_node::ops::close_condition::COMPATIBILITY_CORPUS_ONLINE_PROVENANCE,
         "result_digest": result_digest,
         "runtime_observations_schema_version": frankenengine_node::ops::close_condition::COMPATIBILITY_RUNTIME_OBSERVATIONS_SCHEMA_VERSION,
         "runtime_observations_digest": observations_digest,
-        "lockstep_topology": "dyad",
-        "reference_runtimes": [{
-            "runtime_id": "bun",
-            "runtime_name": "bun",
-            "version": "1.3.14-test",
-            "is_reference": true,
-        }],
+        "lockstep_topology": topology,
+        "reference_runtimes": references,
         "product_runtime": {
             "runtime_id": "franken-engine-native",
             "runtime_name": "franken-engine-native",
@@ -1296,7 +1305,7 @@ fn online_corpus_meta(per_tests: &[Value]) -> Value {
 fn write_v2_compatibility_fixture(root: &Path, proof_carrying_effects: Value) {
     let per_tests = online_per_test_results(98, 2);
     let corpus = serde_json::json!({
-        "corpus": online_corpus_meta(&per_tests),
+        "corpus": online_corpus_meta(&per_tests, None),
         "thresholds": { "overall_pass_rate_min_pct": 95.0 },
         "totals": {
             "total_test_cases": 100,
@@ -2211,6 +2220,40 @@ fn doctor_close_condition_failure_names_missing_input_and_fix_command_bd_9zrqh()
     );
 }
 
+fn release_corpus_meta(root: &Path, rows: &mut [Value]) -> Value {
+    use frankenengine_node::ops::compat_corpus_run::{
+        CORPUS_FIXTURE_SCHEMA_VERSION, capture_corpus, content_addressed_corpus_version,
+    };
+
+    let inputs = root.join("crates/franken-node/tests/fixtures/compat_corpus");
+    let family = inputs.join("fs");
+    let mut cases = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter_mut().enumerate() {
+        let file = format!("case-{index}.js");
+        write_fixture(&family.join(&file), &format!("void {index};"));
+        row["band"] = Value::from(["core", "high-value", "edge"][index % 3]);
+        row["runtime_observations"]["node"] = row["runtime_observations"]["bun"].clone();
+        cases.push(serde_json::json!({
+            "id": row["test_id"], "file": file,
+            "band": row["band"], "risk_band": row["risk_band"],
+        }));
+    }
+    let manifest = serde_json::json!({
+        "schema_version": CORPUS_FIXTURE_SCHEMA_VERSION, "api_family": "fs", "cases": cases,
+    });
+    write_fixture(&family.join("manifest.json"), &manifest.to_string());
+    let version = if cfg!(unix) {
+        let snapshot = capture_corpus(&inputs).expect("capture release inputs");
+        content_addressed_corpus_version(&snapshot).expect("release corpus version")
+    } else {
+        "capture-unavailable".to_string()
+    };
+    let mut meta = online_corpus_meta(rows, Some(&version));
+    meta["policy_mode"] = Value::from("balanced");
+    meta["generated_at_utc"] = Value::from(chrono::Utc::now().to_rfc3339());
+    meta
+}
+
 #[test]
 fn doctor_close_condition_dsr_release_mode_authenticates_consumption_and_rejects_gh_actions_r62() {
     use frankenengine_node::ops::close_condition::{
@@ -2222,14 +2265,15 @@ fn doctor_close_condition_dsr_release_mode_authenticates_consumption_and_rejects
 
     let root = fixture_root_with_ci_gate(false);
     // Replace the 100-case local corpus with a 1,000-case release corpus.
-    let per_tests = online_per_test_results(1_000, 0);
+    let mut per_tests = online_per_test_results(1_000, 0);
+    let meta = release_corpus_meta(root.path(), &mut per_tests);
     let proof = v2_proof_block(
         &l1_acceptance_chain_entries(),
         serde_json::json!(["fs.read", "fs.write", "http.request"]),
         3,
     );
     let corpus = serde_json::json!({
-        "corpus": online_corpus_meta(&per_tests),
+        "corpus": meta,
         "thresholds": { "overall_pass_rate_min_pct": 95.0 },
         "totals": {
             "total_test_cases": 1000,
@@ -2279,7 +2323,7 @@ fn doctor_close_condition_dsr_release_mode_authenticates_consumption_and_rejects
         "dimension": "l2_engine_boundary",
         "verdict": "GREEN",
         "owner_track": "10.17",
-        "timestamp": "2026-12-13T15:00:00+00:00",
+        "timestamp": chrono::Utc::now().to_rfc3339(),
         "source_revision": {
             "schema_version": "franken-node/source-revision/v1",
             "franken_node_commit": option_env!("FRANKEN_NODE_SOURCE_GIT_SHA")
@@ -2436,48 +2480,58 @@ fn doctor_close_condition_dsr_release_mode_authenticates_consumption_and_rejects
         "GH Actions URL must fail closed"
     );
 
-    // 2. Signed /dsr release-mode passes cleanly with structured JSONL metadata.
-    let ok = Command::cargo_bin("franken-node")
-        .expect("franken-node binary")
-        .current_dir(root.path())
-        .args([
-            "doctor",
-            "--structured-logs-jsonl",
-            "--trace-id",
-            "trace-dsr-r62",
-            "close-condition",
-            "--json",
-            "--release-mode",
-            "--receipt-signing-key",
-            signing_key_path.display().to_string().as_str(),
-            "--dsr-receipt",
-            dsr_receipt_path.display().to_string().as_str(),
-            "--trusted-dsr-public-key",
-            dsr_pub_path.display().to_string().as_str(),
-            "--expected-dsr-run-id",
-            "dsr-cli-e2e-001",
-            "--expected-dsr-attempt",
-            "1",
-            "--max-age-hours",
-            "6",
-        ])
-        .output()
-        .expect("run dsr release mode");
-    assert!(
-        ok.status.success(),
-        "signed /dsr release-mode should pass: stdout={} stderr={}",
-        String::from_utf8_lossy(&ok.stdout),
-        String::from_utf8_lossy(&ok.stderr)
-    );
+    let run_release = |trusted_key: &Path| {
+        Command::cargo_bin("franken-node")
+            .expect("franken-node binary")
+            .current_dir(root.path())
+            .args([
+                "doctor",
+                "--structured-logs-jsonl",
+                "--trace-id",
+                "trace-dsr-r62",
+                "close-condition",
+                "--json",
+                "--release-mode",
+                "--receipt-signing-key",
+            ])
+            .arg(&signing_key_path)
+            .arg("--dsr-receipt")
+            .arg(&dsr_receipt_path)
+            .arg("--trusted-dsr-public-key")
+            .arg(trusted_key)
+            .args([
+                "--expected-dsr-run-id",
+                "dsr-cli-e2e-001",
+                "--expected-dsr-attempt",
+                "1",
+                "--max-age-hours",
+                "6",
+            ])
+            .output()
+            .expect("run dsr release mode")
+    };
+
+    // 2. Require the complete conjunction on targets with corpus capture.
+    let ok = run_release(&dsr_pub_path);
     let receipt_json: Value = serde_json::from_slice(&ok.stdout).expect("receipt JSON");
-    assert_eq!(receipt_json["composite_verdict"], "GREEN");
+    let stderr_jsonl = String::from_utf8_lossy(&ok.stderr);
+    if cfg!(unix) {
+        assert!(ok.status.success(), "{receipt_json} {stderr_jsonl}");
+        assert_eq!(receipt_json["composite_verdict"], "GREEN");
+        assert!(stderr_jsonl.contains("\"consumption_authenticated\":true"));
+    } else {
+        assert_eq!(ok.status.code(), Some(1));
+        assert_eq!(receipt_json["composite_verdict"], "RED");
+        assert!(stderr_jsonl.contains("corpus capture is unavailable"));
+        assert!(stderr_jsonl.contains("\"consumption_authenticated\":false"));
+    }
     assert_eq!(
         receipt_json["release_policy_linkage"]["source"],
         DSR_RELEASE_LINKAGE_SOURCE
     );
     assert_eq!(
         receipt_json["release_policy_linkage"]["dsr_linkage"]["consumption_authenticated"],
-        true
+        cfg!(unix)
     );
     assert_eq!(
         receipt_json["release_policy_linkage"]["dsr_linkage"]["l1_recomputed_digest"],
@@ -2487,9 +2541,7 @@ fn doctor_close_condition_dsr_release_mode_authenticates_consumption_and_rejects
         receipt_json["release_policy_linkage"]["dsr_linkage"]["l2_recomputed_digest"],
         l2_dig.digest
     );
-    let stderr_jsonl = String::from_utf8_lossy(&ok.stderr);
     assert!(stderr_jsonl.contains("\"dsr_run_id\":\"dsr-cli-e2e-001\""));
-    assert!(stderr_jsonl.contains("\"consumption_authenticated\":true"));
 
     // 3. Wrong trusted /dsr public key must exit non-zero in --release-mode.
     let wrong_key = ed25519_dalek::SigningKey::from_bytes(&[0x77_u8; 32]);
@@ -2498,31 +2550,31 @@ fn doctor_close_condition_dsr_release_mode_authenticates_consumption_and_rejects
         &wrong_pub_path,
         &format!("{}\n", hex::encode(wrong_key.verifying_key().to_bytes())),
     );
-    let wrong_out = Command::cargo_bin("franken-node")
-        .expect("franken-node binary")
-        .current_dir(root.path())
-        .args([
-            "doctor",
-            "close-condition",
-            "--json",
-            "--release-mode",
-            "--receipt-signing-key",
-            signing_key_path.display().to_string().as_str(),
-            "--dsr-receipt",
-            dsr_receipt_path.display().to_string().as_str(),
-            "--trusted-dsr-public-key",
-            wrong_pub_path.display().to_string().as_str(),
-            "--expected-dsr-run-id",
-            "dsr-cli-e2e-001",
-            "--expected-dsr-attempt",
-            "1",
-            "--max-age-hours",
-            "6",
-        ])
-        .output()
-        .expect("run wrong key release mode");
-    assert!(
-        !wrong_out.status.success(),
-        "wrong /dsr trusted key must fail closed with non-zero exit"
+    let wrong_out = run_release(&wrong_pub_path);
+    assert_eq!(wrong_out.status.code(), Some(1));
+    let wrong: Value = serde_json::from_slice(&wrong_out.stdout).expect("wrong-key receipt");
+    assert_eq!(
+        wrong["release_policy_linkage"]["dsr_linkage"]["consumption_authenticated"],
+        false
     );
+
+    // 4. A changed case log invalidates L2 alone. No event may echo the
+    // originally signed L2 claim as a freshly computed digest.
+    write_fixture(&root.path().join(DEFAULT_L2_CASE_LOG_PATH), "{}\n");
+    let broken = run_release(&dsr_pub_path);
+    assert_eq!(broken.status.code(), Some(1));
+    let red: Value = serde_json::from_slice(&broken.stdout).expect("invalid-log receipt");
+    assert_eq!(red["composite_verdict"], "RED");
+    let link = &red["release_policy_linkage"]["dsr_linkage"];
+    assert_eq!(link["consumption_authenticated"], false);
+    assert_eq!(link["qualifies_for_release"], false);
+    assert_eq!(link["l1_recomputed_digest"], l1_dig.digest);
+    assert_eq!(link.get("l2_recomputed_digest"), Some(&Value::Null));
+    let logs = String::from_utf8(broken.stderr).expect("structured diagnostics");
+    assert!(logs.contains("case_log_sha256"), "{logs}");
+    for line in logs.lines() {
+        let event: Value = serde_json::from_str(line).expect("JSONL event");
+        assert_eq!(event["l1_recomputed_digest"], l1_dig.digest);
+        assert!(event.get("l2_recomputed_digest").is_none());
+    }
 }
