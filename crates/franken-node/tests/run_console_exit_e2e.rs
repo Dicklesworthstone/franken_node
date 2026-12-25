@@ -1249,6 +1249,68 @@ fn run_profile_selection_preserves_file_environment_and_explicit_cli_precedence(
     }
 }
 
+#[test]
+fn receipt_lookup_reselects_the_file_profile_and_reads_the_current_key() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use frankenengine_node::observability::evidence_ledger::{
+        EvidenceEntry, verify_evidence_entry,
+    };
+    use frankenengine_node::observability::evidence_ledger_durable::DurableEvidenceLedger;
+
+    let dir = profile_selection_workspace(Some("balanced"));
+    let root = dir.path();
+    let path = root.join("franken_node.toml");
+    let base = std::fs::read_to_string(&path)?;
+    let launch_key = ed25519_dalek::SigningKey::from_bytes(&[19; 32]);
+    std::fs::write(root.join("launch.key"), hex::encode(launch_key.to_bytes()))?;
+    let launch = format!(
+        "{base}\n[profiles.strict.security]\ndecision_receipt_signing_key_path = 'launch.key'\n"
+    );
+    std::fs::write(root.join("explicit.toml"), &launch)?;
+    std::fs::write(
+        &path,
+        format!(
+            "{launch}\n[profiles.balanced.security]\ndecision_receipt_signing_key_path = 'current.key'\n"
+        ),
+    )?;
+
+    // The operator's receipt lookup uses its own default file and profile,
+    // independently of the launch's CLI override and explicit config.
+    for (index, seed) in [31_u8, 32].into_iter().enumerate() {
+        let current = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        std::fs::write(root.join("current.key"), hex::encode(current.to_bytes()))?;
+        let mut command = Command::new(franken_node_bin());
+        command
+            .current_dir(root)
+            .env_remove("FRANKEN_NODE_PROFILE")
+            .env_remove("FRANKEN_NODE_SECURITY_DECISION_RECEIPT_SIGNING_KEY_PATH")
+            .args(["run", "app.js", "--json", "--policy", "strict"]);
+        if index == 1 {
+            command.args(["--config", "explicit.toml"]);
+        }
+        let output = command.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["receipt"]["profile"], "strict");
+        let entries = DurableEvidenceLedger::open_default(root)?.entries_json()?;
+        assert_eq!(entries.len(), index + 1);
+        let entry: EvidenceEntry =
+            serde_json::from_str(entries.last().context("no run decision")?)?;
+        assert_eq!(report["receipt"]["receipt_id"], entry.decision_id);
+        assert_eq!(
+            report["receipt"]["receipt_hash"],
+            entry.payload["receipt_hash"]
+        );
+        assert!(verify_evidence_entry(&entry, &current.verifying_key()).is_ok());
+        assert!(verify_evidence_entry(&entry, &launch_key.verifying_key()).is_err());
+    }
+    Ok(())
+}
+
 /// An omitted --policy must retain strict's real admission rule, not merely
 /// print "strict" on a receipt while allowing the high-risk dependency.
 #[test]

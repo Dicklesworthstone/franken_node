@@ -11,6 +11,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::push_bounded;
 use crate::security::impossible_default::CapabilityToken;
@@ -491,11 +492,10 @@ impl Config {
         }
         // Parse the buffer just hashed, never reopen the path between the
         // commitment check and policy construction.
-        let document =
-            toml::from_str(content).map_err(|e| ConfigError::ParseFailed(path.into(), e))?;
+        let document = ConfigDocument::parse(path, content)?;
         let resolved = Self::resolve_document(
             Some(path.to_path_buf()),
-            document,
+            &document,
             CliOverrides::default(),
             &|_| None,
         )?;
@@ -543,16 +543,31 @@ impl Config {
         cli_overrides: CliOverrides,
         env_lookup: &impl Fn(&str) -> Option<String>,
     ) -> Result<ResolvedConfig, ConfigError> {
+        Self::resolve_from_file(explicit_path, cli_overrides, env_lookup, None)
+    }
+
+    fn resolve_from_file(
+        explicit_path: Option<&Path>,
+        cli_overrides: CliOverrides,
+        env_lookup: &impl Fn(&str) -> Option<String>,
+        reader: Option<&mut RunConfigReader>,
+    ) -> Result<ResolvedConfig, ConfigError> {
         let source_path = if let Some(path) = explicit_path {
             Some(path.to_path_buf())
         } else {
             default_candidates().into_iter().find(|path| path.exists())
         };
 
-        let document = if let Some(path) = source_path.as_deref() {
-            ConfigDocument::load(path)?
-        } else {
-            ConfigDocument::default()
+        let owned;
+        let document = match (source_path.as_deref(), reader) {
+            (Some(path), Some(reader)) => reader.read(path)?,
+            (path, _) => {
+                owned = path
+                    .map(ConfigDocument::load)
+                    .transpose()?
+                    .unwrap_or_default();
+                &owned
+            }
         };
 
         Self::resolve_document(source_path, document, cli_overrides, env_lookup)
@@ -560,7 +575,7 @@ impl Config {
 
     fn resolve_document(
         source_path: Option<PathBuf>,
-        document: ConfigDocument,
+        document: &ConfigDocument,
         cli_overrides: CliOverrides,
         env_lookup: &impl Fn(&str) -> Option<String>,
     ) -> Result<ResolvedConfig, ConfigError> {
@@ -3324,8 +3339,11 @@ struct ConfigDocument {
 
 impl ConfigDocument {
     fn load(path: &Path) -> Result<Self, ConfigError> {
-        let content = read_config_content(path)?;
-        toml::from_str(&content).map_err(|e| ConfigError::ParseFailed(path.into(), e))
+        Self::parse(path, &read_config_content(path)?)
+    }
+
+    fn parse(path: &Path, content: &str) -> Result<Self, ConfigError> {
+        toml::from_str(content).map_err(|e| ConfigError::ParseFailed(path.into(), e))
     }
 
     fn profile_block(&self, profile: Profile) -> Option<&ConfigOverrides> {
@@ -3334,6 +3352,76 @@ impl ConfigDocument {
             .iter()
             .find(|(raw, _)| normalize_profile_key(raw) == target)
             .map(|(_, overrides)| overrides)
+    }
+}
+
+/// One supervisor's two configuration reads. Only the parsed TOML is reusable.
+/// The receipt lookup consumes the reader and selects its own profile, environment
+/// and signing key. Never serialize this into the native worker request.
+#[derive(Default)]
+pub struct RunConfigReader {
+    previous: Option<Box<ParsedRunConfig>>,
+}
+
+struct ParsedRunConfig {
+    content: Zeroizing<String>,
+    document: ConfigDocument,
+}
+
+impl Drop for ParsedRunConfig {
+    fn drop(&mut self) {
+        // The extra lifetime of the parse includes unselected profile blocks.
+        let document = &mut self.document;
+        for block in std::iter::once(&mut document.base).chain(document.profiles.values_mut()) {
+            if let Some(trust) = &mut block.trust {
+                trust.registry_signing_key.zeroize();
+            }
+            if let Some(keys) = block
+                .security
+                .as_mut()
+                .and_then(|s| s.authorized_api_keys.take())
+            {
+                for mut key in keys {
+                    key.zeroize();
+                }
+            }
+        }
+    }
+}
+
+impl RunConfigReader {
+    fn read(&mut self, path: &Path) -> Result<&ConfigDocument, ConfigError> {
+        let content = Zeroizing::new(read_config_content(path)?);
+        let parsed = match self.previous.take() {
+            Some(previous) if bool::from(previous.content.as_bytes().ct_eq(content.as_bytes())) => {
+                previous
+            }
+            _ => {
+                let document = ConfigDocument::parse(path, &content)?;
+                Box::new(ParsedRunConfig { content, document })
+            }
+        };
+        Ok(&self.previous.insert(parsed).document)
+    }
+
+    /// Validate the default configuration for an ordinary launch. Explicit and
+    /// deployment-pinned files use their existing separate resolution paths.
+    pub fn resolve_run(&mut self, overrides: CliOverrides) -> Result<ResolvedConfig, ConfigError> {
+        let resolved =
+            Config::resolve_from_file(None, overrides, &|key| std::env::var(key).ok(), Some(self))?;
+        resolved.config.validate()?;
+        Ok(resolved)
+    }
+
+    /// Repeat discovery and the bounded file read, even for an unchanged path.
+    /// Receipt export deliberately does not require full runtime validation.
+    pub fn resolve_receipt(mut self) -> Result<ResolvedConfig, ConfigError> {
+        Config::resolve_from_file(
+            None,
+            CliOverrides::default(),
+            &|key| std::env::var(key).ok(),
+            self.previous.is_some().then_some(&mut self),
+        )
     }
 }
 
@@ -7068,6 +7156,109 @@ authorized_api_keys = ["test-api-key"]
          [runtime]\nmax_instructions = 9000\n\
          [profiles.balanced.runtime]\nmax_instructions = 7000\n"
             .to_string()
+    }
+
+    #[test]
+    fn run_config_reuses_only_the_parse_and_reapplies_precedence() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("franken_node.toml");
+        let content = format!(
+            "{}\n[profiles.strict.security]\ndecision_receipt_signing_key_path = 'strict.key'\n",
+            admitted_config_fixture()
+        );
+        std::fs::write(&path, content)?;
+        let mut reader = RunConfigReader::default();
+        let launch = Config::resolve_from_file(
+            Some(&path),
+            CliOverrides {
+                profile: Some(Profile::Strict),
+            },
+            &|_| None,
+            Some(&mut reader),
+        )?;
+        launch.config.validate()?;
+        assert_eq!(launch.selected_profile, Profile::Strict);
+        let launch_path = launch.config.security.decision_receipt_signing_key_path;
+        assert_eq!(launch_path.as_deref(), Some(Path::new("strict.key")));
+        let original = reader.previous.as_ref().map(|p| p.content.as_ptr());
+        assert!(original.is_some());
+        let receipt = Config::resolve_from_file(
+            Some(&path),
+            CliOverrides::default(),
+            &|_| None,
+            Some(&mut reader),
+        )?;
+        // The freshly read buffer and the retained one coexist at comparison.
+        // Keeping the original allocation exercises the reuse branch.
+        assert_eq!(
+            original,
+            reader.previous.as_ref().map(|p| p.content.as_ptr())
+        );
+        assert_eq!(receipt.selected_profile, Profile::Balanced);
+        assert_eq!(receipt.config.runtime.max_instructions, Some(7000));
+        assert_eq!(
+            receipt.config.security.decision_receipt_signing_key_path,
+            None
+        );
+
+        let env = |key: &str| match key {
+            "FRANKEN_NODE_PROFILE" => Some("strict".to_string()),
+            "FRANKEN_NODE_SECURITY_DECISION_RECEIPT_SIGNING_KEY_PATH" => {
+                Some("env.key".to_string())
+            }
+            _ => None,
+        };
+        let changed = Config::resolve_from_file(
+            Some(&path),
+            CliOverrides::default(),
+            &env,
+            Some(&mut reader),
+        )?;
+        assert_eq!(changed.selected_profile, Profile::Strict);
+        let changed_path = changed.config.security.decision_receipt_signing_key_path;
+        assert_eq!(changed_path.as_deref(), Some(Path::new("env.key")));
+        assert!(changed.decisions.iter().any(|d| {
+            d.field == "security.decision_receipt_signing_key_path" && d.stage == MergeStage::Env
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn run_config_reopens_files_and_refuses_stale_fallback() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = directory.path().join("first.toml");
+        let second = directory.path().join("second.toml");
+        let mut reader = RunConfigReader::default();
+        let mut resolve = |path: &Path| {
+            Config::resolve_from_file(
+                Some(path),
+                CliOverrides::default(),
+                &|_| None,
+                Some(&mut reader),
+            )
+        };
+        std::fs::write(&first, admitted_config_fixture())?;
+        assert_eq!(resolve(&first)?.config.runtime.max_instructions, Some(7000));
+        std::fs::write(&first, admitted_config_fixture().replace("7000", "8000"))?;
+        assert_eq!(resolve(&first)?.config.runtime.max_instructions, Some(8000));
+        assert!(matches!(resolve(&second), Err(ConfigError::ReadFailed(..))));
+        std::fs::copy(&first, &second)?;
+        assert_eq!(
+            resolve(&second)?.source_path.as_deref(),
+            Some(second.as_path())
+        );
+        std::fs::write(&second, "[security")?;
+        assert!(matches!(
+            resolve(&second),
+            Err(ConfigError::ParseFailed(ref path, _)) if path == &second
+        ));
+        std::fs::write(&second, "#".repeat(MAX_CONFIG_FILE_BYTES as usize + 1))?;
+        assert!(matches!(resolve(&second), Err(ConfigError::ReadFailed(..))));
+        assert!(matches!(
+            resolve(directory.path()),
+            Err(ConfigError::ReadFailed(..))
+        ));
+        Ok(())
     }
 
     #[test]

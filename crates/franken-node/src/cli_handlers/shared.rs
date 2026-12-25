@@ -10,7 +10,7 @@ use frankenengine_node::api::middleware::{AuthIdentity, AuthMethod, TraceContext
 use frankenengine_node::cli::{self, Cli, Command};
 #[cfg(not(feature = "control-plane"))]
 use frankenengine_node::cli_api::middleware::{AuthIdentity, AuthMethod, TraceContext};
-use frankenengine_node::config::{self, CliOverrides, Profile};
+use frankenengine_node::config::{self, Profile};
 use frankenengine_node::ops;
 use frankenengine_node::security;
 use frankenengine_node::security::decision_receipt::{
@@ -1335,13 +1335,9 @@ pub(crate) fn parse_signing_key_from_blob(raw: &[u8]) -> Option<ed25519_dalek::S
     None
 }
 
-pub(crate) fn resolve_receipt_signing_key_path(
-    cli_override: Option<&Path>,
+fn resolve_receipt_signing_key_path(
+    reader: config::RunConfigReader,
 ) -> Result<Option<(PathBuf, &'static str)>> {
-    if let Some(path) = cli_override {
-        return Ok(Some((path.to_path_buf(), "cli")));
-    }
-
     // We only need the OPTIONAL `security.decision_receipt_signing_key_path`
     // field here, so resolve through the merge pipeline WITHOUT running full
     // `Config::validate()`. Full validation enforces unrelated fail-closed
@@ -1353,18 +1349,10 @@ pub(crate) fn resolve_receipt_signing_key_path(
     // discoverable we fall through to `Ok(None)` so the caller can emit the
     // specific, fail-closed "no signing key was configured" refusal. A genuinely
     // unreadable/malformed config file still surfaces its load error here.
-    let resolved = config::Config::resolve_without_validation_with_env(
-        None,
-        CliOverrides::default(),
-        &|key| std::env::var(key).ok(),
-    )
-    .context("failed resolving configuration for receipt export")?;
-    if let Some(path) = resolved
-        .config
-        .security
-        .decision_receipt_signing_key_path
-        .clone()
-    {
+    let resolved = reader
+        .resolve_receipt()
+        .context("failed resolving configuration for receipt export")?;
+    if let Some(path) = resolved.config.security.decision_receipt_signing_key_path {
         let source = resolved
             .decisions
             .iter()
@@ -1412,7 +1400,17 @@ pub(crate) fn load_ed25519_signing_material_from_path(
 pub(crate) fn load_receipt_signing_material(
     cli_override: Option<&Path>,
 ) -> Result<Option<Ed25519SigningMaterial>> {
-    let Some((path, source)) = resolve_receipt_signing_key_path(cli_override)? else {
+    if let Some(path) = cli_override {
+        return load_ed25519_signing_material_from_path(path, "receipt signing key", "cli")
+            .map(Some);
+    }
+    load_run_receipt_signing_material(config::RunConfigReader::default())
+}
+
+pub(crate) fn load_run_receipt_signing_material(
+    reader: config::RunConfigReader,
+) -> Result<Option<Ed25519SigningMaterial>> {
+    let Some((path, source)) = resolve_receipt_signing_key_path(reader)? else {
         return Ok(None);
     };
 

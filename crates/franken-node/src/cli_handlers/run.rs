@@ -3513,17 +3513,17 @@ pub(crate) fn dispatch_run_command(args: cli::RunArgs) -> Result<()> {
             return named_cli_fail("franken-node/run-error-cli/v1", "run", json, err);
         }
     };
+    let mut config_reader = config::RunConfigReader::default();
+    let overrides = CliOverrides {
+        profile: profile_override,
+    };
     let resolution = match (config.as_deref(), admitted_config_sha256.as_deref()) {
         (Some(path), Some(commitment)) => config::Config::resolve_pinned(path, commitment),
         (_, Some(_)) => Err(config::ConfigError::ValidationFailed(
             "an admitted deployment run requires --config".to_string(),
         )),
-        (path, None) => config::Config::resolve(
-            path,
-            CliOverrides {
-                profile: profile_override,
-            },
-        ),
+        (Some(path), None) => config::Config::resolve(Some(path), overrides),
+        (None, None) => config_reader.resolve_run(overrides),
     };
     let mut resolved = match resolution.context("failed resolving configuration for run") {
         Ok(resolved) => resolved,
@@ -4058,7 +4058,7 @@ pub(crate) fn dispatch_run_command(args: cli::RunArgs) -> Result<()> {
             receipt.receipt_hash = compute_run_execution_receipt_hash(&receipt.core)?;
         }
         let planned_receipt_path = planned_run_execution_receipt_path(&project_root, &receipt)?;
-        let receipt_signing = load_receipt_signing_material(None);
+        let receipt_signing = crate::load_run_receipt_signing_material(config_reader);
         let receipt_limit = configured_run_receipt_limit(&resolved.config);
         // Persist the three project evidence stores concurrently. Keep
         // native-session authority live until they and incident capture
