@@ -3595,9 +3595,9 @@ mod engine {
             &self,
             package: &ExtensionPackage,
             settings: &CapturedOrchestratorSettings,
-        ) -> Result<(ResolutionOutcome, ExecutionModuleResolver, bool), String> {
+        ) -> Result<(ResolutionOutcome, ExecutionModuleResolver), String> {
             self.restore_restricted(package, settings, None)
-                .map(|(entry, resolver, lowering_only, _)| (entry, resolver, lowering_only))
+                .map(|(entry, resolver, _)| (entry, resolver))
         }
 
         fn restore_restricted(
@@ -3609,7 +3609,6 @@ mod engine {
             (
                 ResolutionOutcome,
                 ExecutionModuleResolver,
-                bool,
                 Option<NativeCounterfactualModuleExpectation>,
             ),
             String,
@@ -3686,12 +3685,6 @@ mod engine {
                     policy.as_ref(),
                 )
                 .map_err(|_| "frozen replay entrypoint policy admission failed".to_string())?;
-            let uses_closed_world_lowering_only_builtins = resolver
-                .authorize_closed_world_lowering_only_entry(&admission_context, policy.as_ref())
-                .map_err(|_| "frozen replay lowering-only builtin admission failed".to_string())?;
-            if modules.is_some() && uses_closed_world_lowering_only_builtins {
-                return Err("native module restrictions require runtime resolver execution".into());
-            }
             let syntax = entry.module.record.syntax;
             let commonjs = syntax == ModuleSyntax::CommonJs;
             let goal = match syntax {
@@ -3710,12 +3703,7 @@ mod engine {
             let runtime = resolver
                 .execution_replayable_resolver(root, policy.as_ref().clone(), None)
                 .map_err(|_| "cannot restore frozen replay module resolver".to_string())?;
-            Ok((
-                entry,
-                runtime,
-                uses_closed_world_lowering_only_builtins,
-                modules,
-            ))
+            Ok((entry, runtime, modules))
         }
 
         fn replay_graph(&self) -> Result<CapturedModuleGraph, String> {
@@ -6369,13 +6357,7 @@ mod engine {
                     );
                 }
                 let result = match modules {
-                    Some((entry, _resolver, true)) => {
-                        let mut delivered = package.clone();
-                        delivered.source = entry.module.record.source;
-                        delivered.module_root = None;
-                        orchestrator.execute(&delivered)
-                    }
-                    Some((entry, resolver, false)) => orchestrator
+                    Some((entry, resolver)) => orchestrator
                         .execute_resolved_entry_with_resolver(&package, &entry, resolver),
                     None => orchestrator.execute(&package),
                 };
@@ -6686,7 +6668,6 @@ mod engine {
             ExecutionOrchestrator,
             ResolutionOutcome,
             ExecutionModuleResolver,
-            bool,
             Option<NativeCounterfactualModuleExpectation>,
         ),
         String,
@@ -6695,7 +6676,7 @@ mod engine {
             .module_sources
             .as_ref()
             .ok_or_else(|| "native counterfactual requires frozen module sources".to_string())?;
-        let (entry, resolver, lowering_only, modules) =
+        let (entry, resolver, modules) =
             sources.restore_restricted(package, &payload.orchestrator, restrictions)?;
         let authority = RuntimeEvidenceAuthority::generate_runtime_owned(
             "franken-node.incident-counterfactual",
@@ -6714,24 +6695,7 @@ mod engine {
         orchestrator.disable_native_program_cache();
         orchestrator.set_process_argv(payload.process_argv.clone());
         orchestrator.set_clock_epoch_ms(payload.clock_epoch_ms);
-        Ok((orchestrator, entry, resolver, lowering_only, modules))
-    }
-
-    fn execute_counterfactual_entry(
-        orchestrator: &mut ExecutionOrchestrator,
-        package: &ExtensionPackage,
-        entry: &ResolutionOutcome,
-        resolver: ExecutionModuleResolver,
-        lowering_only: bool,
-    ) -> Result<OrchestratorResult, OrchestratorError> {
-        if lowering_only {
-            let mut delivered = package.clone();
-            delivered.source = entry.module.record.source.clone();
-            delivered.module_root = None;
-            orchestrator.execute(&delivered)
-        } else {
-            orchestrator.execute_resolved_entry_with_resolver(package, entry, resolver)
-        }
+        Ok((orchestrator, entry, resolver, modules))
     }
 
     fn ordered_counterfactual_prefix_hint(
@@ -6837,7 +6801,7 @@ mod engine {
         let process = payload.process.as_ref().ok_or_else(|| {
             "ordered native counterfactual requires original process preparation".to_string()
         })?;
-        let (mut orchestrator, entry, resolver, lowering_only, _) =
+        let (mut orchestrator, entry, resolver, _) =
             counterfactual_orchestrator(payload, package, None)?;
         let host_io = entries
             .iter()
@@ -6871,13 +6835,7 @@ mod engine {
             journal.clone(),
             ProcessSpawnAttemptAuthority::expiring_at_unix_ms(0),
         );
-        let result = execute_counterfactual_entry(
-            &mut orchestrator,
-            package,
-            &entry,
-            resolver,
-            lowering_only,
-        );
+        let result = orchestrator.execute_resolved_entry_with_resolver(package, &entry, resolver);
         provider.verify()?;
         let observed = match result {
             Ok(result) => CounterfactualObservation::completed(result)?,
@@ -7234,7 +7192,7 @@ mod engine {
                 } else {
                     // Every frozen source resolution retains the original
                     // parser and is authorized under the smaller grant set.
-                    let (mut orchestrator, entry, resolver, lowering_only, installed_modules) =
+                    let (mut orchestrator, entry, resolver, installed_modules) =
                         counterfactual_orchestrator(&payload, &package, module_restrictions.as_ref())?;
                     if installed_modules != module_expectation {
                         return Err("native module restrictions changed during frozen resolver installation".into());
@@ -7243,9 +7201,8 @@ mod engine {
                         payload.host_effect_transcript.clone(),
                     ));
                     orchestrator.set_host_io(inputs.clone(), Some(inputs.clone()));
-                    let exec_result = execute_counterfactual_entry(
-                        &mut orchestrator, &package, &entry, resolver, lowering_only,
-                    );
+                    let exec_result = orchestrator
+                        .execute_resolved_entry_with_resolver(&package, &entry, resolver);
                     let (observed, observed_denial) = match exec_result {
                         Ok(result) => (CounterfactualObservation::completed(result)?, None),
                         Err(error) if matches!(error.primary_error(),
@@ -7775,10 +7732,10 @@ mod engine {
                 .map(|sources| sources.restore(&payload.package, &payload.orchestrator))
                 .transpose()?;
             let (source_text, typed_annotations, preserve_runtime_module_loads) = match &modules {
-                Some((entry, _resolver, lowering_only)) => (
+                Some((entry, _resolver)) => (
                     entry.module.record.source.as_str(),
                     entry.module.record.typed_hostcall_annotations.clone(),
-                    !*lowering_only,
+                    true,
                 ),
                 None => (payload.package.source.as_str(), None, false),
             };
@@ -7893,17 +7850,14 @@ mod engine {
                     payload.orchestrator.auto_size_register_window,
                 )
                 .map_err(|error| format!("offline state reconstruction entry budget: {error}"))?;
-            // A lowering-only entry has no runtime source authority. For a
-            // delivered entry, use only its authenticated in-memory closure.
-            let module_resolver = modules.and_then(|(entry, resolver, lowering_only)| {
-                (!lowering_only).then(|| {
-                    let context = ResolutionContext::new(
-                        &expected.trace_id,
-                        decision_id,
-                        &payload.orchestrator.policy_id,
-                    );
-                    (resolver, entry.module.content_hash, context)
-                })
+            // Only a captured, authenticated in-memory closure can supply modules.
+            let module_resolver = modules.map(|(entry, resolver)| {
+                let context = ResolutionContext::new(
+                    &expected.trace_id,
+                    decision_id,
+                    &payload.orchestrator.policy_id,
+                );
+                (resolver, entry.module.content_hash, context)
             });
 
             Ok(Self {
@@ -9581,9 +9535,6 @@ mod engine {
             let entry = resolver
                 .resolve(&resolver.entry_request(), &context, policy.as_ref())
                 .expect("admit frozen entry source");
-            let lowering_only = resolver
-                .authorize_closed_world_lowering_only_entry(&context, policy.as_ref())
-                .expect("admit the same builtin path as production capture");
             let package = ExtensionPackage {
                 extension_id: "native-counterfactual-regression".into(),
                 source: entry.module.record.source.clone(),
@@ -9627,14 +9578,12 @@ mod engine {
                     ProcessSpawnAttemptAuthority::expiring_at_unix_ms(expires_at),
                 );
             }
-            let result = execute_counterfactual_entry(
-                &mut orchestrator,
+            let result = orchestrator.execute_resolved_entry_with_resolver(
                 &package,
                 &entry,
                 resolver
                     .execution_replayable_resolver(root, policy.as_ref().clone(), None)
                     .unwrap(),
-                lowering_only,
             );
             let capture = match result {
                 Ok(result) => NativeReplayCapture::from_execution(
@@ -9704,6 +9653,59 @@ mod engine {
                     denied_source_paths: vec![path.into()],
                 }),
             }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn frozen_ports_and_cluster_replay_offline_and_obey_source_restrictions() {
+            on_native_stack(|| {
+                let workspace = tempfile::tempdir().unwrap();
+                let root = workspace.path().join("original");
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join("helper.cjs"), "module.exports = 3;").unwrap();
+                let capture = record_frozen_counterfactual(
+                    &root,
+                    r#"const cluster = require('node:cluster');
+const w = require('worker_threads');
+const value = require('./helper.cjs');
+const { port1, port2 } = new w.MessageChannel();
+port2.on('message', n => {
+    if (n === 1) {
+        const next = w.receiveMessageOnPort(port2);
+        console.log(cluster.isPrimary, w.isMainThread, n, next.message);
+    } else {
+        console.log(n);
+        port2.close();
+    }
+});
+port1.postMessage(1);
+port1.postMessage(2);
+port1.postMessage(value);"#,
+                );
+                std::fs::rename(&root, workspace.path().join("archived")).unwrap();
+
+                let completed = counterfactual(&capture, &["fs_write".into()]).unwrap();
+                assert!(completed.baseline.satisfies_policy_equivalence());
+                assert_eq!(
+                    completed.terminal_state,
+                    NativeReplayTerminalState::Completed
+                );
+                assert!(completed.console_matches_original);
+                assert_eq!(completed.console_output.len(), 2);
+                assert_eq!(completed.console_output[0].message, "true true 1 2");
+                assert_eq!(completed.console_output[1].message, "3");
+
+                let denied =
+                    counterfactual_request(&capture, &module_request("helper.cjs")).unwrap();
+                assert_eq!(
+                    denied.terminal_state,
+                    NativeReplayTerminalState::EngineFailure
+                );
+                let refusal = denied.modules.unwrap().observed_denial.unwrap();
+                assert_eq!(refusal.request_specifier, "./helper.cjs");
+                assert!(denied.console_output.is_empty());
+                assert!(!root.exists(), "replay must leave the original tree absent");
+            });
         }
 
         #[cfg(unix)]
@@ -9847,26 +9849,20 @@ mod engine {
                 );
 
                 let payload = decode_capture(&capture).unwrap();
-                let (mut orchestrator, entry, resolver, lowering_only, expected) =
-                    counterfactual_orchestrator(
-                        &payload,
-                        &payload.package,
-                        request.module_restrictions.as_ref(),
-                    )
-                    .unwrap();
+                let (mut orchestrator, entry, resolver, expected) = counterfactual_orchestrator(
+                    &payload,
+                    &payload.package,
+                    request.module_restrictions.as_ref(),
+                )
+                .unwrap();
                 let expected = expected.unwrap();
                 let inputs = Arc::new(CounterfactualHostIo::new(
                     payload.host_effect_transcript.clone(),
                 ));
                 orchestrator.set_host_io(inputs.clone(), Some(inputs.clone()));
-                let error = execute_counterfactual_entry(
-                    &mut orchestrator,
-                    &payload.package,
-                    &entry,
-                    resolver,
-                    lowering_only,
-                )
-                .expect_err("the real engine must stop on the resolver policy");
+                let error = orchestrator
+                    .execute_resolved_entry_with_resolver(&payload.package, &entry, resolver)
+                    .expect_err("the real engine must stop on the resolver policy");
                 let (observed, _) =
                     observe_counterfactual_module_denial(&orchestrator, &error, &expected).unwrap();
                 inputs.verify(&observed.host_effect_transcript).unwrap();
@@ -11745,12 +11741,6 @@ mod engine {
                             let entry = resolver
                                 .resolve(&resolver.entry_request(), &context, policy.as_ref())
                                 .expect("admit frozen memory-admission entry");
-                            let lowering_only = resolver
-                                .authorize_closed_world_lowering_only_entry(
-                                    &context,
-                                    policy.as_ref(),
-                                )
-                                .expect("admit lowering-only memory-admission entry");
                             let exec_resolver = resolver
                                 .execution_replayable_resolver(
                                     root.path(),
@@ -11767,12 +11757,7 @@ mod engine {
                                 version: "test".into(),
                                 metadata: BTreeMap::new(),
                             };
-                            (
-                                config,
-                                package,
-                                Some(sources),
-                                Some((entry, exec_resolver, lowering_only)),
-                            )
+                            (config, package, Some(sources), Some((entry, exec_resolver)))
                         } else {
                             let config = OrchestratorConfig {
                                 force_lane: Some(lane),
@@ -11806,15 +11791,12 @@ mod engine {
                             )
                             .unwrap();
                         let error = match resolved_entry {
-                            Some((entry, exec_resolver, lowering_only)) => {
-                                execute_counterfactual_entry(
-                                    &mut orchestrator,
+                            Some((entry, exec_resolver)) => orchestrator
+                                .execute_resolved_entry_with_resolver(
                                     &package,
                                     &entry,
                                     exec_resolver,
-                                    lowering_only,
-                                )
-                            }
+                                ),
                             None => orchestrator.execute(&package),
                         }
                         .unwrap_err();

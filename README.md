@@ -10727,11 +10727,21 @@ one pass.
   `import`, reexports and `import()` for the engine's native `buffer`, `events`,
   `os`, `querystring`, `url`, `timers`, `timers/promises`, `perf_hooks`, `path`,
   `path/posix`, `path/win32`, `util`, `util/types`, `assert`, `assert/strict`,
-  `string_decoder`, `stream`, `stream/promises`, `module`, `crypto` and `zlib`
-  providers, including `node:` aliases. ESM default exports share
+  `string_decoder`, `stream`, `stream/promises`, `module`, `crypto`, `zlib`,
+  `worker_threads` and `cluster` providers, including `node:` aliases.
+  ESM default exports share
   the CommonJS objects, and named exports come from the same native providers.
   Each route retains its policy and information-flow checks, including cached
-  loads. This does not provide the complete Node/Bun builtin API inventory.
+  loads. Frozen execution and replay resolve builtins against the captured graph.
+  The engine implements a subset of the Node and Bun builtin APIs.
+  `cluster.isPrimary` and `worker_threads.isMainThread` are true.
+  `cluster.fork()` and `new Worker(...)` cannot spawn processes or threads.
+
+  Within the runtime, a `MessagePort` listener and `receiveMessageOnPort` share
+  one queue. If a listener receives `1` and synchronously reads `2`, the next
+  event carries `3`. A read from an empty queue returns `undefined`. A queued
+  `undefined` arrives inside a `{ message: undefined }` result.
+
   TypeScript enums and prefix assertions such as `<number>value` in frozen
   `.ts`, `.mts` and `.cts` modules use the engine's existing normalizer.
   Assertions erase types without converting runtime values; their type-only

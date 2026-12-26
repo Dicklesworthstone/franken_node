@@ -1400,10 +1400,6 @@ impl PinnedModuleRegistry {
         }
     }
 
-    pub fn has_commonjs_search_routes(&self) -> bool {
-        !self.explicit_resolution_routes.is_empty() || !self.lookup_path_routes.is_empty()
-    }
-
     fn metadata_importer<'a>(&self, referrer: Option<&'a str>) -> Result<&'a str> {
         let importer = referrer.ok_or_else(|| {
             error(

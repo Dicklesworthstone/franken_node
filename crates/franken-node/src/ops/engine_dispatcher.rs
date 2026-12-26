@@ -11111,7 +11111,6 @@ impl ProcessSpawnProvider for AttributingProcessSpawnProvider {
 struct FrozenNativeModules {
     entry: frankenengine_engine::module_resolver::ResolutionOutcome,
     resolver: frankenengine_engine::module_resolver::ExecutionModuleResolver,
-    uses_closed_world_lowering_only_builtins: bool,
     summary: NativeModuleGraphSummary,
     replay_sources: Option<crate::ops::native_replay::CapturedModuleSources>,
     attribution_tracker: Arc<RuntimePackageAttributionTracker>,
@@ -11417,15 +11416,6 @@ fn prepare_native_frozen_modules(
                 policy.as_ref(),
             )
             .map_err(|error| format!("Frozen entrypoint policy admission failed: {error}"))?;
-        let uses_closed_world_lowering_only_builtins = if publisher_approval.is_none() {
-            resolver
-                .authorize_closed_world_lowering_only_entry(&admission_context, policy.as_ref())
-                .map_err(|error| {
-                    format!("Frozen lowering-only builtin admission failed: {error}")
-                })?
-        } else {
-            false
-        };
         let summary = NativeModuleGraphSummary {
             graph_input_hash: resolver.summary().graph_input_hash.clone(),
             entrypoint: resolver.summary().entrypoint.clone(),
@@ -11451,7 +11441,6 @@ fn prepare_native_frozen_modules(
         Ok(FrozenNativeModules {
             entry,
             resolver,
-            uses_closed_world_lowering_only_builtins,
             summary,
             replay_sources,
             attribution_tracker,
@@ -17295,8 +17284,6 @@ impl EngineDispatcher {
         let mut frozen_module_summary = None;
         let mut replay_module_sources = None;
         let mut resolved_entry = None;
-        let mut execution_root = Some(module_root);
-        let mut replay_root = None;
         let attribution_tracker;
         let source_code = if let Some(modules) = frozen_modules {
             use frankenengine_engine::module_resolver::ModuleSyntax;
@@ -17309,39 +17296,31 @@ impl EngineDispatcher {
                 ModuleSyntax::Script | ModuleSyntax::CommonJs => ParseGoal::Script,
                 _ => ParseGoal::Module,
             };
-            if modules.uses_closed_world_lowering_only_builtins {
-                // This authorized entry needs no runtime resolver. Move the
-                // body directly into the package and withhold the filesystem
-                // root until capture, including on failed execution.
-                replay_root = execution_root.take();
-                modules.entry.module.record.source
-            } else {
-                // Resolved execution admits the record by canonical hash.
-                // Keep its only source here until dispatch returns, then
-                // transfer it into the capture package on either outcome.
-                let resolver = modules.resolver;
-                #[cfg(target_os = "linux")]
-                let resolver = {
-                    let mut resolver = resolver;
-                    if let Some(mut grant) = module_preparation
-                        && !capture_replay
-                        && process_spawn_admission.is_none()
-                        && trust_requirements.registry_artifact_approval.is_none()
-                        && NativeSourceGraphHint::enabled()
-                        && frozen_module_summary
-                            .as_ref()
-                            .is_some_and(|summary| summary.graph_input_hash == grant.graph_hash)
-                    {
-                        resolver.install_prepared_module_store(
-                            &grant.directory,
-                            Zeroizing::new(std::mem::take(&mut grant.key)),
-                        );
-                    }
-                    resolver
-                };
-                resolved_entry = Some((modules.entry, resolver));
-                String::new()
-            }
+            // Every frozen entry uses its sealed resolver, including programs
+            // that import only builtins. Move the source into the capture
+            // package after dispatch returns on either outcome.
+            let resolver = modules.resolver;
+            #[cfg(target_os = "linux")]
+            let resolver = {
+                let mut resolver = resolver;
+                if let Some(mut grant) = module_preparation
+                    && !capture_replay
+                    && process_spawn_admission.is_none()
+                    && trust_requirements.registry_artifact_approval.is_none()
+                    && NativeSourceGraphHint::enabled()
+                    && frozen_module_summary
+                        .as_ref()
+                        .is_some_and(|summary| summary.graph_input_hash == grant.graph_hash)
+                {
+                    resolver.install_prepared_module_store(
+                        &grant.directory,
+                        Zeroizing::new(std::mem::take(&mut grant.key)),
+                    );
+                }
+                resolver
+            };
+            resolved_entry = Some((modules.entry, resolver));
+            String::new()
         } else {
             attribution_tracker = prepare_best_effort_package_attribution_tracker(
                 &project_paths,
@@ -17372,7 +17351,7 @@ impl EngineDispatcher {
             ),
             source: source_code,
             source_file: Some(execution_app_path.to_string_lossy().to_string()),
-            module_root: execution_root,
+            module_root: Some(module_root),
             capabilities,
             version: env!("CARGO_PKG_VERSION").to_string(), // Extract from package metadata
             metadata: attribution_tracker
@@ -17744,9 +17723,6 @@ impl EngineDispatcher {
                 }
                 None => orchestrator.execute(&package),
             };
-            if let Some(root) = replay_root {
-                package.module_root = Some(root);
-            }
             match result {
                 Ok(result) => result,
                 Err(error) => {

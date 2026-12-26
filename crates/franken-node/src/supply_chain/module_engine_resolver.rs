@@ -330,9 +330,7 @@ impl CapturedEngineResolver {
                         && let Some(builtin) = builtin_paths.get(id.as_str())
                     {
                         builtin_specifiers.insert((*builtin).to_owned());
-                    } else if let Some(builtin) = node_builtin_specifier(&dep.specifier)
-                        .or_else(|| lowering_only_cjs_builtin_specifier(&dep.specifier))
-                    {
+                    } else if let Some(builtin) = node_builtin_specifier(&dep.specifier) {
                         builtin_specifiers.insert(builtin.to_owned());
                     }
                 }
@@ -504,105 +502,6 @@ impl CapturedEngineResolver {
             engine_style(self.registry.entry_style()),
         )
         .with_compatibility_mode(CompatibilityMode::NodeCompat)
-    }
-
-    /// Return `Ok(true)` iff the sealed graph consists solely of a single
-    /// CommonJS entrypoint plus `Require` edges to `ModuleKind::NativeBuiltin`
-    /// targets, at least one of those targets is a lowering-only core builtin
-    /// (`node:cluster`; `node:net` and `node:tls` graduated to first-class
-    /// `NativeBuiltinModule` providers in sibling `franken_engine@ed33d8b56`),
-    /// no file/URL metadata routes are present, and every builtin dependency is
-    /// authorized by `policy`.
-    ///
-    /// When `Ok(true)` is returned, `EngineDispatcher` can execute the
-    /// pre-captured entry source with `module_root = None` and
-    /// `module_resolver = None` so `lowering_pipeline` lowers `cluster`
-    /// inline without exposing any live disk module loader.
-    pub fn authorize_closed_world_lowering_only_entry(
-        &self,
-        context: &ResolutionContext,
-        policy: &dyn ModulePolicyHook,
-    ) -> ResolutionResult<bool> {
-        let mut non_builtins = self
-            .registry
-            .modules()
-            .filter(|module| module.kind() != ModuleKind::NativeBuiltin);
-        let Some(entry_module) = non_builtins.next() else {
-            return Ok(false);
-        };
-        if non_builtins.next().is_some() || entry_module.kind() != ModuleKind::CommonJs {
-            return Ok(false);
-        }
-        if self
-            .registry
-            .resolutions()
-            .any(|target| target.kind() == ResolutionKind::File)
-            || self.registry.url_resolutions().next().is_some()
-            || self.registry.has_commonjs_search_routes()
-        {
-            return Ok(false);
-        }
-        let builtins_by_id: BTreeMap<&str, &RegisteredModule> = self
-            .registry
-            .modules()
-            .filter(|module| module.kind() == ModuleKind::NativeBuiltin)
-            .map(|module| (module.id(), module))
-            .collect();
-        let mut has_lowering_only_builtin = false;
-        let mut edges = Vec::with_capacity(entry_module.dependencies().len());
-        for dep in entry_module.dependencies() {
-            if dep.style != RequestStyle::Require {
-                return Ok(false);
-            }
-            let RegisteredTarget::Module { id } = &dep.target else {
-                return Ok(false);
-            };
-            let Some(&target_module) = builtins_by_id.get(id.as_str()) else {
-                return Ok(false);
-            };
-            let origin_path = target_module.origin().path.as_str();
-            if NativeBuiltinModule::from_specifier(origin_path).is_none() {
-                if lowering_only_cjs_builtin_specifier(origin_path).is_some() {
-                    has_lowering_only_builtin = true;
-                } else {
-                    return Ok(false);
-                }
-            }
-            edges.push((dep, target_module));
-        }
-        if !has_lowering_only_builtin {
-            return Ok(false);
-        }
-        for (dep, target_module) in edges {
-            let mut request = ModuleRequest::new(&dep.specifier, ImportStyle::Require)
-                .with_import_attributes(engine_attributes(&dep.import_attributes))
-                .with_compatibility_mode(CompatibilityMode::NodeCompat);
-            request.referrer = Some(entry_module.id().to_owned());
-            let origin_path = target_module.origin().path.as_str();
-            let record = if let Some(builtin) = NativeBuiltinModule::from_specifier(origin_path) {
-                builtin.record(target_module.id())
-            } else {
-                let canonical = lowering_only_cjs_builtin_specifier(origin_path)
-                    .expect("validated lowering-only builtin above");
-                ModuleRecord {
-                    id: target_module.id().to_owned(),
-                    syntax: ModuleSyntax::CommonJs,
-                    source: String::new(),
-                    typed_hostcall_annotations: None,
-                    dependencies: Vec::new(),
-                    required_capabilities: BTreeSet::from([
-                        RuntimeCapability::ModuleLoad,
-                        RuntimeCapability::Builtin,
-                    ]),
-                    provenance: ModuleProvenance {
-                        kind: ModuleSourceKind::BuiltIn,
-                        origin: canonical.to_owned(),
-                    },
-                }
-            };
-            self.authorize(&request, &record, context, policy)?;
-        }
-        Ok(true)
     }
 
     /// Install this immutable registry for native runtime loads. The absolute
@@ -904,7 +803,7 @@ impl CapturedEngineResolver {
                     .ok_or_else(|| {
                         denied(
                             ResolutionErrorCode::UnsupportedSpecifier,
-                            "lowering-only core module has no runtime module object",
+                            "no runtime provider for this builtin",
                             request,
                             context,
                             None,
@@ -1764,16 +1663,6 @@ fn metadata_outcome(
     })
 }
 
-fn lowering_only_cjs_builtin_specifier(specifier: &str) -> Option<&'static str> {
-    // `net`/`node:net` and `tls`/`node:tls` graduated to first-class
-    // `NativeBuiltinModule::{Net, Tls}` providers in `franken_engine@ed33d8b56`.
-    // Only `cluster` remains lowering-only for single-file closed-world CJS.
-    match specifier {
-        "cluster" | "node:cluster" => Some("node:cluster"),
-        _ => None,
-    }
-}
-
 fn native_builtin_provider(
     specifier: &str,
     style: RequestStyle,
@@ -1790,15 +1679,10 @@ fn native_builtin_provider(
         }
         return Ok(None);
     }
-    if let Some(canonical) =
-        NativeBuiltinModule::from_specifier(specifier).map(NativeBuiltinModule::canonical_specifier)
-    {
-        return Ok(Some(canonical));
-    }
-    if style == RequestStyle::Require {
-        return Ok(lowering_only_cjs_builtin_specifier(specifier));
-    }
-    Ok(None)
+    Ok(
+        NativeBuiltinModule::from_specifier(specifier)
+            .map(NativeBuiltinModule::canonical_specifier),
+    )
 }
 
 fn engine_attributes(attributes: &super::ImportAttributes) -> EngineImportAttributes {
@@ -3338,23 +3222,25 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
                 "app.cjs",
                 ImportStyle::Require,
                 "require('http'); require('node:http'); \
-                 require('https'); require('node:https');",
+                 require('https'); require('node:https'); \
+                 require('worker_threads'); require('node:worker_threads');",
             ),
             (
                 "app.mjs",
                 ImportStyle::Import,
                 "import 'http'; import 'node:http'; import '#transport'; \
-                 import 'https'; import 'node:https'; import '#secure';",
+                 import 'https'; import 'node:https'; import '#secure'; \
+                 import 'worker_threads'; import 'node:worker_threads'; import '#workers';",
             ),
         ] {
             let root = tempfile::tempdir().unwrap();
             put(
                 root.path(),
                 "package.json",
-                r##"{"imports":{"#transport":"http","#secure":"https"}}"##,
+                r##"{"imports":{"#transport":"http","#secure":"https","#workers":"worker_threads"}}"##,
             );
             put(root.path(), entrypoint, source);
-            for name in ["http", "https"] {
+            for name in ["http", "https", "worker_threads"] {
                 put(
                     root.path(),
                     &format!("node_modules/{name}/index.js"),
@@ -3373,7 +3259,7 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
             put(
                 root.path(),
                 "package.json",
-                r##"{"imports":{"#transport":"worker_threads","#secure":"worker_threads"}}"##,
+                r##"{"imports":{"#transport":"worker_threads","#secure":"worker_threads","#workers":"http"}}"##,
             );
             let replayed = capsule::replay(encoded.bytes(), encoded.digest()).unwrap();
             let restored = CapturedEngineResolver::new(replayed, &pin).ok().unwrap();
@@ -3381,7 +3267,7 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
                 RuntimeCapability::ModuleLoad,
                 RuntimeCapability::Builtin,
             ]));
-            assert_eq!(live.summary().modules, 3);
+            assert_eq!(live.summary().modules, 4);
             assert_eq!(
                 live.resolve_chain(&live.entry_request(), &context(), &policy)
                     .unwrap(),
@@ -3401,6 +3287,11 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
             for (bare, mapped, native) in [
                 ("http", "#transport", NativeBuiltinModule::Http),
                 ("https", "#secure", NativeBuiltinModule::Https),
+                (
+                    "worker_threads",
+                    "#workers",
+                    NativeBuiltinModule::WorkerThreads,
+                ),
             ] {
                 let delivered = restored
                     .resolve_shared(&request(bare, style), &context(), &policy)
@@ -3454,8 +3345,8 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
             }
             assert_eq!(
                 provider_ids.len(),
-                2,
-                "HTTP and HTTPS keep distinct providers"
+                3,
+                "HTTP, HTTPS and worker_threads keep distinct providers"
             );
             for uncaptured in ["fs", "node:fs", "net", "node:tls"] {
                 assert_eq!(
@@ -3513,13 +3404,15 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
         assert_eq!(refused.code, "ERR_INVALID_MODULE_SPECIFIER");
         assert_eq!(refused.detail, "unsupported path spelling");
 
+        // Inspector is a known Node name with metadata but no executable
+        // provider. Exercise all three forms admitted for worker_threads above.
         for (file, source) in [
-            ("app.cjs", "require('worker_threads');"),
+            ("app.cjs", "require('inspector');"),
             ("app.cjs", "require('node:unknown');"),
             ("app.cjs", "let name='buffer'; name=input; require(name);"),
             ("app.cjs", "require.resolve(input, {paths: ['./local']});"),
             ("app.cjs", "require('#builtin');"),
-            ("app.mjs", "import 'node:worker_threads';"),
+            ("app.mjs", "import 'node:inspector';"),
             ("app.mjs", "import('node:unknown');"),
             ("app.mjs", "let name='buffer'; name=input; import(name);"),
             (
@@ -3527,13 +3420,13 @@ require.resolve(path.resolve(__dirname,'asset.txt'));
                 "let name = 'node:path'; name=input; import(name);",
             ),
             ("app.mjs", "import '#path';"),
-            ("app.mjs", "import '#workers';"),
+            ("app.mjs", "import '#inspect';"),
         ] {
             let root = tempfile::tempdir().unwrap();
             put(
                 root.path(),
                 "package.json",
-                r##"{"imports":{"#builtin":"buffer","#path":"node:path","#workers":"worker_threads"}}"##,
+                r##"{"imports":{"#builtin":"buffer","#path":"node:path","#inspect":"inspector"}}"##,
             );
             put(root.path(), file, source);
             let graph = capture(root.path(), file, GraphOptions::default()).unwrap();
@@ -10185,58 +10078,86 @@ import('node:buffer').then(
     }
 
     #[test]
-    fn lowering_only_cjs_builtins_admit_closed_graph_and_refuse_runtime_object_or_esm() {
+    fn cluster_uses_the_captured_provider_in_commonjs_and_esm() {
         let builtin_granted = CapabilityPolicyHook::new(BTreeSet::from([
             RuntimeCapability::ModuleLoad,
             RuntimeCapability::Builtin,
         ]));
-        for (specifier, source) in [
+        for (file, style, specifier, source) in [
             (
+                "app.cjs",
+                ImportStyle::Require,
                 "cluster",
                 "const cluster = require('cluster'); console.log(cluster.isPrimary);",
             ),
             (
+                "app.cjs",
+                ImportStyle::Require,
                 "node:cluster",
                 "const cluster = require('node:cluster'); console.log(cluster.isPrimary);",
             ),
+            (
+                "app.mjs",
+                ImportStyle::Import,
+                "cluster",
+                "import 'cluster';",
+            ),
+            (
+                "app.mjs",
+                ImportStyle::Import,
+                "node:cluster",
+                "import 'node:cluster';",
+            ),
         ] {
             let root = tempfile::tempdir().unwrap();
-            put(root.path(), "app.cjs", source);
-            let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
+            put(root.path(), file, source);
+            let graph = capture(root.path(), file, GraphOptions::default()).unwrap();
             let pin = graph.report().input_hash.clone();
             let resolver = CapturedEngineResolver::new(graph, &pin).unwrap();
             let entry = resolver
                 .resolve(&resolver.entry_request(), &context(), &granted())
                 .unwrap();
+            let request = ModuleRequest::new(specifier, style)
+                .with_referrer(entry.module.record.id.clone())
+                .with_compatibility_mode(CompatibilityMode::NodeCompat);
+            let loaded = resolver
+                .resolve_shared(&request, &context(), &builtin_granted)
+                .unwrap();
+            assert_eq!(
+                NativeBuiltinModule::from_record(loaded.module.record.record()),
+                Some(NativeBuiltinModule::Cluster)
+            );
             assert_eq!(
                 resolver
-                    .authorize_closed_world_lowering_only_entry(&context(), &granted())
+                    .resolve_shared(&request, &context(), &granted())
                     .unwrap_err()
                     .code,
                 ResolutionErrorCode::PolicyDenied,
                 "{specifier} must fail closed without RuntimeCapability::Builtin"
             );
-            assert!(
-                resolver
-                    .authorize_closed_world_lowering_only_entry(&context(), &builtin_granted)
-                    .unwrap(),
-                "{specifier} single-file CJS entry should qualify for closed-world lowering-only execution"
-            );
-            let mut runtime_req = ModuleRequest::new(specifier, ImportStyle::Require)
-                .with_compatibility_mode(CompatibilityMode::NodeCompat);
-            runtime_req.referrer = Some(entry.module.record.id);
+            let other = if style == ImportStyle::Require {
+                "node:inspector"
+            } else {
+                "inspector"
+            };
             assert_eq!(
                 resolver
-                    .resolve_shared(&runtime_req, &context(), &builtin_granted)
+                    .resolve_shared(
+                        &ModuleRequest::new(other, style)
+                            .with_referrer(entry.module.record.id.clone())
+                            .with_compatibility_mode(CompatibilityMode::NodeCompat),
+                        &context(),
+                        &builtin_granted,
+                    )
                     .unwrap_err()
                     .code,
                 ResolutionErrorCode::UnsupportedSpecifier,
-                "{specifier}"
+                "{other}"
             );
         }
 
-        // A multi-file project combining a relative module with require('cluster')
-        // must NOT qualify for the single-module lowering-only fast path.
+        // A relative import alongside the builtin still needs the captured
+        // helper. Both loads must resolve after the live files change.
         let multi_root = tempfile::tempdir().unwrap();
         put(
             multi_root.path(),
@@ -10247,23 +10168,29 @@ import('node:buffer').then(
         let multi_graph = capture(multi_root.path(), "app.cjs", GraphOptions::default()).unwrap();
         let multi_pin = multi_graph.report().input_hash.clone();
         let multi_resolver = CapturedEngineResolver::new(multi_graph, &multi_pin).unwrap();
-        assert!(
-            !multi_resolver
-                .authorize_closed_world_lowering_only_entry(&context(), &builtin_granted)
-                .unwrap()
+        put(
+            multi_root.path(),
+            "helper.cjs",
+            "throw new Error('reopened');",
         );
-
-        let esm_root = tempfile::tempdir().unwrap();
-        put(esm_root.path(), "app.mjs", "import 'node:cluster';");
-        let esm_graph = capture(esm_root.path(), "app.mjs", GraphOptions::default()).unwrap();
-        let esm_pin = esm_graph.report().input_hash.clone();
+        let entry = multi_resolver
+            .resolve(&multi_resolver.entry_request(), &context(), &granted())
+            .unwrap();
+        let request = |name: &str| {
+            ModuleRequest::new(name, ImportStyle::Require)
+                .with_referrer(entry.module.record.id.clone())
+                .with_compatibility_mode(CompatibilityMode::NodeCompat)
+        };
+        let helper = multi_resolver
+            .resolve(&request("./helper.cjs"), &context(), &granted())
+            .unwrap();
+        assert_eq!(helper.module.record.source, "module.exports = 1;");
+        let cluster = multi_resolver
+            .resolve(&request("cluster"), &context(), &builtin_granted)
+            .unwrap();
         assert_eq!(
-            CapturedEngineResolver::new(esm_graph, &esm_pin)
-                .err()
-                .unwrap()
-                .code,
-            "ERR_MODULE_REGISTRY_INCOMPLETE",
-            "node:cluster remains lowering-only and must refuse ESM import"
+            NativeBuiltinModule::from_record(&cluster.module.record),
+            Some(NativeBuiltinModule::Cluster)
         );
     }
 
@@ -10292,14 +10219,6 @@ import('node:buffer').then(
             let graph = capture(root.path(), "app.cjs", GraphOptions::default()).unwrap();
             let pin = graph.report().input_hash.clone();
             let resolver = CapturedEngineResolver::new(graph, &pin).unwrap();
-            // Native builtins bypass the single-file lowering-only fallback and
-            // execute directly through the engine's ExecutionModuleResolver.
-            assert!(
-                !resolver
-                    .authorize_closed_world_lowering_only_entry(&context(), &builtin_granted)
-                    .unwrap(),
-                "{specifier} should route through native NativeBuiltinModule, not lowering-only"
-            );
             let entry = resolver
                 .resolve(&resolver.entry_request(), &context(), &granted())
                 .unwrap();
@@ -10324,6 +10243,14 @@ import('node:buffer').then(
             assert_eq!(
                 resolved.module.record.record().provenance.origin,
                 format!("franken-engine/native-builtin/v1:{canonical}")
+            );
+            assert_eq!(
+                resolver
+                    .resolve_shared(&runtime_req, &context(), &granted())
+                    .unwrap_err()
+                    .code,
+                ResolutionErrorCode::PolicyDenied,
+                "the cached {specifier} descriptor must still require Builtin"
             );
         }
 
