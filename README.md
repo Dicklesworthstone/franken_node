@@ -8124,6 +8124,37 @@ information flow and an ungranted environment access found in the entry
 source. The [source inventory](#find-the-operation-in-source) helps locate
 that access. It cannot establish which value would have reached an output.
 
+#### Parse dotenv text without reading the host environment
+
+`node:util` exports `parseEnv` for both CommonJS and ES modules. Pass
+the configuration text directly. Reading a file still requires the
+corresponding filesystem permission.
+
+```js
+const { parseEnv } = require('node:util');
+const config = parseEnv([
+  'export PORT=3000',
+  'APP=worker',
+  'PORT=4040 # local override',
+  'ROOT=${HOME}'
+].join('\n'));
+console.log(config.APP, config.PORT, typeof config.PORT, config.ROOT);
+```
+
+In an initialized project, save this as `config.cjs` and run
+`franken-node run config.cjs --policy strict --runtime franken-engine --console-only`.
+It prints `worker 4040 string ${HOME}`. The last assignment wins.
+Values stay strings, shell expressions stay literal and each call
+returns a fresh object without modifying `process.env`.
+
+When comparing generated JSON, check key order as well as values.
+The parser publishes keys in Unicode scalar order. JavaScript enumerates
+array-index keys first in numeric order. A runtime that preserves input
+order can produce different bytes for the same settings. The
+[dotenv projects](fixtures/compatibility/projects/dotenv.corpus.json)
+exercise layered configuration, quoted lines, CLI overrides and
+prototype-sensitive keys.
+
 #### Expose one environment setting
 
 For a guest that reads a build mode, add the following setting under

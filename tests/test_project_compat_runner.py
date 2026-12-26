@@ -1439,6 +1439,37 @@ else:
                 self.assertEqual(leg["native_replay"]["event_count"], 1)
 
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
+    def test_native_dotenv_replays_ordered_configuration_files(self):
+        projects = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("dotenv.corpus.json"))
+        outputs = {"commonjs-package-dotenv-layers": ("config.json", 3),
+                   "esm-package-dotenv-conditional-export": ("result.json", 2)}
+        expected = {case["id"]: case["expected"]["files"] for case in projects["cases"]
+                    if case["id"] in outputs}
+        root = self.root / "configuration"
+        # Node publishes parsed keys in lexical order. Check actual file
+        # bytes, including literal shell text and the final newline.
+        report = runner.run_corpus(
+            projects, runner.executable(NATIVE_BIN), self.node, root, policy="strict",
+            selected=list(outputs), grant_outputs=[(name, dest) for name, (dest, _) in outputs.items()],
+            verify_native_graph=True, verify_native_ledger=True, verify_native_replay=True,
+            compare_filesystem=True,
+        )
+        self.assertEqual(report["verdict"], "PASS", report["results"])
+        self.assertCountEqual([row["id"] for row in report["results"]], outputs)
+        for row in report["results"]:
+            name = row["id"]
+            with self.subTest(project=name):
+                dest, effects = outputs[name]
+                project = root / name / "candidate/project"
+                self.assertEqual((project / dest).read_bytes(), expected[name][dest].encode())
+                self.assertFalse((project / "unexpected.txt").exists())
+                leg = row["candidate"]
+                for check in ("native_module_graph", "worker_audit", "native_ledger", "native_replay"):
+                    self.assertEqual(leg[check]["status"], "matched", check)
+                self.assertEqual(leg["native_replay"]["verification_scope"], "guest_execution_and_policy")
+                self.assertEqual(leg["native_replay"]["event_count"], effects)
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
     def test_native_vector_io_replays_only_the_authorized_window(self):
         project = {
             "id": "file-vectors", "category": "filesystem-integration", "entry": "main.cjs",
