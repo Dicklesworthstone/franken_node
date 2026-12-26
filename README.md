@@ -4730,6 +4730,21 @@ python3 scripts/project_compat_runner.py --corpus-dir fixtures/compatibility/pro
   --policy all --artifacts-dir /tmp/franken-node-project-results
 ```
 
+For independent trusted projects, add `--jobs 4` to run up to four cases
+at once. The default is one, and the maximum is eight. Each case runs its
+references and native policies in sequence. Batch checks, including any
+requested npm scans and trust refreshes, finish before the first guest starts.
+Use serial execution for projects sharing ports or external state. Parallel
+timings include contention and cannot establish a runtime speedup.
+
+The runner saves each completed case immediately and keeps `report.json`
+and `observations.jsonl` in corpus order. When requesting multiple jobs,
+both files record the requested limit in `case_jobs`. On interruption,
+the runner stops active process groups and includes unstarted cases in the
+transcript as `NOT_RUN`. Preparation alone stays serial. Parallel campaigns
+reject the case ID `node_modules` because that directory could affect
+dependency lookup in another case.
+
 To compare two Node release lines in the same campaign, pass
 `--node /path/to/node24 --node-current /path/to/node26` alongside `--bun`.
 Each reference runs once per selected project in a fresh directory. The report
@@ -4738,6 +4753,10 @@ stream bytes, delivery completeness, or declared output files, the case is
 inconclusive under every native policy with a completed comparison.
 `disagreements_with_primary_node` identifies which reference and observation
 differed. Reruns with `--baseline-report` check all selected reference roles.
+The baseline reader accepts up to 4 MiB, including whitespace. The runner
+writes `--policy all` reports as compact JSON to keep full campaigns within
+that budget where possible. Use `jq . report.json` for a readable view and
+keep the original bytes for the baseline digest.
 
 To qualify a particular build, append `--expect-source PRODUCT_SHA ENGINE_SHA`
 with the two full lowercase Git commits from the build record. The runner checks

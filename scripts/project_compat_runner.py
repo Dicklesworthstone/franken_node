@@ -71,6 +71,10 @@ Select --policy all to compare balanced, strict and legacy-risky against the
 same reference observations. Each policy receives a fresh native project and
 state directory. The matrix reports the balanced result separately and exits
 successfully only when every selected project passes under every policy.
+For independent trusted projects, --jobs N overlaps up to eight cases. The
+default is serial. Cross-case admission checks still precede guest execution.
+Each case keeps its reference and policy order. Parallel timings include
+contention and are unsuitable for comparing runtime speed.
 For a separate scoped run, use --grant-output CASE_ID PATH for a file or
 --grant-output-root CASE_ID DIR for an existing directory. To start every
 leg with a new empty directory, use --stage-output-dir CASE_ID DIR. Each
@@ -102,7 +106,9 @@ import stat
 import tempfile
 import time
 from collections.abc import Sequence
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
@@ -148,6 +154,7 @@ MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_PROJECT_BYTES = 1024 * 1024
 MAX_FILES = 256
 MAX_CASES = 256
+MAX_CASE_JOBS = 8
 ID = re.compile(r"[a-z][a-z0-9_-]{0,79}\Z")
 SHA256_PIN = re.compile(r"sha256:[0-9a-f]{64}")
 PACKAGE_PART = r"[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*"
@@ -869,10 +876,18 @@ def reference_disagreements(node: dict[str, Any], bun: dict[str, Any]) -> list[s
 
 def publish_report(path: Path, report: dict[str, Any]) -> None:
     """Atomically replace a report, including after each completed case."""
+    # A full three-policy report can exceed the baseline input budget just
+    # from indentation. Keep every field and the same hard read limit. Corpus
+    # and preparation digests still cover their original canonical encoding.
+    if report.get("schema_version") == MATRIX_REPORT_SCHEMA:
+        payload = (json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                              allow_nan=False) + "\n").encode("utf-8")
+    else:
+        payload = encoded(report)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".report-", delete=False) as output:
         temporary = Path(output.name)
         try:
-            output.write(encoded(report))
+            output.write(payload)
             output.flush()
             os.fsync(output.fileno())
         except BaseException:
@@ -3129,7 +3144,7 @@ def write_transcript(artifacts: Path, report: dict, identities: dict) -> dict:
         "output_grants_sha256": report.get("output_grants_sha256"),
         "staged_output_dirs_sha256": report.get("staged_output_dirs_sha256"),
     }
-    for field in ("installed_dependencies", "archive_dependencies", "expected_npm_tree_sha256",
+    for field in ("case_jobs", "installed_dependencies", "archive_dependencies", "expected_npm_tree_sha256",
                   "expected_install_sha256",
                   "native_receipt_required", "frozen_modules_requested",
                   "frozen_module_graph_hash", "verify_module_graph", "verify_native_graph", "verify_node_resolution",
@@ -3249,12 +3264,18 @@ def run_case(case: dict[str, Any], binary: Path, references: dict[str, Path],
     entry = "." if case["entry"] == "." else "./" + case["entry"]
     reference_verdict = "PASS"
     for role, executable in references.items():
+        if limits["cancellation"].signum is not None:
+            result["verdict"] = "CANCELLED"
+            return result
         stage(case, directory / role / "project", output_dirs)
         command = reference_command(executable, case, bun=role == "bun")
         result[role] = observe_project(case, command, directory / role, limits,
                                        compare_filesystem=compare_filesystem)
         if result[role]["differences"]:
             reference_verdict = "REFERENCE_FAILED"
+    if limits["cancellation"].signum is not None:
+        result["verdict"] = "CANCELLED"
+        return result
     if len(references) > 1:
         by_role = {role: reference_disagreements(result["reference"], result[role])
                    for role in references if role != "reference"}
@@ -3403,13 +3424,20 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
             return
         publish_report(artifacts / "report.json", report)
 
-    for index, case in enumerate(cases):
-        if limits["cancellation"].signum is not None or report["provenance_errors"]:
-            break
+    if report["provenance_errors"] or limits["cancellation"].signum is not None:
+        return
+
+    # Each worker owns a private copy of its admission row. In particular,
+    # run_case mutates the row as each reference and profile finishes. A
+    # concurrent checkpoint must never serialize those partial mutations.
+    reviews = tuple(results)
+
+    def execute_case(index: int) -> dict:
+        case = cases[index]
         case_id = case["id"]
-        reviewed = results[index] if preflight else None
+        reviewed = deepcopy(reviews[index]) if preflight else None
         try:
-            result = run_case(
+            return run_case(
                 case, binary, references, artifacts / case_id, report["policy"], limits,
                 compare_filesystem="filesystem_comparison" in report,
                 output_files=report.get("output_grants", {}).get(case_id, ()),
@@ -3425,13 +3453,42 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
                 **review_options(case_id),
             )
         except (OSError, ValueError) as error:
-            result = {**(reviewed or {}), "id": case_id, "category": case["category"],
-                      "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
-        if reviewed is None:
-            results.append(result)
-        else:
-            results[index] = result
+            return {**(reviewed or {}), "id": case_id, "category": case["category"],
+                    "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
+
+    # Only the coordinator writes campaign state. Publish a fast later case
+    # immediately, even if an earlier guest is still running or times out.
+    rows = dict(enumerate(reviews))
+
+    def checkpoint(index: int, result: dict) -> None:
+        rows[index] = result
+        results[:] = [rows[i] for i in sorted(rows)]
         publish_report(artifacts / "report.json", report)
+
+    jobs = min(report.get("case_jobs", 1), len(cases))
+    cancellation = limits["cancellation"]
+    if jobs <= 1:
+        for index in range(len(cases)):
+            if cancellation.signum is not None:
+                break
+            checkpoint(index, execute_case(index))
+        return
+
+    # Never queue the rest of the corpus. On cancellation the shared latch
+    # stops each live watchdog and the coordinator records every started case.
+    with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="project") as pool:
+        active = {}
+        next_index = 0
+        while True:
+            while (next_index < len(cases) and len(active) < jobs
+                   and cancellation.signum is None):
+                active[pool.submit(execute_case, next_index)] = next_index
+                next_index += 1
+            if not active:
+                break
+            completed, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in completed:
+                checkpoint(active.pop(future), future.result())
 
 
 def preparation_graph_dir(directory: Path, case_id: str, count: int) -> Path:
@@ -3569,7 +3626,7 @@ def verified_preparation_capsules(directory: Path, ids: list[str], report: dict)
 def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifacts: Path, *,
                prepare_only: bool = False, prepared: dict | None = None,
                bun: Path | None = None, node_current: Path | None = None,
-               policy: str = "balanced", selected: Sequence[str] = (),
+               policy: str = "balanced", selected: Sequence[str] = (), jobs: int = 1,
                frozen_module_symlinks: bool = False, compare_filesystem: bool = False,
                require_native_receipt: bool = False,
                frozen_modules: bool = False, frozen_module_graph_hash: str | None = None,
@@ -3599,6 +3656,10 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
                reference_change: str | None = None) -> dict[str, Any]:
     validate_corpus(corpus)
     reject_runtime_overrides()
+    if type(jobs) is not int or not 1 <= jobs <= MAX_CASE_JOBS:
+        raise ValueError(f"--jobs must be an integer from 1 to {MAX_CASE_JOBS}")
+    if prepare_only and jobs != 1:
+        raise ValueError("--jobs requires project execution, not --prepare-only")
     if prepared is not None:
         if prepare_only or archive_project is not None or installed_project is not None:
             raise ValueError("--prepared-project cannot be combined with preparation or capture")
@@ -3669,6 +3730,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
             expected_corpus_sha256.encode("utf-8"), corpus_sha256.encode("ascii")):
         raise ValueError("corpus digest does not match --expect-corpus-sha256")
     cases, selection, selection_sha256 = select_cases(corpus, selected, expected_selection_sha256)
+    if jobs > 1 and any(case["id"] == "node_modules" for case in cases):
+        raise ValueError("the node_modules case directory could change concurrent module resolution")
     if prepare_only and len(cases) > 1:
         if not selected:
             raise ValueError("--prepare-only requires one selected case or explicit --case ID for each entry")
@@ -3790,6 +3853,8 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
     }
     report.update(scope)
     report.update(process_scope)
+    if jobs > 1:
+        report["case_jobs"] = jobs
     if installation is not None:
         report["installed_dependencies"] = installation
     if expected_npm_tree_sha256 is not None:
@@ -3878,6 +3943,12 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
     probe_runtimes(report, report_path, identities, limits, revision, baseline, reference_change)
     publish_report(report_path, report)
     run_selected_cases(cases, binary, references, artifacts, report, limits, refresh_scope)
+    return finish_campaign(artifacts, report, identities, cancellation)
+
+
+def finish_campaign(artifacts: Path, report: dict, identities: dict, cancellation: Cancellation) -> dict:
+    """Recheck runtime identities and account for all selected cases after the workers have stopped."""
+    policy = report["policy"]
     for role, identity in identities.items():
         try:
             if fingerprint(Path(identity["path"])) != identity:
@@ -3887,11 +3958,11 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
     report["finished_at"] = datetime.now(timezone.utc).isoformat()
 
     report.update(summarize(report, cancellation))
-    for requested, field, statuses in (
-        (verify_native_replay, "native_replay", ("matched", "ineligible")),
-        (verify_native_ledger, "native_ledger", ("matched", "preflight_denied", "execution_denied", "missing")),
+    for field, statuses in (
+        ("native_replay", ("matched", "ineligible")),
+        ("native_ledger", ("matched", "preflight_denied", "execution_denied", "missing")),
     ):
-        if not requested:
+        if not report.get("verify_" + field):
             continue
         # Count every requested policy/case pair, including cases stopped
         # during admission or interrupted before evidence collection.
@@ -3902,13 +3973,13 @@ def run_corpus(corpus: dict[str, Any], binary: Path, node: Path | None, artifact
                 leg = row.get("profiles", {}).get(profile, {}) if policy == "all" else row
                 if evidence := leg.get("candidate", {}).get(field):
                     counts[evidence["status"]] += 1
-            counts["unobserved"] = len(cases) - sum(counts.values())
+            counts["unobserved"] = report["selected_case_count"] - sum(counts.values())
             summary[profile] = counts
     if policy == "all":
         report["policy_summaries"] = {profile: summarize(report, cancellation, profile)
                                       for profile in POLICIES}
     report["transcript"] = write_transcript(artifacts, report, identities)
-    publish_report(report_path, report)
+    publish_report(artifacts / "report.json", report)
     return report
 
 
@@ -4056,6 +4127,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="pass native frozen-module and contained-symlink flags for cases with package links")
     parser.add_argument("--case", action="append", default=[], dest="selected", metavar="ID",
                         help="select cases in corpus order (repeatable). Prepared replay requires the reviewed set.")
+    parser.add_argument("--jobs", action=StoreOnce, type=int, default=1, metavar="N",
+                        help=f"run up to N independent project cases at once (1..{MAX_CASE_JOBS}, default 1)")
     parser.add_argument("--wall-time-ms", action=StoreOnce, type=positive_ms, default=10000)
     parser.add_argument("--max-output-bytes", action=StoreOnce, type=positive_bytes, default=1024 * 1024)
     args = parser.parse_args(argv)
@@ -4107,7 +4180,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.artifacts_dir, prepare_only=args.prepare_only, prepared=prepared,
                 bun=executable(args.bun) if args.bun and not args.prepare_only else None,
                 node_current=executable(args.node_current) if args.node_current and not args.prepare_only else None,
-                policy=args.policy, selected=args.selected, wall_time_ms=args.wall_time_ms,
+                policy=args.policy, selected=args.selected, jobs=args.jobs, wall_time_ms=args.wall_time_ms,
                 frozen_module_symlinks=args.frozen_module_symlinks, compare_filesystem=args.compare_filesystem,
                 require_native_receipt=args.require_native_receipt,
                 frozen_modules=args.frozen_modules, frozen_module_graph_hash=args.frozen_module_graph_hash,

@@ -805,8 +805,9 @@ def test_native_repeated_contracts_compare_both_entries_and_prepare_only_the_sel
     assert result["native_replay_counts"]["balanced"]["matched"] == 1
 
 
+@pytest.mark.parametrize("concurrency", [[], ["--jobs", "2"]], ids=["serial", "parallel"])
 def test_native_prepare_explicit_entries_and_replay_detached_with_exact_grants(
-        tmp_path, native_scanner_binary, capsys):
+        tmp_path, native_scanner_binary, capsys, concurrency):
     project, cache, archives = fixture(tmp_path)
     seed_npm_cache(cache, archives)
     common, module = dual_contracts(tmp_path)
@@ -840,7 +841,7 @@ def test_native_prepare_explicit_entries_and_replay_detached_with_exact_grants(
     cache.rename(tmp_path / "disconnected-cache")
     dest.rename(tmp_path / "disconnected-preparation")
     output = tmp_path / "comparison"
-    replay = [*binary, "--prepared-project", str(portable), pin, "--artifacts-dir", str(output)]
+    replay = [*binary, "--prepared-project", str(portable), pin, "--artifacts-dir", str(output), *concurrency]
     for options, message in [
         (["--case", "use-import", *grants], "prepared project input changed"),
         (["--frozen-module-graph-hash", reviews["use-import"]["input_hash"], *grants], "one selected case"),
@@ -863,8 +864,9 @@ def test_native_prepare_explicit_entries_and_replay_detached_with_exact_grants(
         assert row["candidate"]["native_module_graph"]["graph_input_hash"] == expected["graph_input_hash"]
 
 
+@pytest.mark.parametrize("concurrency", [[], ["--jobs", "2"]], ids=["serial", "parallel"])
 def test_native_prepared_batch_refuses_incomplete_or_exchanged_reviews_before_guests(
-        tmp_path, native_scanner_binary, capsys):
+        tmp_path, native_scanner_binary, capsys, concurrency):
     project, cache, archives = fixture(tmp_path)
     invoke(project, cache, archives)
     common, module = dual_contracts(tmp_path)
@@ -887,7 +889,7 @@ def test_native_prepared_batch_refuses_incomplete_or_exchanged_reviews_before_gu
 
     def replay(directory, digest):
         return runner.main([*binary, "--prepared-project", str(directory), digest, "--policy", "all",
-                            "--verify-native-replay", "--artifacts-dir", str(output)])
+                            "--verify-native-replay", "--artifacts-dir", str(output), *concurrency])
 
     assert replay(pair, pin) == 2
     assert "source.capsule" in json.loads(capsys.readouterr().out)["detail"] and not output.exists()

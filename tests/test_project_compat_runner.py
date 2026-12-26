@@ -607,6 +607,117 @@ else:
         return runner.run_corpus(corpus(*cases), self.native, self.node,
                                  self.root / "artifacts", bun=bun or self.bun, **kwargs)
 
+    def test_case_jobs_reject_invalid_bounds_and_ambiguous_staging_before_launch(self):
+        for count in (True, 0, -1, 9, 1.5, "2", None):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "--jobs"):
+                self.run_cases(case(), jobs=count)
+        with self.assertRaisesRegex(ValueError, "--prepare-only"):
+            self.run_cases(case(), prepare_only=True, jobs=2)
+        with self.assertRaisesRegex(ValueError, "node_modules"):
+            self.run_cases(case(), case("node_modules"), jobs=2)
+        with patch("sys.stdout"):
+            self.assertEqual(runner.main(["--jobs", "2", "--jobs", "3", "--bin", str(self.native),
+                                          "--artifacts-dir", str(self.root / "artifacts")]), 2)
+        self.assertFalse((self.root / "artifacts").exists())
+
+    def test_parallel_checkpoint_preserves_a_later_failure_before_the_first_case_finishes(self):
+        # A real Node guest waits for the coordinator's publication, not for
+        # a timing guess. Serial scheduling or ordered future.result() blocks it.
+        first = case("first")
+        first["files"]["main.js"] = """
+const fs = require('fs');
+const deadline = Date.now() + 5000;
+const poll = setInterval(() => {
+    const report = JSON.parse(fs.readFileSync('../../../report.json', 'utf8'));
+    if (report.results.some(r => r.id === 'later' && r.verdict === 'FAIL')) {
+        clearInterval(poll);
+        console.log(42);
+    } else if (Date.now() > deadline) {
+        throw Error('later failure was not checkpointed');
+    }
+}, 10);
+"""
+        report = self.run_cases(first, case("later", "wrong.js"), case("last"), jobs=2)
+        self.assertEqual(report["verdict"], "FAIL")
+        expected = [("first", "PASS"), ("later", "FAIL"), ("last", "PASS")]
+        self.assertEqual([(r["id"], r["verdict"]) for r in report["results"]], expected)
+        self.assertEqual(report["results"][1]["candidate"]["differences"], ["stdout"])
+        stored = self.root / "artifacts"
+        self.assertEqual(json.loads((stored / "report.json").read_bytes()), report)
+        data = (stored / "observations.jsonl").read_bytes()
+        self.assertEqual(report["transcript"]["sha256"], "sha256:" + hashlib.sha256(data).hexdigest())
+        rows = list(map(json.loads, data.splitlines()))
+        self.assertEqual([(r["id"], r["verdict"]) for r in rows], expected)
+        self.assertTrue(all(r["case_jobs"] == 2 for r in rows))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group cancellation")
+    def test_parallel_cli_cancellation_reaps_both_references_and_keeps_unstarted_case(self):
+        selected = [case(name) for name in ("left", "right", "waiting")]
+        for item in selected:
+            item["files"]["main.js"] = "console.log('started'); setInterval(() => {}, 1000);"
+        manifest = self.root / "cases.json"
+        manifest.write_bytes(runner.encoded(corpus(*selected)))
+        dest = self.root / "cancel"
+        command = [sys.executable, str(runner.__file__), "--corpus", str(manifest),
+                   "--jobs", "2", "--node", str(self.node), "--bin", str(self.native),
+                   "--artifacts-dir", str(dest)]
+        active = [dest / name / "reference/execution" for name in ("left", "right")]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                deadline = time.monotonic() + 8
+                while not all((p / "stdout.log").exists() and (p / "stdout.log").read_bytes()
+                              for p in active):
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        self.fail("both Node processes must be running before cancellation")
+                    time.sleep(0.01)
+                self.assertFalse((dest / "waiting").exists())
+            finally:
+                process.terminate()
+                stdout, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 1, stderr)
+        report = json.loads(stdout)
+        self.assertEqual(report["verdict"], "CANCELLED")
+        self.assertEqual(report["passing_cases"], 0)
+        self.assertFalse((dest / "waiting").exists())
+        for folder in active:
+            receipt = json.loads((folder / "watchdog.json").read_bytes())
+            self.assertEqual(receipt["outcome"], "cancelled")
+            self.assertTrue(receipt["cleanup"]["leader_reaped"])
+            self.assertFalse((folder.parent.parent / "candidate").exists())
+        rows = list(map(json.loads, (dest / "observations.jsonl").read_bytes().splitlines()))
+        self.assertEqual([(r["id"], r["verdict"]) for r in rows],
+                         [("left", "CANCELLED"), ("right", "CANCELLED"), ("waiting", "NOT_RUN")])
+
+    @unittest.skipUnless(NATIVE_BIN, "set FRANKEN_NODE_BIN for real signed runs")
+    def test_parallel_native_matrix_keeps_project_keys_grants_and_policy_rows_separate(self):
+        binary = runner.executable(NATIVE_BIN)
+        dest = self.root / "matrix"
+        source = corpus(case("one"), case("two"))
+        report = runner.run_corpus(source, binary, self.node, dest, jobs=2, policy="all",
+                                   verify_native_ledger=True, verify_native_graph=True,
+                                   grant_outputs=[("two", "only-here.txt")])
+        self.assertEqual(report["verdict"], "PASS", report.get("native_ledger_counts"))
+        path = dest / "report.json"
+        saved = path.read_bytes()
+        self.assertEqual(json.loads(saved), report)
+        self.assertEqual(saved.count(b"\n"), 1)
+        baseline = runner.load_reference_baseline(path, bun=False)
+        self.assertEqual(baseline["sha256"], "sha256:" + hashlib.sha256(saved).hexdigest())
+        self.assertEqual(baseline["references"]["reference"]["sha256"], report["reference"]["sha256"])
+        rows = list(map(json.loads, (dest / "observations.jsonl").read_bytes().splitlines()))
+        self.assertEqual([(r["id"], r["policy"]) for r in rows],
+                         [(name, policy) for name in ("one", "two") for policy in runner.POLICIES])
+        keys = set()
+        for row in rows:
+            self.assertEqual(row["requested_output_count"], int(row["id"] == "two"))
+            leg = row["candidate"]
+            self.assertEqual(leg["native_ledger"]["status"], "matched")
+            self.assertTrue(leg["worker_audit"]["capsule_matched"])
+            self.assertEqual(leg["native_receipt"]["status"], "matched")
+            project = dest / row["id"] / row["policy"] / "candidate/project"
+            keys.add(runner.project_public_key(project))
+        self.assertEqual(len(keys), 6)
+
     def write_directory_candidate_adapter(self, *, execute_guest=True):
         # This synthetic adapter creates namespace artifacts and optionally
         # launches real Node. It tests runner accounting, never native behavior.
@@ -2312,6 +2423,17 @@ else:
         self.assertIn("execution_incomplete", result["candidate"]["differences"])
         self.assertEqual(report["transcript"]["phase_counts"]["balanced"], {"candidate_execution": 1})
 
+    def test_parallel_deadline_and_quota_preserve_the_other_project(self):
+        report = self.run_cases(case("timeout", "hang.js"), case("overflow", "flood.js"),
+                                case("other"), jobs=2, wall_time_ms=1500, max_output_bytes=64)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual([(r["id"], r["candidate"]["outcome"]) for r in report["results"]],
+                         [("timeout", "wrapper_timeout"), ("overflow", "output_limit_exceeded"),
+                          ("other", "completed")])
+        self.assertEqual(report["transcript"]["phase_counts"]["balanced"],
+                         {"candidate_execution": 2, "match": 1})
+        self.assertEqual((report["passing_cases"], report["failing_cases"]), (1, 2))
+
     def test_output_quota_fails_closed(self):
         report = self.run_cases(case(entry="flood.js"), max_output_bytes=64)
         result = report["results"][0]
@@ -3175,6 +3297,20 @@ else:
         self.assertEqual(report["reference_baseline"]["drift"], [])
         self.assertEqual(report["reference_baseline"]["sha256"], runner.digest(before))
         self.assertEqual(baseline.read_bytes(), before)
+
+    def test_matrix_baseline_budget_counts_the_actual_bytes_including_whitespace(self):
+        report = self.run_triad(case(), policy="all")
+        path = self.root / "artifacts/report.json"
+        saved = path.read_bytes()
+        self.assertEqual(json.loads(saved), report)
+        at_limit = self.root / "at-limit.json"
+        at_limit.write_bytes(saved.ljust(runner.MAX_MANIFEST_BYTES, b" "))
+        self.assertEqual(runner.load_reference_baseline(at_limit, bun=True)["references"],
+                         runner.load_reference_baseline(path, bun=True)["references"])
+        over_limit = self.root / "over-limit.json"
+        over_limit.write_bytes(at_limit.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "baseline report exceeds size limit"):
+            runner.load_reference_baseline(over_limit, bun=True)
 
     def test_cli_baseline_flags_retain_the_explicit_change_record(self):
         self.run_triad(case())
