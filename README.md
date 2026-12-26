@@ -112,7 +112,7 @@ against hermetic packuments (`trust scan --deep --offline-registry-dir`) via
 | **Security auditor verifying claims** | [Trust-Native Primitives](#trust-native-primitives) → [Threat Model](#threat-model) → [Cryptographic Primitives](#cryptographic-primitives) → [Reproduction Playbook](#reproduction-playbook) → [Verifier SDK](#verifier-sdk) |
 | **Architect making a build-vs-buy decision** | [Design Philosophy](#design-philosophy) → [The Trust Gradient](#the-trust-gradient) → [The Engine-Split Contract](#the-engine-split-contract) → [Limitations](#limitations) |
 | **CI/SRE wiring it into pipelines** | [Integration Patterns](#integration-patterns) → [Structured Logging and Observability](#structured-logging-and-observability) → [Doctor Walkthrough](#doctor-walkthrough) |
-| **Maintainer porting a package** | [Find the operation in source](#find-the-operation-in-source) → [Follow a package through resolution](#follow-a-package-through-resolution) → [Compare installed packages offline](#compare-installed-packages-offline) |
+| **Maintainer porting a package** | [Find the operation in source](#find-the-operation-in-source) → [Compare projects with Node and Bun](#compare-projects-with-node-and-bun) → [Follow a package through resolution](#follow-a-package-through-resolution) → [Compare installed packages offline](#compare-installed-packages-offline) |
 | **On call after a failed run** | [Read a native parser refusal](#read-a-native-parser-refusal) → [Reconstruct an interrupted request](#reconstruct-an-interrupted-request) → [Inspect an inventory without repairing it](#inspect-an-inventory-without-repairing-it) |
 | **Engine contributor measuring JavaScript behavior** | [Run a Test262 slice](#run-a-test262-slice) → [Interpret the case log](#interpret-the-case-log) → [The Close-Condition Oracle](#the-close-condition-oracle) |
 
@@ -2119,10 +2119,10 @@ do not authenticate the receipt issuer or qualify a release.
 
 Add `--structured-logs-jsonl` to these commands or to `bench run` for evidence
 classification and input provenance on stderr. Use `--json` to keep human
-summaries out of the diagnostic stream. For the six-workload runtime comparison,
+summaries out of the diagnostic stream. For the [six-workload runtime comparison](#comparing-a-command-with-node-and-bun),
 `scripts/bench_runtime_vs_node.py --require-faster-than-bun` requires the upper
 95% bootstrap bound on the median time ratio to be strictly below 1.0 against
-live Bun for every workload. The Node acceptance criteria still apply.
+live Bun for every workload. The Node acceptance criteria also apply.
 This comparison takes at least 368 measured runs per runtime and workload,
 plus warmups. At that sample size each tail of the p99 order-statistic interval
 has probability at most 2.5% under independent sampling. For a shorter
@@ -4000,7 +4000,8 @@ answers a narrower question about small, self-contained JavaScript
 programs. Each top-level `*.js` file is one case. The filename stem
 identifies the case and the directory name identifies the family. Each
 runtime receives the same source as `case.js` in a fresh directory.
-Use the project runner for imports that need the rest of a package.
+Use the [project runner](#compare-projects-with-node-and-bun) for imports
+that need the rest of a package.
 
 ```bash
 trial="$(mktemp -d)"
@@ -4721,42 +4722,84 @@ For the verifier SDK in isolation:
 rch exec -- cargo test -p frankenengine-verifier-sdk
 ```
 
-For the complete multi-file compatibility project collection:
+### Compare projects with Node and Bun
+
+The [project runner](scripts/project_compat_runner.py) checks whether an
+application produces the expected exit code, output bytes and files under
+each native policy. For example, a build can print the right message and
+leave the wrong file on disk. `--compare-filesystem` also checks for changes
+outside the declared outputs.
+
+Run this Bash example from the repository root with Python 3, Node, Bun,
+`franken-node` and `jq` on `PATH`. It runs up to four independent projects
+at once. Only run trusted code. Each runtime gets a fresh project directory,
+but the reference programs can access the host and network.
 
 ```bash
-python3 -m unittest discover -s tests -p test_project_compat_corpus.py
+set -o pipefail
+results="$(mktemp -d)"
 python3 scripts/project_compat_runner.py --corpus-dir fixtures/compatibility/projects \
-  --bin ./target/release/franken-node --node /path/to/node --bun /path/to/bun \
-  --policy all --artifacts-dir /tmp/franken-node-project-results
+  --bin franken-node --node node --bun bun --policy all --jobs 4 \
+  --compare-filesystem --frozen-module-symlinks --artifacts-dir "$results/matrix" |
+  jq 'if .policy_summaries then
+    {verdict, selected_case_count, case_jobs, rows: .transcript.rows,
+     policies: (.policy_summaries | map_values({
+       passing_cases, failing_cases, inconclusive_cases
+     }))}
+  else . end'
 ```
 
-For independent trusted projects, add `--jobs 4` to run up to four cases
-at once. The default is one, and the maximum is eight. Each case runs its
-references and native policies in sequence. Batch checks, including any
-requested npm scans and trust refreshes, finish before the first guest starts.
-Use serial execution for projects sharing ports or external state. Parallel
-timings include contention and cannot establish a runtime speedup.
+Each project runs once under each reference. The runner compares those
+observations with separate `balanced`, `strict` and `legacy-risky` runs,
+each with its own configuration and session state. The matrix passes only
+if every selected project passes under all three policies. Omit
+`--policy all` for the default `balanced` comparison.
 
-The runner saves each completed case immediately and keeps `report.json`
-and `observations.jsonl` in corpus order. When requesting multiple jobs,
-both files record the requested limit in `case_jobs`. On interruption,
-the runner stops active process groups and includes unstarted cases in the
-transcript as `NOT_RUN`. Preparation alone stays serial. Parallel campaigns
-reject the case ID `node_modules` because that directory could affect
-dependency lookup in another case.
+Exit 1 means the comparison did not pass. [Read the verdicts](#read-a-project-verdict)
+in `$results/matrix/report.json` to distinguish a policy refusal, a missing
+observation and a disagreement between references. Exit 2 indicates an
+invalid request or a missing prerequisite. Each invocation needs a fresh
+artifact directory.
+
+The example allows [contained package links](#capture-binary-data-and-linked-packages)
+for projects that declare them. It requests no write grants. To test a build
+with permission to publish specific outputs, [repeat the comparison with a
+reviewed scope](#replay-a-reviewed-set-of-output-permissions).
+
+#### Choose how many projects run at once
+
+`--jobs N` accepts 1 through 8 and defaults to 1. It limits active projects.
+Within each project the references and native policies run in sequence.
+Keep the default when projects share a port, a database or other external
+state. If a case hits the default 10-second deadline under load,
+[repeat that case in isolation](#separate-a-deadline-from-a-guest-failure)
+before diagnosing a runtime failure. For [runtime benchmarks](#comparing-a-command-with-node-and-bun),
+measure the same workload on each runtime without overlapping project runs.
+
+The runner completes any required batch checks, including prepared
+capsule checks, npm scans and trust refreshes, before launching the first
+guest. `--prepare-only` requires one job. Parallel runs reject the case ID
+`node_modules` because a directory with that name could affect another
+project's module lookup.
+
+The runner updates `report.json` as each case finishes, even if an earlier
+case is still running. Results stay in corpus order. At the end,
+`observations.jsonl` contains one row per selected case and policy in that
+order. Both files include `case_jobs` when the requested limit exceeds one.
+On Ctrl+C or SIGTERM, the runner stops active process groups and records
+unstarted work as `NOT_RUN`.
+
+#### Choose reference runtimes
 
 To compare two Node release lines in the same campaign, pass
 `--node /path/to/node24 --node-current /path/to/node26` alongside `--bun`.
-Each reference runs once per selected project in a fresh directory. The report
-records each binary's version and digest. If the references disagree on exit,
-stream bytes, delivery completeness, or declared output files, the case is
-inconclusive under every native policy with a completed comparison.
+The report records each binary's version and digest. If the references
+disagree on exit, stream bytes, delivery completeness or declared output
+files, the case is inconclusive under every native policy with a completed
+comparison.
 `disagreements_with_primary_node` identifies which reference and observation
-differed. Reruns with `--baseline-report` check all selected reference roles.
-The baseline reader accepts up to 4 MiB, including whitespace. The runner
-writes `--policy all` reports as compact JSON to keep full campaigns within
-that budget where possible. Use `jq . report.json` for a readable view and
-keep the original bytes for the baseline digest.
+differed. Check the Node version when diagnosing Blob, dotenv and Web
+stream cases. Some expectations depend on the release line.
 
 To qualify a particular build, append `--expect-source PRODUCT_SHA ENGINE_SHA`
 with the two full lowercase Git commits from the build record. The runner checks
@@ -4784,11 +4827,23 @@ print(len(corpus["cases"]), "unique projects")
 PY
 ```
 
-In the report, `corpus_case_count` describes the loaded collection and
-`selected_case_count` describes the subset requested with `--case`.
-For a complete `--policy all` campaign, 179 projects yield 537 native
-policy observations. The same reference results are used across profiles.
-Count the projects once when describing the size of the corpus.
+| What the report counts | Field | Full collection with `--policy all` |
+|---|---|---:|
+| Projects loaded from the manifests | `corpus_case_count` | 179 |
+| Projects selected after applying any `--case` filters | `selected_case_count` | 179 |
+| Rows in the transcript, including unstarted work | `transcript.rows` | 537 |
+
+Use `policy_summaries.balanced` for the default profile and the top-level
+`passing_cases` for projects that pass under every requested policy. Each
+project counts once toward that total. The [API corpus](#reading-an-api-corpus-run)
+has a separate set of cases and scores.
+
+To check the fixture expectations against Node without requiring the
+native binary, run the corpus tests on a POSIX host with Node on `PATH`.
+
+```bash
+python3 -m unittest discover -s tests -p test_project_compat_corpus.py
+```
 
 #### Repeat an exact project selection
 
@@ -4799,34 +4854,39 @@ the ordered list of selected IDs and their individual case digests.
 The loader uses manifest order, so swapping two `--case` options has no
 effect. Unknown and duplicate IDs stop the run before runtime probes.
 
-This example uses Bash to repeat a selection from a completed report.
-It reconstructs the arguments from the saved list and checks both pins
-before running any of the programs.
+This Bash 4+ example repeats the [project comparison](#compare-projects-with-node-and-bun)
+from the saved selection. It checks both digests before running any of the
+programs. Use `--jobs 1` to investigate a failure without competing projects.
 
 ```bash
-previous=/path/to/previous/report.json
+set -o pipefail
+previous="${results:?Run the project comparison first}/matrix/report.json"
 mapfile -t ids < <(jq -r '.selection[].id' "$previous")
 cases=()
 for id in "${ids[@]}"; do
   cases+=(--case "$id")
 done
-results="$(mktemp -d)"
 python3 scripts/project_compat_runner.py \
   --corpus-dir fixtures/compatibility/projects "${cases[@]}" \
   --expect-corpus-sha256 "$(jq -r .corpus_sha256 "$previous")" \
   --expect-selection-sha256 "$(jq -r .selection_sha256 "$previous")" \
-  --baseline-report "$previous" --policy all --compare-filesystem \
-  --bin "$(command -v franken-node)" --node "$(command -v node)" --bun "$(command -v bun)" \
-  --artifacts-dir "$results/repeat"
+  --baseline-report "$previous" --policy all --jobs 4 \
+  --compare-filesystem --frozen-module-symlinks \
+  --bin franken-node --node node --bun bun --artifacts-dir "$results/repeat" |
+  jq '{verdict, selected_case_count, reference_baseline, provenance_errors, detail}'
 ```
 
-The example assumes the previous references were one Node and one Bun.
-If the earlier run included `--node-current`, supply that binary too.
-Match the link policy, filesystem comparison, explicit output grants
-and watchdog limits separately.
-The selection digest identifies the inputs. The baseline checks the
-reference roles, versions and executable hashes. A requested source pair
-is a separate check on the native binary.
+`--baseline-report` checks the reference roles, versions and executable
+hashes. Supply `--node-current` again if the baseline includes it. Match
+the link policy, filesystem comparison, output grants and watchdog limits
+separately. Use `--expect-source` to pin the native build's source pair.
+
+The baseline reader accepts up to 4 MiB including whitespace. The runner
+writes `--policy all` reports as compact JSON. Keep the original file for
+the baseline digest and use `jq . "$previous"` to read it. If a detailed
+report exceeds the limit, a smaller report can supply the baseline only
+after you verify that its reference versions and executable hashes match
+the full report. Take the corpus and selection digests from the full report.
 
 The reference launcher also preserves the guest argument vector. Bun
 consumes a separator immediately after the script name. To deliver a
@@ -4834,30 +4894,6 @@ literal leading `--` to an application, the Bun command supplies two.
 Node receives one. An interior `--` stays in its original position.
 Compare the arguments the guest observes when inspecting different
 command lines in the watchdog receipts.
-
-#### Reference collection at revision `003fa30b4`
-
-The counts in this paragraph apply to the
-[pinned collection](https://github.com/Dicklesworthstone/franken_node/tree/003fa30b4/fixtures/compatibility/projects).
-Its scope excludes the binary filter and two linked-package projects
-described below.
-
-The artifact directory must be new. Without an input option the runner selects
-only `projects/corpus.json`.
-The full collection at that revision contains 176 cases in 28 manifests. The first
-command checks real Node against every frozen expectation. The runner executes
-distinct Node, Bun and native binaries with separate workspaces, retaining their
-hashes, exact streams, statuses and expected file observations. With
-`--policy all`, the runner compares all three native policies against the same
-Node and Bun observations. Each policy has its own project, configuration and session
-state. In `report.json`, `policy_summaries.balanced` gives the default-profile
-result. The overall matrix passes when all three profiles pass every selected
-case. Omit `--policy all` to run only the default balanced profile. Reference-version
-differences remain non-pass outcomes. In particular, Node 24/26 differ from the
-pinned Node 22.14.0 on some Blob, dotenv and Web stream cases; no one version is
-currently qualified for the whole collection. These project results are separate
-from the historical 560-case compatibility score. A test double or a reference-only
-run supplies no native compatibility proof.
 
 #### Capture a text project with ordinary files
 
@@ -4881,9 +4917,10 @@ python3 scripts/project_compat_runner.py --project-dir ./app --project-contract 
 
 The runner reads each listed file or directory tree before starting the
 runtimes. Include every input the application needs, including installed
-dependencies. The corpus format preserves relative names and UTF-8 file
-contents, up to 256 files and 1 MiB per case. Symlinks, special files and
-empty directories cannot be staged. Each runtime starts in its own copy.
+dependencies. This example uses relative names and UTF-8 file contents,
+up to 256 files and 1 MiB per case. [Binary files and package links](#capture-binary-data-and-linked-packages)
+have their own representations. Special files and empty directories cannot
+be captured. Each runtime starts in its own copy.
 Replay from `/tmp/answer-comparison/corpus.json` with `--corpus` and supply
 the original report's `corpus_sha256` to `--expect-corpus-sha256` to verify
 the frozen inputs and expectations before the next run.
@@ -4900,7 +4937,7 @@ can also differ.
 python3 scripts/project_compat_runner.py --project-dir ./app \
   --project-contract ./commonjs.json --project-contract ./module.json \
   --verify-installed-cache ./offline-cache --verify-node-resolution --verify-native-replay \
-  --bin ./target/release/franken-node --node node --bun bun \
+  --bin ./target/release/franken-node --node node --bun bun --jobs 2 \
   --artifacts-dir /tmp/both-entries
 ```
 
@@ -4909,9 +4946,10 @@ The same approach works with either archive cache below. Source order can
 differ, but the selected paths must match. Every entry gets a fresh workspace
 and its own observations. By default each copy counts toward the 4 MiB limit
 on `corpus.json`. All contracts must validate, even if `--case ID` selects
-only some of them. Cases run in contract order. Retain `selection_sha256`
-alongside the corpus digest and use `--expect-selection-sha256` to require
-the same ordered subset on a later run.
+only some of them. With `--jobs 2` either entry can finish first. The
+report lists them in contract order. Retain `selection_sha256` alongside
+the corpus digest and use `--expect-selection-sha256` to require the same
+ordered subset on a later run.
 
 Add `--share-project-files` to a `--project-dir` capture to store the files,
 package links and npm tree digest once in `corpus.json`. This is useful
@@ -5100,13 +5138,16 @@ It grants no network permission. Keep the reviewed `preparation_sha256`
 separately. It covers the exact bytes of `preparation.json`. Never take a
 replacement pin from the directory you are checking.
 
-After review, use the saved pin to compare the frozen project. Only run
-trusted code. Reference runtimes can access files and the network.
+After review, use the saved pin to compare the frozen project. For two
+independent entries, `--jobs 2` lets them run concurrently once both pass
+review. Only run trusted code. Reference runtimes can access files and
+the network.
 
 ```bash
-pin="$(jq -er 'select(.verdict == "PREPARED") | .preparation_sha256' "$trial/review.json")" &&
+pin="$(jq -er 'select(.verdict == "PREPARED") | .preparation_sha256' \
+  "${trial:?Set trial to the directory containing review.json}/review.json")" &&
 python3 scripts/project_compat_runner.py --prepared-project "$trial/prepared" "$pin" \
-  --bin ./target/release/franken-node --node node --bun bun --verify-native-replay \
+  --bin ./target/release/franken-node --node node --bun bun --verify-native-replay --jobs 2 \
   --artifacts-dir "$trial/run"
 ```
 
@@ -5505,18 +5546,21 @@ versions. A cache keyed only by the spelling of a path can instantiate the
 same workspace package twice.
 
 Run the two projects with Node and Bun as independent references. This
-command requires both reference executables on `PATH`.
+example requires both reference executables and `franken-node` on `PATH`,
+plus Python's `sqlite3` module for [signed decisions](#verify-the-signed-run-decision).
 
 ```bash
-results="$(mktemp -d)"
+set -o pipefail
+trial="$(mktemp -d)"
 python3 scripts/project_compat_runner.py \
   --corpus fixtures/compatibility/projects/workspace-links.corpus.json \
   --bin "$(command -v franken-node)" --node "$(command -v node)" --bun "$(command -v bun)" \
-  --policy all --frozen-module-symlinks --compare-filesystem \
-  --artifacts-dir "$results/workspaces"
-jq '.results[] | {id, profiles: (.profiles | map_values({
-  verdict, contained_links: .candidate.frozen_module_symlinks_override
-}))}' "$results/workspaces/report.json"
+  --policy all --jobs 2 --frozen-module-symlinks --compare-filesystem \
+  --verify-native-ledger --artifacts-dir "$trial/workspaces" |
+  jq '.results[] | {id, profiles: (.profiles | map_values({
+    verdict, contained_links: .candidate.frozen_module_symlinks_override,
+    decision: .candidate.native_ledger.status
+  }))}'
 ```
 
 The runner adds `--frozen-modules --frozen-module-symlinks` to the native
@@ -5524,8 +5568,9 @@ command for cases declaring package links. Check
 `frozen_module_symlinks_override` when comparing results. Under the
 default link policy these fixtures can stop at `ERR_UNSUPPORTED_MODULE_FILE`
 before session admission. That diagnostic describes a refusal to follow a
-link. It says nothing about where the target actually resides. Use the
-contained-link mode to test resolution inside the captured tree.
+link. It says nothing about where the target actually resides. In the
+contained-link run, look for `contained_links: true`, a `matched` signed
+decision and a `PASS` verdict on each of the six project and policy pairs.
 
 #### Compare final workspace effects
 
@@ -5558,6 +5603,8 @@ problem can affect every policy for the same project.
 | `REFERENCE_FAILED` | The selected references failed a frozen expectation. Inspect the reference `differences` and recorded versions. |
 | `INCONCLUSIVE` | The reference observations diverged. `reference_disagreements` lists the channels on which they differed. |
 | `FAIL` in a profile | The candidate differed after the references passed. Inspect its exit, stream hashes, declared files and any filesystem delta. |
+| `CANCELLED` | Execution was interrupted. Check the watchdog receipts for the active processes. |
+| `NOT_RUN` | The guest did not start. Check for cancellation, `provenance_errors` or a blocked entry in the batch. |
 | `PASS` | The observations matched for this case and policy under the recorded inputs and comparison scope. |
 
 The summary groups `ERROR`, `REFERENCE_FAILED` and `FAIL` under
@@ -5569,16 +5616,15 @@ overall failure to a language feature.
 
 #### Find the first failing stage across profiles
 
-The runner writes `observations.jsonl` beside `report.json`. There is
-one line per selected project and policy, including `NOT_RUN` entries
-when a provenance failure or cancellation prevents execution. Join
-records on `id`, `case_sha256` and `policy`. The two link modes are
-separate experiments. Compare `frozen_module_symlinks_requested` with
+Use the transcript from the [project comparison](#compare-projects-with-node-and-bun)
+to find non-passing cases in the default profile. Join records across
+runs on `id`, `case_sha256` and `policy`. The two link modes are separate
+experiments. Compare `frozen_module_symlinks_requested` with
 `frozen_module_symlinks_override` to see which guests used the option.
 
 ```bash
 (
-cd "$results/repeat"
+cd "${results:?Run the project comparison first}/matrix" || exit 1
 printf '%s  observations.jsonl\n' "$(jq -r '.transcript.sha256 | sub("^sha256:"; "")' report.json)" \
   | sha256sum --check
 jq '.transcript | {rows, phase_counts}' report.json
@@ -5834,14 +5880,18 @@ and requests 215 filenames and five directory grants across 136 of the
 create a nested tree. All grants are relative to the named case's private
 copy and apply to every selected native policy.
 
-Run this Bash example with two Node executables, Bun and the native binary.
-The first invocation prepares the same directories with no write grants.
-Both runs retain failures and reference disagreements with exit status 1.
+This Bash example compares all three policies with the same staged
+directories. The control requests no write grants. The second run asks for
+the reviewed scope. Both runs check the native graph and signed decision.
+Use two distinct Node release lines, one at `/usr/bin/node` and the other
+as `node` on `PATH`, alongside Bun and `franken-node`. Exit 1 preserves
+the observations for inspection when a comparison fails.
 
 ```bash
 trial="$(mktemp -d)"
-common=(--corpus-dir fixtures/compatibility/projects --policy balanced
-        --verify-native-graph --frozen-module-symlinks --compare-filesystem
+common=(--corpus-dir fixtures/compatibility/projects --policy all --jobs 4
+        --verify-native-graph --verify-native-ledger
+        --frozen-module-symlinks --compare-filesystem
         --bin franken-node --node /usr/bin/node --node-current node --bun bun
         --wall-time-ms 25000
         --expect-staged-output-dirs-sha256 sha256:8f79b51b960a3af948477514a7ca4c7964b3439396b998cf213ad0ed805ee8f7)
@@ -5859,10 +5909,18 @@ python3 scripts/project_compat_runner.py "${common[@]}" \
   --output-scope fixtures/compatibility/project-output-scope.json \
   sha256:1d601b56db4a64c2d3b0cdc13e10d9e2f0a43d3e3e4f069032623c3790732119 \
   > "$trial/scoped.json" || test "$?" -eq 1
-jq '{verdict, selected_case_count, passing_cases, failing_cases, inconclusive_cases,
-     output_scope_sha256, output_grants_sha256, staged_output_dirs_sha256}' \
+jq '{verdict, selected_case_count, rows: .transcript.rows,
+     profiles: (.policy_summaries | map_values({
+       passing_cases, failing_cases, inconclusive_cases
+     })), output_scope_sha256, output_grants_sha256, staged_output_dirs_sha256}' \
   "$trial"/{control,scoped}/report.json
 ```
+
+Compare the same project and policy in both transcripts. A narrower
+grant can prevent a write that `legacy-risky` allows by default. Check
+both gains and losses. A signed decision can match the recorded run
+even when the program produces the wrong output or the worker audit
+cannot account for every effect.
 
 For your own run, extract the requests from an existing report and review
 the resulting file. Each map uses case IDs as keys and arrays of relative
@@ -8086,7 +8144,8 @@ different questions. An API case isolates one behavior, such as what
 `fs.readFileSync` returns after a write. A project can also require the
 right output files and check for other changes to the working tree.
 Equal console output alone cannot establish that a build published its
-result. Use the project comparison for that question.
+result. Use the [project comparison](#compare-projects-with-node-and-bun)
+for that question.
 
 The checkout contains 1,046 API cases across 16 families. Several directories
 can contribute to one family. For instance, `path_projects` exercises package
@@ -9867,6 +9926,12 @@ catalog query. Both paths still inspect the applicable drain rows and
 enforce capacity. The private file checks, signed records and durable
 commit remain part of the launch time.
 
+When `run` discovers its configuration automatically, it reads the file
+again to locate the receipt signing key. It reuses the parsed TOML only
+when the bytes match. It resolves the signing settings again and reads
+the key from disk. An explicit `--config` path or a deployment pin follows
+its own launch checks.
+
 ### Live runtime benchmarks
 
 On Linux, `bench run` executes the current `franken-node` binary, Node.js
@@ -9887,7 +9952,7 @@ franken-node bench run --scenario json-array-reduce \
     --node-bin /usr/bin/node --bun-bin /opt/bun/bin/bun \
     --samples 30 --seed 42 --timeout-ms 10000 --budget-ms 300000 --json
 
-# The old deterministic suite remains explicitly fixture-only.
+# Run the deterministic fixture suite without measuring live runtimes.
 franken-node bench run --scenario secure-extension-heavy --fixture-mode --json
 ```
 
@@ -9943,13 +10008,12 @@ jq -r '.workloads | to_entries[] | [.key, .value.verdict,
 | `loopback_http` | Gets a response from a local server | Network admission, callbacks and response handling |
 
 The first launch for each workload has its own `cold_start_ms` in
-`runtimes`. The workspace and private state belong to one campaign.
-Operating-system caches may already be warm. After the warmups the
-runner shuffles the three programs' launch order within every round
-using a recorded seed. It compares exact stdout bytes and requires
+`runtimes`. Operating-system caches may already be warm. Each workload's
+`sampling_order` records the runtime order for the first launch, warmups
+and measured rounds. The runner compares exact stdout bytes and requires
 successful exits. A failed warmup or measured attempt identifies the
-runtime, phase, iteration and completed sample counts. An invalid
-workload receives no speed ratio.
+runtime, phase, iteration and completed sample counts. An invalid workload
+receives no speed ratio.
 
 Read `franken_vs_bun_median_ratio` as native time divided by Bun time.
 A value of 1.5 means a command took 50% longer than Bun at the median.
@@ -9958,6 +10022,40 @@ that estimate. The HC-003 verdict uses the upper end of the **Node**
 median-ratio bootstrap interval, with a ceiling of 1.10 on every workload.
 The runner writes the report even when the ratio fails and returns exit
 code 1 in that case. An execution or provenance error can return 2.
+
+To require a speed advantage over Bun, use `--require-faster-than-bun`.
+The runner interleaves all three binaries and collects at least 368
+measured launches per runtime per workload for the p99 interval. The
+upper bound of the 95% median-ratio interval against Bun must be strictly
+below 1.0 on **all six workloads**. Check both `bun_verdict` and the
+top-level HC-003 `verdict`. Both must pass for exit 0.
+
+```bash
+set -o pipefail
+out="$(mktemp -d)"
+python3 scripts/bench_runtime_vs_node.py \
+  --bin "$(command -v franken-node)" --node "$(command -v node)" \
+  --bun "$(command -v bun)" --require-faster-than-bun --policy balanced \
+  --warmup 5 --runs 400 --out "$out/comparison.json" --json |
+  jq '{verdict, bun_verdict, detail, intervals: (.workloads // {} |
+    map_values(.franken_vs_bun_ratio_ci95))}'
+```
+
+For a slow `fs_read`, add `--include-load-controls` to the 30-run example.
+After the six scored workloads, the runner uses a fresh workspace for
+eight diagnostic programs with live Node and Bun. Compare `plain` and
+`string_only` with `path_only`, `fs_only` and `node_fs_only` to isolate
+the cost of loading a builtin. Then compare one 8,191-byte read, one
+1 MiB read and eight 1 MiB reads. These results live in
+`load_controls.workloads`. They contribute to neither speed verdict.
+An incomplete or invalid set of controls returns exit 2.
+
+On Linux, a separate launcher measures each invocation from process
+creation through `wait4`. Under each runtime, compare `cold_maxrss_kb`
+with `cold_launcher_rss_kb` and pair `rss_kb.samples_kb` with
+`rss_kb.launcher_samples_kb` by index. If a peak is at or below the
+launcher's own high-water mark, treat it as an upper bound on the
+runtime's peak resident memory.
 
 Compare the executable hashes and both compiled source revisions in
 `host` before comparing reports. The runner probes the product binary
@@ -10984,19 +11082,21 @@ one pass.
 
 ### Is this a drop-in replacement for Node or Bun?
 
-No. The measured compatibility corpus is the L1 spec. Its committed artifact of
-record (`artifacts/13/compatibility_corpus_results.json`, `legacy-risky` policy)
-now measures **`97.32%` (`545/560`)** overall with `0` IFC refusals, `11/16`
-families at `100%` (including `child_process 30/30` and `tls 40/40`), and all
-`16/16` families `>= 80%`—yet L1 remains **RED** because the `core` band is
-`249/254` (`98.03% < 99.00%`), default `balanced` profile still denies guest
-file writes and `process.platform` by policy (`bd-bpmb2`), multi-file project
-qualification remains open (`bd-reality-20260923-26n9r.12`), and release
-certification requires [a measured run of at least 1,000 cases](#reading-an-api-corpus-run).
-`verify lockstep` defaults to a Bun+franken dyad for hosts without real
-Node.js; that dyad is not the spec. When `--runtimes` includes `node` as
-real Node.js, Node is the spec and matching only Bun stays fail. Inspect
-divergence receipts before any production rollout.
+No. The [measured API corpus](artifacts/13/compatibility_corpus_results.json)
+records **545/560 (97.32%)** under `legacy-risky`, with zero IFC refusals.
+Eleven of 16 families pass every case, including `child_process` (30/30)
+and `tls` (40/40). All 16 reach 80%. L1 is **RED** because the `core`
+band scores 249/254 (98.03%) against a 99% requirement. Release certification
+requires [a measured run of at least 1,000 cases](#reading-an-api-corpus-run).
+
+Check your application under the policy you intend to deploy. The default
+`balanced` profile restricts guest file writes and `process.platform`.
+The [multi-file project comparison](#compare-projects-with-node-and-bun)
+tests package resolution, output and filesystem effects across policies.
+Full project qualification is open. For a single entry, `verify lockstep`
+defaults to Bun and franken-node. Include real Node.js with
+`--runtimes node,bun,franken-node` to require agreement with Node as well.
+Inspect divergence receipts before any production rollout.
 
 ### Does franken-node require a full rewrite of existing projects?
 
