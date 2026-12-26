@@ -1489,6 +1489,95 @@ def native_scanner_binary():
     return binary
 
 
+@pytest.fixture
+def pinned_npm_probe(tmp_path, native_scanner_binary):
+    """Run the real package entry points with an operator-provided offline tree."""
+    modules = os.environ.get("NODE_MODULES_DIR")
+    if not modules:
+        pytest.skip("set NODE_MODULES_DIR to the pinned offline npm tree")
+
+    def compare(tree, dest, *flags):
+        return subprocess.run(
+            [str(ROOT / "scripts/probe_npm_ecosystem.sh"), "--bin", str(native_scanner_binary),
+             "--node-modules-dir", str(tree), "--out-jsonl", str(dest), *flags],
+            cwd=tmp_path, env={"PATH": os.environ["PATH"]}, text=True, capture_output=True, timeout=600, check=False,
+        )
+
+    return Path(modules).resolve(strict=True), compare
+
+
+def test_live_package_comparison_checks_bun_and_each_native_decision(tmp_path, pinned_npm_probe):
+    modules, compare = pinned_npm_probe
+    dest = tmp_path / "packages.jsonl"
+    result = compare(modules, dest)
+    assert dest.is_file(), result.stderr
+    rows = [json.loads(line) for line in dest.read_bytes().splitlines()]
+    assert [row["probe"] for row in rows] == [
+        "dir_entry", "ms", "minimist", "semver", "dayjs", "lodash", "uuid", "commander", "express"]
+    assert len({row["modules_sha256"] for row in rows}) == 1
+    assert len({row["native_ledger"]["public_key_sha256"] for row in rows}) == 9
+    assert result.returncode == (0 if all(row["match"] for row in rows) else 1)
+    bun = runner.fingerprint(runner.executable("bun"))["sha256"]
+    for row in rows:
+        assert row["bun_sha256"] == bun
+        assert len({row[key + "_sha256"] for key in ("node", "bun", "franken")}) == 3
+        assert row["bun_exit"] == row["node_exit"] == 0
+        assert row["bun_stdout_sha256"] == row["node_stdout_sha256"]
+        assert not row["reference_disagreements"]
+        assert row["native_ledger"]["status"] in ("matched", "execution_denied", "preflight_denied")
+        if row["match"]:
+            assert row["node_match"] and row["bun_match"]
+            assert row["franken_stdout_sha256"] == row["node_stdout_sha256"]
+            assert row["native_receipt"]["status"] == row["native_ledger"]["status"] == "matched"
+    assert rows[0]["bun_stdout"] == "dir-entry:60000"
+    assert rows[-1]["bun_stdout_sha256"] == hashlib.sha256(b'200 {"ok":true,"msg":"pong"}\n').hexdigest()
+
+
+def test_live_package_comparison_rejects_input_drift_and_bun_only_difference(tmp_path, pinned_npm_probe):
+    modules, compare = pinned_npm_probe
+    dest = tmp_path / "control.jsonl"
+    tree = tmp_path / "node_modules"
+    shutil.copytree(modules, tree, symlinks=True)
+    mismatch = compare(tree, dest, "--expect-modules-sha256", "sha256:" + "0" * 64)
+    assert mismatch.returncode != 0
+    assert "differs from --expect-modules-sha256" in mismatch.stderr
+    assert not dest.exists()
+
+    # Keep the published implementation. Introduce a real conditional
+    # export in this private copy that adds one newline only on Bun.
+    package = tree / "ms"
+    manifest = package / "package.json"
+    spec = json.loads(manifest.read_bytes())
+    spec["exports"] = {"bun": "./extra.cjs", "default": "./index.js"}
+    manifest.write_text(json.dumps(spec))
+    (package / "extra.cjs").write_text('console.log(); module.exports = require("./index.js");\n')
+    compared = compare(tree, dest, "--jobs", "4")
+    assert compared.returncode == 1, compared.stderr
+    rows = [json.loads(line) for line in dest.read_bytes().splitlines()]
+    assert len(rows) == 9
+    assert [row["probe"] for row in rows[:2]] == ["dir_entry", "ms"]
+    for row in rows[:2]:
+        assert row["bun_exit"] == 0
+        assert row["node_stdout"] == row["bun_stdout"]
+        assert row["node_stdout_sha256"] != row["bun_stdout_sha256"]
+        assert row["reference_disagreements"] == ["stdout"]
+        assert row["node_match"]
+        assert not (row["bun_match"] or row["match"])
+
+    # Refuse the batch if a reference changes its dependency copy.
+    spec["exports"] = {"node": "./edit.cjs", "default": "./index.js"}
+    manifest.write_text(json.dumps(spec))
+    (package / "edit.cjs").write_text(
+        'require("node:fs").writeFileSync(__dirname + "/mutation", "x");\n'
+        'module.exports = require("./index.js");\n')
+    refused = tmp_path / "refused.jsonl"
+    changed = compare(tree, refused)
+    assert changed.returncode != 0
+    assert "inputs changed during dir_entry for node" in changed.stderr
+    assert not refused.exists()
+    assert not (package / "mutation").exists()
+
+
 def test_native_package_sources_match_verified_bytes_across_aliases_and_nested_placements(
         tmp_path, monkeypatch, native_scanner_binary):
     marker = tmp_path / "unexpected-guest-effect"

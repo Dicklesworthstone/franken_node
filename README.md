@@ -6825,12 +6825,16 @@ compatibility experiment.
 
 ### Compare installed packages offline
 
-The [npm probe](scripts/probe_npm_ecosystem.sh) tests the directory entry
-point and eight package calls in one multi-dependency project. Use a trusted,
-unpacked tree with its transitive dependencies already present. Set
-`NODE_MODULES_DIR` to its absolute `node_modules` path. The offline option
-avoids fetching packages. These programs execute real code, and the Express
-case needs loopback networking. Use an isolated environment for the run.
+The [npm probe](scripts/probe_npm_ecosystem.sh) runs a directory entry
+point and eight package calls on Node, Bun and `franken-node`. Each runs
+against the same multi-dependency manifest. Set `NODE_MODULES_DIR` to the
+absolute path of a trusted, unpacked `node_modules` tree containing the
+direct pins below and all their dependencies. Pass `--node-modules-dir`
+to skip installation. Without it, the probe runs `bun install`.
+
+Use an isolated environment with loopback networking for Express. The
+probe gives each process a separate project, home and state directory.
+The reference programs can still access the host filesystem and network.
 
 | Direct pins | What the guest exercises |
 |---|---|
@@ -6844,35 +6848,53 @@ out="$(mktemp -d)"
 status=0
 bash scripts/probe_npm_ecosystem.sh \
   --bin "$(command -v franken-node)" \
+  --node "$(command -v node)" --bun "$(command -v bun)" --jobs 4 \
   --node-modules-dir "${NODE_MODULES_DIR:?set the trusted node_modules path}" \
   --out-jsonl "$out/packages.jsonl" || status=$?
 printf 'Probe exit %s, results in %s\n' "$status" "$out"
 jq -s '{directory: .[] | select(.probe == "dir_entry") | .match,
         packages: [.[] | select(.probe != "dir_entry") |
-                   {probe, version, match, node_exit, franken_exit}]}' \
+                   {probe, version, match, node_match, bun_match,
+                    reference_disagreements, decision: .native_ledger.status}]}' \
   "$out/packages.jsonl"
 ```
 
-The probe checks each direct manifest name and version and hashes relative
-paths and file contents across the tree. It also records permitted relative
-executable links under `.bin`. Compare `modules_sha256` across runs to
-detect different transitive inputs. The digest identifies the tree supplied
-by the operator. Package provenance requires an independent trust decision.
+The probe checks each direct manifest name and version. `modules_sha256`
+covers relative paths, file contents and permitted relative executable
+links under `.bin`. For repeat runs, use `--expect-modules-sha256` with a
+reviewed `sha256:…` value to reject a different tree before running code.
+The digest identifies the tree supplied by the operator. Package provenance
+requires an independent trust decision. To pin the native executable's
+embedded revisions, pass `--expect-source PRODUCT_SHA ENGINE_SHA` with two
+full commit hashes. Check `verified_source` in the output. It is null when
+you omit the pins.
 
-Node runs in a separate copy. The native leg uses `balanced` with
-`franken-engine`. Both processes must finish within their respective
-15-second and 20-second deadlines, exit zero and deliver complete output.
-The comparator checks nonempty stdout byte for byte before trimming it for
-display. Compare the two stdout digests when the displayed strings look
-identical. The UUID guest prints validity, version and length so fresh random
+`--jobs` accepts 1 through 8 and defaults to 1. It overlaps independent
+cases and preserves the order of the JSONL rows. Each case runs Node
+with global lookup disabled, Bun with automatic installation disabled,
+then the native `franken-engine` runtime under `balanced`. Node and Bun
+each have 15 seconds and the native guest has 20. Use the per-process
+times for diagnostics. For runtime speed comparisons, use the
+[interleaved benchmark](#comparing-a-command-with-node-and-bun).
+
+`node_match` and `bun_match` compare native stdout with each reference.
+Both processes in a pair must exit zero with complete output and identical
+nonempty stdout. The comparator checks bytes before trimming for display.
+When the displayed strings look identical, compare the stdout digests and
+byte counts. `reference_disagreements` lists differences between Node and
+Bun. A three-way `match` also requires matching stderr, a matching native
+execution receipt and a verified signed admission in the fresh project's
+ledger. Inspect `native_ledger.status` for denials.
+
+The UUID guest prints validity, version and length so fresh random
 identifiers have comparable results. Express must print
 `200 {"ok":true,"msg":"pong"}` followed by a newline.
 
-An all-pass report has nine rows. The directory case selects `dir_entry.js`
+A completed report has nine rows. The directory case selects `dir_entry.js`
 through `package.json` and prints `dir-entry:60000`. It has its own verdict
-outside the eight-package denominator. A completed probe writes the rows
-even on a mismatch and exits nonzero. If setup failed before producing
-rows, inspect stderr before interpreting any package result.
+outside the eight-package denominator. A mismatch still produces all rows
+and exits nonzero. Choose a new output file for every run. Setup failure,
+cancellation or detected input drift stops publication.
 
 ### Run a Test262 slice
 

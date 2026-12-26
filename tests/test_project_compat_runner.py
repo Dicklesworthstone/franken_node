@@ -38,6 +38,21 @@ def contract(path: Path, sources: list[str]) -> Path:
 
 
 class OfflinePackageProbeTests(unittest.TestCase):
+    def test_refuses_aliased_references_before_setup(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "records.jsonl"
+            tree = Path(td) / "node_modules"
+            tree.mkdir()
+            node = str(runner.executable("node"))
+            result = subprocess.run(
+                ["bash", str(ROOT / "scripts/probe_npm_ecosystem.sh"), "--bin", sys.executable,
+                 "--node", node, "--bun", node, "--node-modules-dir", str(tree), "--out-jsonl", str(target)],
+                cwd=td, env={"PATH": os.environ["PATH"]}, text=True, capture_output=True, timeout=15, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Node and Bun references must be different runtime binaries", result.stderr)
+            self.assertFalse(target.exists())
+
     def test_refuses_bad_inputs_before_running_any_package_or_installer(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
