@@ -5572,6 +5572,43 @@ link. It says nothing about where the target actually resides. In the
 contained-link run, look for `contained_links: true`, a `matched` signed
 decision and a `PASS` verdict on each of the six project and policy pairs.
 
+#### Check stream completion across profiles
+
+A pipeline can deliver its last chunk before the destination closes. These
+three [projects](fixtures/compatibility/projects) check what reaches disk.
+One sends single-byte reads through Web text codecs and back to a file.
+Another composes a Unicode transform in an ES module and writes a receipt
+after the pipeline resolves. The third pairs a Node reader with a Web
+writer and checks that the reply file has closed before writing `complete.txt`.
+
+Run the projects serially from the repository root on Unix with Bash and
+`jq`. The five `--grant-output` arguments name the files each project can publish.
+
+```bash
+set -o pipefail
+results="$(mktemp -d)"
+python3 scripts/project_compat_runner.py --corpus-dir fixtures/compatibility/projects \
+  --bin franken-node --node node --bun bun --policy all \
+  --verify-native-graph --verify-native-ledger --compare-filesystem \
+  --case bridge-package-file-text-roundtrip --grant-output bridge-package-file-text-roundtrip output.txt \
+  --case compose-esm-unicode-file-chain --grant-output compose-esm-unicode-file-chain output.txt \
+  --grant-output compose-esm-unicode-file-chain receipt.txt \
+  --case mixed-pair-cjs-protocol --grant-output mixed-pair-cjs-protocol reply.txt \
+  --grant-output mixed-pair-cjs-protocol complete.txt \
+  --artifacts-dir "$results/streams" |
+  jq -r '.results[] | .id as $id | .profiles | to_entries[] |
+    .key as $profile | .value | [$id, $profile, .verdict, .candidate.outcome,
+      .candidate.native_ledger.status, .candidate.native_module_graph.status,
+      .candidate.worker_audit.status, .candidate.filesystem_delta.status] | @tsv'
+```
+
+Look for nine rows, one per project and profile. Each successful row reads
+`PASS`, `completed`, three `matched` checks and `complete` after the project
+and profile names. A [signed decision](#verify-the-signed-run-decision)
+can match a run that exited with an error. Check the verdict and the
+candidate's `differences` in `streams/report.json` before treating the
+output as complete.
+
 #### Compare final workspace effects
 
 `--compare-filesystem` takes bounded snapshots before and after each
