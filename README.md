@@ -10747,9 +10747,9 @@ one pass.
   around (bd-reality-20260923-26n9r.4).
   With `--frozen-modules`, captured packages can use literal `require`, ESM
   `import`, reexports and `import()` for the engine's native `buffer`, `events`,
-  `os`, `querystring`, `url`, `timers`, `timers/promises`, `perf_hooks`, `path`,
-  `path/posix`, `path/win32`, `util`, `util/types`, `assert`, `assert/strict`,
-  `string_decoder`, `stream`, `stream/promises`, `module`, `crypto`, `zlib`,
+  `fs`, `fs/promises`, `os`, `querystring`, `url`, `timers`, `timers/promises`,
+  `perf_hooks`, `path`, `path/posix`, `path/win32`, `util`, `util/types`, `assert`,
+  `assert/strict`, `string_decoder`, `stream`, `stream/promises`, `module`, `crypto`, `zlib`,
   `worker_threads` and `cluster` providers, including `node:` aliases.
   ESM default exports share the CommonJS objects, and named exports come from
   the same native providers.
@@ -10758,6 +10758,18 @@ one pass.
   The engine implements a subset of the Node and Bun builtin APIs.
   `cluster.isPrimary` and `worker_threads.isMainThread` are true.
   `cluster.fork()` and `new Worker(...)` cannot spawn processes or threads.
+
+  `fs.readvSync`, `fs.writevSync`, their callback forms and `FileHandle.readv`
+  and `FileHandle.writev` accept arrays of Buffers, typed arrays and DataViews.
+  Offsets and counts are in bytes. Adjacent views into the same backing store
+  share one byte range. Gaps and overlaps preserve the order of the supplied
+  views. A short read leaves the rest of the destination untouched.
+
+  With `const data = Buffer.from('!ABCD!')`, the call
+  `fs.writevSync(fd, [data.subarray(1, 3), data.subarray(3, 5)])` requests
+  a write of `ABCD` and returns the number of bytes accepted. The caller
+  still needs permission to write the destination. File streams retry a
+  partial write using the unwritten suffix of the same buffer.
 
   Within the runtime, a `MessagePort` listener and `receiveMessageOnPort` share
   one queue. If a listener receives `1` and synchronously reads `2`, the next

@@ -1439,6 +1439,55 @@ else:
                 self.assertEqual(leg["native_replay"]["event_count"], 1)
 
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
+    def test_native_vector_io_replays_only_the_authorized_window(self):
+        project = {
+            "id": "file-vectors", "category": "filesystem-integration", "entry": "main.cjs",
+            "files": {"main.cjs": """const fs = require('node:fs');
+const src = Uint8Array.from([45,65,66,67,68,69,70,71,45]);
+const parts = [new DataView(src.buffer, 1, 1), new Uint16Array(src.buffer, 2, 2),
+               new Uint8Array(0), src.subarray(6, 8)];
+const out = new Uint8Array(11).fill(45);
+const targets = [out.subarray(2, 4), new DataView(out.buffer, 4, 4), out.subarray(8, 10)];
+const fd = fs.openSync('vector.bin', 'w+');
+try {
+  const written = fs.writevSync(fd, parts, 0);
+  const read = fs.readvSync(fd, targets, 1);
+  const eof = fs.readvSync(fd, targets, 7);
+  console.log(written, read, eof, Buffer.from(out.buffer).toString());
+} finally { fs.closeSync(fd); }
+"""},
+            "expected": {"exit_code": 0, "stdout": "7 6 0 --BCDEFG---\n", "stderr": "",
+                         "files": {"vector.bin": "ABCDEFG"}},
+        }
+        binary = runner.executable(NATIVE_BIN)
+        for granted in (False, True):
+            root = self.root / ("granted" if granted else "denied")
+            report = runner.run_corpus(
+                corpus(project), binary, self.node, root, policy="strict",
+                bun=runner.executable("bun") if shutil.which("bun") else None,
+                grant_outputs=[("file-vectors", "vector.bin")] if granted else [],
+                verify_native_graph=True, verify_native_ledger=True, verify_native_replay=True,
+                compare_filesystem=True,
+            )
+            row, = report["results"]
+            leg = row["candidate"]
+            folder = root / "file-vectors/candidate"
+            target = folder / "project/vector.bin"
+            if not granted:
+                self.assertEqual(row["verdict"], "FAIL", row)
+                self.assertIn("capability denied: fs:write", (folder / "execution/stderr.log").read_text())
+                self.assertFalse(target.exists())
+                self.assertEqual(leg["native_replay"]["status"], "ineligible")
+                continue
+            self.assertEqual(row["verdict"], "PASS", row)
+            self.assertEqual(target.read_bytes(), b"ABCDEFG")
+            for check in ("native_module_graph", "worker_audit", "native_ledger", "native_replay"):
+                self.assertEqual(leg[check]["status"], "matched", check)
+            # One open, one vector write, two reads (including EOF), one close.
+            self.assertEqual(leg["native_replay"]["event_count"], 5)
+            self.assertTrue(leg["native_replay"]["workspace_empty"])
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
     def test_native_replay_opt_in_denial_and_incomplete_verification(self):
         binary = runner.executable(NATIVE_BIN)
         control = self.root / "control"
