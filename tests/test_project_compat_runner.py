@@ -2930,6 +2930,8 @@ else:
         requests = runner.read_output_scope(path, pin, runner.digest(runner.encoded(projects)), selection_hash)
         scope = runner.output_scope(selected, *requests, None, None)
         self.assertEqual(scope["output_grants"]["filesystem-json-roundtrip"], ["result.json"])
+        self.assertEqual(scope["output_grants"]["buffer-validation-framed-records"], ["classifications.json"])
+        self.assertNotIn("buffer-validation-framed-records", scope["output_roots"])
         self.assertNotIn("binary-filter-frame-and-payload", scope["output_grants"])
         self.assertEqual(scope["staged_output_dirs"]["directory-discovery-copy-build"], ["generated"])
         self.assertNotIn("directory-discovery-copy-build", scope["output_roots"])

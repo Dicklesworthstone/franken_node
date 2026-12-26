@@ -15,6 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS = ROOT / 'fixtures/compatibility/projects/stream-pipeline.corpus.json'
+NATIVE_BIN = os.environ.get('FRANKEN_NODE_BIN')
 
 # Operator decisions for these trusted projects. Neither the guest source nor
 # changes to its expected files can add permissions. The only directory
@@ -104,6 +105,7 @@ OUTPUTS = {
     'buffer-validation-esm-unicode-window': 'inspection.json published.txt',
     'buffer-validation-does-not-use-replaced-decoder': 'receipt.json',
     'buffer-validation-file-manifest': 'manifest.json',
+    'buffer-validation-framed-records': 'classifications.json',
     'promised-source-package-asset': 'asset.txt complete.txt',
     'promised-source-esm-record-transform': 'rows.jsonl complete.txt',
     'promised-source-rejection-closes-descriptor': 'staged.txt cleanup.txt failure.txt',
@@ -188,9 +190,15 @@ class PipelineProjectTests(unittest.TestCase):
                         self.assertEqual(target.read_bytes(), contents.encode('utf-8'), name)
 
     def run_native_project(self, directory, arguments):
+        # The runner reads FRANKEN_NODE_BIN directly. Check that the run
+        # actually used this executable, including for relative build paths.
+        native = shutil.which(str(ROOT / NATIVE_BIN) if os.path.dirname(NATIVE_BIN) else NATIVE_BIN)
+        self.assertIsNotNone(native, f'FRANKEN_NODE_BIN is not executable: {NATIVE_BIN!r}')
+        node = shutil.which('node')
+        self.assertIsNotNone(node, 'native project comparisons require a Node reference')
         command = [sys.executable, str(ROOT / 'scripts/project_compat_runner.py'),
-                   '--corpus', str(self.corpus_path), '--bin', os.environ['FRANKEN_NODE_BIN'],
-                   '--node', shutil.which('node'), '--compare-filesystem',
+                   '--corpus', str(self.corpus_path),
+                   '--node', node, '--compare-filesystem',
                    '--artifacts-dir', str(Path(directory) / 'results'), *arguments]
         bun = shutil.which('bun')
         if bun:
@@ -198,6 +206,7 @@ class PipelineProjectTests(unittest.TestCase):
         result = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=180, check=False)
         self.assertIn(result.returncode, (0, 1), result.stderr)
         report = json.loads(result.stdout)
+        self.assertEqual(Path(report['candidate']['path']), Path(native).resolve(strict=True))
         for row in report['results']:
             with self.subTest(reference_case=row['id']):
                 self.assertEqual(row['reference']['differences'], [])
@@ -209,7 +218,7 @@ class PipelineProjectTests(unittest.TestCase):
                     self.assertNotIn('reference_disagreements', row)
         return result.returncode, report
 
-    @unittest.skipUnless(os.environ.get('FRANKEN_NODE_BIN'), 'set FRANKEN_NODE_BIN for actual native execution')
+    @unittest.skipUnless(NATIVE_BIN, 'set FRANKEN_NODE_BIN for actual native execution')
     def test_actual_native_project_runner(self):
         with tempfile.TemporaryDirectory() as directory:
             command = []
@@ -274,7 +283,7 @@ class RecursiveReaddirProjectTests(PipelineProjectTests):
     corpus_path = ROOT / 'fixtures/compatibility/projects/fs_recursive_readdir.corpus.json'
     case_count = 9
 
-    @unittest.skipUnless(os.environ.get('FRANKEN_NODE_BIN'), 'set FRANKEN_NODE_BIN for actual native execution')
+    @unittest.skipUnless(NATIVE_BIN, 'set FRANKEN_NODE_BIN for actual native execution')
     def test_exact_file_grant_cannot_create_an_alias(self):
         with tempfile.TemporaryDirectory() as directory:
             exit_code, report = self.run_native_project(directory, [
@@ -346,7 +355,7 @@ class MIMEProjectTests(PipelineProjectTests):
 class BufferValidationProjectTests(PipelineProjectTests):
     # Validate actual package byte windows before publishing text outputs.
     corpus_path = ROOT / 'fixtures/compatibility/projects/buffer-validation.corpus.json'
-    case_count = 4
+    case_count = 5
 
 
 class PromisedSourceProjectTests(PipelineProjectTests):

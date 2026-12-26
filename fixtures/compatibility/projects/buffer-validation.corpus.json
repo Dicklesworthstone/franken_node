@@ -77,6 +77,24 @@
           "manifest.json": "[{\"name\":\"ascii.txt\",\"utf8\":true,\"ascii\":true,\"bytes\":13},{\"name\":\"unicode.txt\",\"utf8\":true,\"ascii\":false,\"bytes\":11},{\"name\":\"invalid.bin\",\"utf8\":false,\"ascii\":false,\"bytes\":3}]\n"
         }
       }
+    },
+    {
+      "id": "buffer-validation-framed-records",
+      "category": "buffer-validation-integration",
+      "entry": "app.cjs",
+      "files": {
+        "app.cjs": "const fs=require('node:fs');\nconst classify=require('./lib/classify.cjs');\nconst packet=Buffer.from(fs.readFileSync('packet.hex','utf8').trim(),'hex');\nconst records=[];\nfor(let offset=0;offset<packet.length;){\n  const start=offset+1,end=start+packet[offset];\n  if(packet[end]!==169)throw Error('missing record delimiter');\n  records.push(classify(packet.subarray(start,end)));\n  offset=end+1;\n}\nfs.writeFileSync('classifications.json',JSON.stringify(records)+'\\n');\nconsole.log(records.length);\n",
+        "lib/classify.cjs": "const {isUtf8,isAscii}=require('node:buffer');\nmodule.exports=bytes=>!isUtf8(bytes)?'invalid':isAscii(bytes)?'ascii':'utf8';\n",
+        "packet.hex": "03414243a902c3a9a901c3a900a904f09f9880a902c0afa9\n"
+      },
+      "expected": {
+        "exit_code": 0,
+        "stdout": "6\n",
+        "stderr": "",
+        "files": {
+          "classifications.json": "[\"ascii\",\"utf8\",\"invalid\",\"ascii\",\"utf8\",\"invalid\"]\n"
+        }
+      }
     }
   ]
 }

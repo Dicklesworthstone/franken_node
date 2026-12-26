@@ -1,7 +1,7 @@
 {
   "schema_version": "franken-node/project-output-scope/v1",
-  "corpus_sha256": "sha256:40812851db47064c5454065a228241ad5175f941d8fb17b674e1103bbc712988",
-  "selection_sha256": "sha256:641c5cd3e7d11a0bbe40d8ee903fa39f1d8854fe0a800b8ee6ab643ab8a567a0",
+  "corpus_sha256": "sha256:2062dc9d0b1beae57b14734027b8a9fea9a1f4f10e171b56dd38536720ebcb65",
+  "selection_sha256": "sha256:77d56cd189840941de742658d0c37834f1cb99dacc8ac5246808acd61258fabe",
   "staged_output_dirs": {
     "directory-discovery-copy-build": ["generated"],
     "filesystem-copy-package-template": ["generated"],
@@ -24,6 +24,7 @@
     "buffer-validation-does-not-use-replaced-decoder": ["receipt.json"],
     "buffer-validation-esm-unicode-window": ["inspection.json", "published.txt"],
     "buffer-validation-file-manifest": ["invalid.bin", "manifest.json"],
+    "buffer-validation-framed-records": ["classifications.json"],
     "buffer-validation-rejects-decoy-window": ["validation.txt"],
     "byob-cancel-awaits-package-cleanup": ["cancel.json", "cleanup.txt"],
     "byob-esm-typed-minimum-and-core-reexports": ["typed.json"],

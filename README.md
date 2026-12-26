@@ -4813,7 +4813,7 @@ This check compares build metadata and does not attest the build itself.
 
 #### Count the projects in a comparison
 
-The [project directory](fixtures/compatibility/projects) contains **179
+The [project directory](fixtures/compatibility/projects) contains **180
 projects in 30 manifests**. The default `corpus.json` selects 42 of them.
 Check the denominator before comparing rates across runs. The same loader
 that prepares a campaign can validate every manifest and check for duplicate
@@ -4833,9 +4833,9 @@ PY
 
 | What the report counts | Field | Full collection with `--policy all` |
 |---|---|---:|
-| Projects loaded from the manifests | `corpus_case_count` | 179 |
-| Projects selected after applying any `--case` filters | `selected_case_count` | 179 |
-| Rows in the transcript, including unstarted work | `transcript.rows` | 537 |
+| Projects loaded from the manifests | `corpus_case_count` | 180 |
+| Projects selected after applying any `--case` filters | `selected_case_count` | 180 |
+| Rows in the transcript, including unstarted work | `transcript.rows` | 540 |
 
 Use `policy_summaries.balanced` for the default profile and the top-level
 `passing_cases` for projects that pass under every requested policy. Each
@@ -5939,8 +5939,8 @@ On Unix, `--output-scope FILE SHA256` takes the place of individual
 `--grant-output`, `--grant-output-root` and `--stage-output-dir` arguments.
 The [project collection scope](fixtures/compatibility/project-output-scope.json)
 keeps permissions outside the projects. It stages six empty directories
-and requests 215 filenames and five directory grants across 136 of the
-179 cases. Review the paths before using the pin below. For example,
+and requests 216 filenames and five directory grants across 137 of the
+180 cases. Review the paths before using the pin below. For example,
 `directory-discovery-copy-build` gets two named outputs in `generated/`.
 `filesystem-copy-package-template` gets the whole staged directory to
 create a nested tree. All grants are relative to the named case's private
@@ -5973,7 +5973,7 @@ python3 scripts/project_compat_runner.py "${common[@]}" \
 python3 scripts/project_compat_runner.py "${common[@]}" \
   --artifacts-dir "$trial/scoped" --baseline-report "$trial/control/report.json" \
   --output-scope fixtures/compatibility/project-output-scope.json \
-  sha256:1d601b56db4a64c2d3b0cdc13e10d9e2f0a43d3e3e4f069032623c3790732119 \
+  sha256:26826aca8ad0a330ed3c8c121b2d2c078e1feacf97517313db82ea55fa7ed39c \
   > "$trial/scoped.json" || test "$?" -eq 1
 jq '{verdict, selected_case_count, rows: .transcript.rows,
      profiles: (.policy_summaries | map_values({
@@ -10840,6 +10840,24 @@ one pass.
   The engine implements a subset of the Node and Bun builtin APIs.
   `cluster.isPrimary` and `worker_threads.isMainThread` are true.
   `cluster.fork()` and `new Worker(...)` cannot spawn processes or threads.
+
+  `node:buffer` checks the exact byte range of a Buffer or typed array.
+  Use `isUtf8` or `isAscii` before decoding a record. If a multibyte
+  character ends outside the view, `isUtf8` returns `false` even when
+  the backing buffer contains the missing bytes.
+
+  ```js
+  const { Buffer, isAscii, isUtf8 } = require('node:buffer');
+  const frame = Buffer.from([0x21, 0xc3, 0xa9, 0x21]);
+  const payload = frame.subarray(1, 3);
+  console.log(isUtf8(payload), isAscii(payload), isUtf8(payload.subarray(0, 1)));
+  ```
+
+  This prints `true false false`. The two payload bytes encode `é`.
+  The first byte alone is incomplete. An empty view passes both checks.
+  The [framed records example](fixtures/compatibility/projects/buffer-validation.corpus.json)
+  classifies six records from a file and writes the results to
+  `classifications.json`.
 
   `fs.readvSync`, `fs.writevSync`, their callback forms and `FileHandle.readv`
   and `FileHandle.writev` accept arrays of Buffers, typed arrays and DataViews.
