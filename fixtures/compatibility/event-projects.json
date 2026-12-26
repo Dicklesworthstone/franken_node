@@ -1,0 +1,28 @@
+{
+  "schema_version": "franken-node/project-compat-corpus/v1",
+  "description": "Event iterators across captured modules. No file output or additional grants.",
+  "cases": [
+    {
+      "id": "events-refill",
+      "category": "builtin-integration",
+      "description": "A CommonJS producer stays 131 events ahead until it closes. The consumer checks every argument and drains the tail after close.",
+      "entry": "main.cjs",
+      "files": {
+        "publish.cjs": "module.exports = function publish(emitter, first, n) {\n  for (let i = first; i < first + n; i++) emitter.emit('chunk', i, {byte: i % 256});\n};\n",
+        "main.cjs": "const {on, EventEmitter} = require('node:events');\nconst publish = require('./publish.cjs');\nconst source = new EventEmitter();\nconst chunks = on(source, 'chunk', {close: ['end']});\n(async () => {\n  publish(source, 0, 131);\n  let total = 0;\n  for (let i = 0; i < 390; i++) {\n    const {value, done} = await chunks.next();\n    if (done || value.length !== 2 || value[0] !== i || value[1].byte !== i % 256) {\n      throw Error('out of order at ' + i);\n    }\n    total += value[1].byte;\n    if (i < 259) publish(source, 131 + i, 1);\n    if (i === 258) source.emit('end');\n  }\n  console.log(total, (await chunks.next()).done, source.listenerCount('chunk'), source.listenerCount('error'));\n})().catch(err => console.log('FAIL', err.message));\n"
+      },
+      "expected": {"exit_code": 0, "stdout": "41551 true 0 0\n", "stderr": ""}
+    },
+    {
+      "id": "events-handoff-error",
+      "category": "builtin-integration",
+      "description": "An ES module fills two waiting reads, queues a burst, then reports an error. The consumer must see each payload and the original error exactly once.",
+      "entry": "main.mjs",
+      "files": {
+        "source.mjs": "import {EventEmitter} from 'events';\nexport const source = new EventEmitter();\nexport const reason = new Error('incomplete');\nexport function send() {\n  for (let i = 0; i < 260; i++) source.emit('record', i);\n  source.emit('error', reason);\n  source.emit('record', 260);\n}\n",
+        "main.mjs": "import {on} from 'node:events';\nimport {source, send, reason} from './source.mjs';\nconst records = on(source, 'record');\n(async () => {\n  const pending = [records.next(), records.next()];\n  send();\n  let total = 0;\n  for (let i = 0; i < 260; i++) {\n    const item = await (i < 2 ? pending[i] : records.next());\n    if (item.done || item.value[0] !== i) throw Error('sequence');\n    total += item.value[0];\n  }\n  let same = false;\n  try { await records.next(); } catch (error) { same = error === reason; }\n  console.log(total, same, (await records.next()).done, source.eventNames().length);\n})().catch(err => console.log('FAIL', err.message));\n"
+      },
+      "expected": {"exit_code": 0, "stdout": "33670 true true 0\n", "stderr": ""}
+    }
+  ]
+}

@@ -4849,6 +4849,28 @@ native binary, run the corpus tests on a POSIX host with Node on `PATH`.
 python3 -m unittest discover -s tests -p test_project_compat_corpus.py
 ```
 
+#### Check event delivery across modules
+
+The [event projects](fixtures/compatibility/event-projects.json) exercise
+`events.on()` without output grants. The CommonJS producer keeps 131 events
+in flight, then closes while the consumer still has work to do. The ES
+module starts with two waiting reads and emits 260 records followed by
+an error. The consumer checks the order, the identity of the error and
+listener cleanup.
+
+Run both projects against the native binary, Node and Bun under all three
+policies. Each of the six rows includes the module graph, worker audit,
+signed decision and replay result.
+
+```bash
+trial="$(mktemp -d)"
+python3 scripts/project_compat_runner.py \
+  --corpus fixtures/compatibility/event-projects.json \
+  --bin target/release/franken-node --node node --bun bun --policy all \
+  --verify-native-graph --verify-native-ledger --verify-native-replay \
+  --compare-filesystem --artifacts-dir "$trial/events"
+```
+
 #### Repeat an exact project selection
 
 Two invocations can each run ten cases from the same corpus and have
@@ -10729,8 +10751,8 @@ one pass.
   `path/posix`, `path/win32`, `util`, `util/types`, `assert`, `assert/strict`,
   `string_decoder`, `stream`, `stream/promises`, `module`, `crypto`, `zlib`,
   `worker_threads` and `cluster` providers, including `node:` aliases.
-  ESM default exports share
-  the CommonJS objects, and named exports come from the same native providers.
+  ESM default exports share the CommonJS objects, and named exports come from
+  the same native providers.
   Each route retains its policy and information-flow checks, including cached
   loads. Frozen execution and replay resolve builtins against the captured graph.
   The engine implements a subset of the Node and Bun builtin APIs.
@@ -10741,6 +10763,14 @@ one pass.
   one queue. If a listener receives `1` and synchronously reads `2`, the next
   event carries `3`. A read from an empty queue returns `undefined`. A queued
   `undefined` arrives inside a `{ message: undefined }` result.
+
+  `events.on(source, 'chunk', { close: ['end'] })` returns an async iterator.
+  Each read yields one event's arguments in emission order. A waiting reader
+  receives the next event directly. If the producer runs ahead, the iterator
+  holds the first event separately and groups the rest in blocks of 128.
+  A close drains accepted events before the iterator reports completion.
+  For a producer with `pause()` and `resume()`, set `highWaterMark` and
+  `lowWaterMark` to control how far it runs ahead. These limits count events.
 
   TypeScript enums and prefix assertions such as `<number>value` in frozen
   `.ts`, `.mts` and `.cts` modules use the engine's existing normalizer.

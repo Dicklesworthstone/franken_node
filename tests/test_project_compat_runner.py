@@ -1418,6 +1418,27 @@ else:
             self.assertEqual(list((replay / "workspace").iterdir()), [])
 
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
+    def test_native_replay_preserves_buffered_events_across_modules(self):
+        projects = runner.load_corpus(ROOT / "fixtures/compatibility/event-projects.json")
+        report = runner.run_corpus(
+            projects, runner.executable(NATIVE_BIN), self.node, self.root / "buffered",
+            bun=runner.executable("bun") if shutil.which("bun") else None,
+            verify_native_graph=True, verify_native_replay=True, verify_native_ledger=True,
+            compare_filesystem=True,
+        )
+        self.assertEqual(report["verdict"], "PASS", report["results"])
+        routes = {"events-refill": 2, "events-handoff-error": 3}
+        self.assertCountEqual([row["id"] for row in report["results"]], routes.keys())
+        for row in report["results"]:
+            with self.subTest(project=row["id"]):
+                leg = row["candidate"]
+                for check in ("native_module_graph", "worker_audit", "native_ledger", "native_replay"):
+                    self.assertEqual(leg[check]["status"], "matched", check)
+                self.assertEqual(leg["native_module_graph"]["routes"], routes[row["id"]])
+                self.assertEqual(leg["native_replay"]["verification_scope"], "guest_execution_and_policy")
+                self.assertEqual(leg["native_replay"]["event_count"], 1)
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
     def test_native_replay_opt_in_denial_and_incomplete_verification(self):
         binary = runner.executable(NATIVE_BIN)
         control = self.root / "control"
