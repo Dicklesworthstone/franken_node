@@ -7,6 +7,8 @@
 # For offline runs, supply a trusted, unpacked node_modules tree containing the
 # exact versions below. The probe checks the direct pins and records a digest
 # over all regular files, including transitive dependencies.
+# Add --expect-modules-sha256 HASH --builtin-usage FILE for an unscored,
+# signed Node call profile after comparison. Run trusted inputs in isolation.
 #
 set -euo pipefail
 
@@ -40,6 +42,8 @@ parser.add_argument("--expect-modules-sha256", action=runner.StoreOnce,
 parser.add_argument("--jobs", type=int, action=runner.StoreOnce, default=1, choices=range(1, runner.MAX_CASE_JOBS + 1),
                     help="overlap independent cases, keeping runtime order within each case (default 1)")
 parser.add_argument("--out-jsonl", type=Path, action=runner.StoreOnce, help="new file for the nine observations")
+parser.add_argument("--builtin-usage", type=Path, action=runner.StoreOnce,
+                    help="new signed JSON file for direct calls in the pinned offline packages")
 args = parser.parse_args(sys.argv[2:])
 if hasattr(args, "duplicate_option"):
     parser.error(f"supply {args.duplicate_option} only once")
@@ -49,13 +53,25 @@ try:
 except ValueError as error:
     parser.error(str(error))
 out_jsonl = args.out_jsonl.absolute() if args.out_jsonl else None
+usage_path = args.builtin_usage.absolute() if args.builtin_usage else None
 offline = args.node_modules_dir.absolute() if args.node_modules_dir else None
 if args.expect_modules_sha256 is not None and not offline:
     parser.error("--expect-modules-sha256 requires --node-modules-dir")
-if out_jsonl and os.path.lexists(out_jsonl):
-    parser.error("output already exists")
-if offline and out_jsonl and out_jsonl.resolve().is_relative_to(offline.resolve()):
-    sys.exit("evidence output must be outside the package tree")
+if usage_path:
+    if not args.expect_modules_sha256:
+        parser.error("--builtin-usage requires --node-modules-dir and --expect-modules-sha256")
+    if out_jsonl and out_jsonl.resolve() == usage_path.resolve():
+        parser.error("choose distinct evidence outputs")
+    from scripts import npm_builtin_usage as usage
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    except ImportError:
+        parser.error("--builtin-usage requires Python cryptography")
+for output in (out_jsonl, usage_path):
+    if output and os.path.lexists(output):
+        parser.error("output already exists")
+    if offline and output and output.resolve().is_relative_to(offline.resolve()):
+        sys.exit("evidence output must be outside the package tree")
 revision = None
 if args.expect_source:
     if not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in args.expect_source):
@@ -123,7 +139,7 @@ def hash_file(source, sink=None):
     return b"sha256:" + digest.hexdigest().encode("ascii")
 
 
-def modules_digest(directory, *, copy_to=None):
+def tree_digest(directory, *, copy_to=None):
     if directory.is_symlink() or not directory.is_dir():
         sys.exit("expected a regular node_modules directory")
     # Installers create relative executable links in .bin. Only admit links
@@ -162,6 +178,11 @@ def modules_digest(directory, *, copy_to=None):
             else:
                 sys.exit("package tree contains a non-regular file")
     visit(directory, "")
+    return "sha256:" + h.hexdigest()
+
+
+def modules_digest(directory, *, copy_to=None):
+    digest = tree_digest(directory, copy_to=copy_to)
     for name, version, _ in PROBES:
         manifest = directory / name / "package.json"
         try:
@@ -170,7 +191,7 @@ def modules_digest(directory, *, copy_to=None):
             sys.exit(f"cannot read {name}@{version} manifest: {error}")
         if not isinstance(pkg, dict) or (pkg.get("name"), pkg.get("version")) != (name, version):
             sys.exit(f"expected {name}@{version} in the package tree")
-    return "sha256:" + h.hexdigest()
+    return digest
 
 
 def observe(command, directory, limits, env):
@@ -186,7 +207,24 @@ def complete(leg):
             and leg["output_complete"] and leg["stdin_delivery_complete"])
 
 
-def compare(name, version, files, modules, directory, limits):
+def stage_files(project, files, label):
+    for path, data in files.items():
+        with (project / path).open("xb") as target:
+            target.write(data)
+    with tree_io:
+        if modules_digest(modules, copy_to=project / "node_modules") != modules_hash:
+            sys.exit(f"package tree changed staging {label}")
+
+
+def check_files(project, files, label):
+    with tree_io:
+        if (modules_digest(project / "node_modules") != modules_hash
+                or any((project / path).is_symlink() or (project / path).read_bytes() != data
+                       for path, data in files.items())):
+            sys.exit(f"inputs changed during {label}")
+
+
+def compare(name, version, files, directory, limits):
     entry = "." if name == "dir_entry" else f"probe_{name}.js"
     case = {"entry": entry, "node_modules_sha256": modules_hash}
     rec = {
@@ -213,12 +251,7 @@ def compare(name, version, files, modules, directory, limits):
             if setup["outcome"] != "completed":
                 sys.exit(f"native setup failed for {name}: {setup['outcome']}")
             key = runner.project_public_key(project)
-        for path, data in files.items():
-            with (project / path).open("xb") as target:
-                target.write(data)
-        with tree_io:
-            if modules_digest(modules, copy_to=project / "node_modules") != modules_hash:
-                sys.exit(f"package tree changed staging {name} for {label}")
+        stage_files(project, files, f"{name} for {label}")
         if native:
             command = [str(franken_bin), "run", "--policy", "balanced", "--runtime", "franken-engine",
                        "--console-only", entry]
@@ -227,11 +260,7 @@ def compare(name, version, files, modules, directory, limits):
         started = time.time_ns()
         leg, stdout, stderr = observe(command, lane, {**limits, "wall_time_ms": 20000 if native else 15000}, env)
         window = (started, time.time_ns())
-        with tree_io:
-            if (modules_digest(project / "node_modules") != modules_hash
-                    or any((project / path).is_symlink() or (project / path).read_bytes() != data
-                           for path, data in files.items())):
-                sys.exit(f"inputs changed during {name} for {label}")
+        check_files(project, files, f"{name} for {label}")
         if native:
             receipt = leg["native_receipt"] = runner.observe_native_receipt(
                 project, entry, "balanced", leg["exit_code"], (), (), window)
@@ -256,18 +285,39 @@ def compare(name, version, files, modules, directory, limits):
     # The joint verdict also accounts for stderr, reference drift and the
     # actual product decision, even if a failed launch printed valid output.
     candidate, actual = results["franken"]
+    valid = {}
     for label in ("node", "bun"):
         ref, expected = results[label]
-        rec[label + "_match"] = (complete(ref) and complete(candidate) and bool(expected.strip())
-                                and actual == expected
-                                and (name != "express" or expected == b'200 {"ok":true,"msg":"pong"}\n'))
+        valid[label] = (complete(ref) and bool(expected.strip())
+                        and (name != "express" or expected == b'200 {"ok":true,"msg":"pong"}\n'))
+        rec[label + "_match"] = valid[label] and complete(candidate) and actual == expected
     node, bun = results["node"][0], results["bun"][0]
     rec["reference_disagreements"] = runner.reference_disagreements(node, bun)
     rec["match"] = (rec["node_match"] and rec["bun_match"] and not rec["reference_disagreements"]
                     and node["stderr_sha256"] == candidate["stderr_sha256"]
                     and receipt["status"] == ledger["status"] == "matched" and not receipt.get("execution_failed"))
     rec["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return rec
+    return {"record": rec, "node": node, "valid_references": all(valid.values())}
+
+
+def profile(index):
+    name, _, files = cases[index]
+    with tempfile.TemporaryDirectory(dir=root, prefix="profile-") as folder:
+        lane = Path(folder)
+        project = lane / "project"
+        project.mkdir()
+        runner.check_staging_ancestors(project)
+        (lane / "state").mkdir()
+        (lane / "home").mkdir()
+        stage_files(project, files, name)
+        env = {**runner.candidate_environment(lane), "HOME": str(lane / "home"),
+               "FRANKEN_NPM_APIS": ",".join(usage.APIS)}
+        case = {"entry": f"probe_{name}.js", "node_modules_sha256": modules_hash}
+        command = runner.reference_command(references["reference"], case)
+        command[1:1] = ["--require", str(usage.PRELOAD)]
+        leg, _, _ = observe(command, lane, {**limits, "wall_time_ms": 15000}, env)
+        check_files(project, files, name)
+        return usage.profile_result(completed[index]["node"], leg, lane / "calls.json")
 
 
 try:
@@ -330,26 +380,63 @@ with cancellation_signals() as cancellation, tempfile.TemporaryDirectory(prefix=
             sys.exit(f"package installation failed: {install['outcome']}")
         modules_hash = modules_digest(modules)
 
-    cases = [("dir_entry", "local", None), *PROBES]
+    cases = [("dir_entry", "local", base)]
+    for name, ver, code in PROBES:
+        cases.append((name, ver, {**base, f"probe_{name}.js": (code + "\n").encode()}))
+
+    if usage_path:
+        signing_key = Ed25519PrivateKey.generate()
+        preload_hash = runner.digest(usage.PRELOAD.read_bytes())
+        selection = usage.sign({
+            "schema_version": "franken-node/npm-selection/v1",
+            "selected_at": datetime.now(timezone.utc).isoformat(),
+            "cohort": "offline-npm-probe", "ranking": None, "excluded": ["dir_entry"],
+            "packages": {name: {"version": ver, "tree_sha256": tree_digest(modules / name),
+                                "source_sha256": runner.digest(files[f"probe_{name}.js"])}
+                         for name, ver, files in cases[1:]},
+            "directory_sha256": runner.digest(base["dir_entry.js"]),
+            "manifest_sha256": runner.digest(base["package.json"]), "modules_sha256": modules_hash,
+            "policy": "balanced", "source": revision, "jobs": args.jobs,
+            "runtimes": {role: {"sha256": ident["sha256"], "version": versions[role]["stdout"].strip()}
+                         for role, ident in identities.items()},
+            "apis": usage.APIS, "preload_sha256": preload_hash,
+        }, signing_key)
+        print(f"Usage signing key {selection['public_key']}", flush=True)
+        print(f"Selection {runner.digest(runner.encoded(selection))}", flush=True)
 
     def run(index):
-        name, ver, code = cases[index]
-        files = base.copy()
-        if code is not None:
-            files[f"probe_{name}.js"] = (code + "\n").encode()
+        name, ver, files = cases[index]
         with tempfile.TemporaryDirectory(dir=root, prefix=name + "-") as folder:
-            return compare(name, ver, files, modules, Path(folder), limits)
+            return compare(name, ver, files, Path(folder), limits)
 
     completed = dict(runner.case_completions(len(cases), args.jobs, cancellation, run))
     if cancellation.signum is not None or len(completed) != len(cases):
         sys.exit("npm comparison cancelled")
-    records = [completed[i] for i in range(len(cases))]
+    records = [completed[i]["record"] for i in range(len(cases))]
+    if usage_path:
+        # No instrumentation in the three scored legs, even under --jobs.
+        profiles = dict(runner.case_completions(len(PROBES), args.jobs, cancellation, lambda i: profile(i + 1)))
+        if cancellation.signum is not None or len(profiles) != len(PROBES):
+            sys.exit("npm usage collection cancelled")
+        if not runner.matches_sha256(runner.digest(usage.PRELOAD.read_bytes()), preload_hash):
+            sys.exit("npm observer changed during comparison")
+        packages = [usage.package_result(completed[i + 1], profiles[i]) for i in range(len(PROBES))]
+        summary = usage.aggregate(packages, sorted(selection["payload"]["packages"]))
+        signed = usage.sign({"schema_version": "franken-node/npm-usage/v1", "selection": selection,
+                             "directory": usage.package_result(completed[0], None),
+                             "packages": packages, "summary": summary}, signing_key)
+        usage.verify(signed, selection["public_key"])
     if modules_digest(modules) != modules_hash or (offline and modules_digest(offline) != modules_hash):
         sys.exit("package tree changed during comparison")
     if runner.runtime_identities(franken_bin, references) != identities:
         sys.exit("runtime changed during comparison")
+    if cancellation.signum is not None:
+        sys.exit("npm comparison cancelled")
     for rec in records:
         status = "PASS" if rec["match"] else "FAIL"
+        if usage_path:
+            print(f"[{status}] {rec['probe']}@{rec['version']} ledger={rec['native_ledger']['status']}")
+            continue
         print(
             f"[{status}] {rec['probe']:9s}@{rec['version']:7s} | node={rec['node_stdout']!r} | "
             f"bun={rec['bun_stdout']!r} | franken({rec['franken_exit']})={rec['franken_stdout']!r} | "
@@ -364,6 +451,12 @@ with cancellation_signals() as cancellation, tempfile.TemporaryDirectory(prefix=
         f"and Bun {records[0]['bun_version']}"
     )
 
+if usage_path:
+    usage_path.parent.mkdir(parents=True, exist_ok=True)
+    with usage_path.open("xb") as fh:
+        fh.write(runner.encoded(signed))
+    print(f"Observed {summary['api_weights']['total']} calls at {summary['distinct_sites']} sites. "
+          f"Missing profiles {len(summary['missing_profiles'])}. Frequency coverage unproven.")
 if out_jsonl is not None:
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
     with out_jsonl.open("x", encoding="utf-8") as fh:
@@ -371,5 +464,5 @@ if out_jsonl is not None:
             fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
     print(f"Wrote {len(records)} records to {out_jsonl}")
 
-sys.exit(0 if (dir_match and pkg_passed == len(PROBES)) else 1)
+sys.exit(0 if (dir_match and pkg_passed == len(PROBES) and (not usage_path or not summary["missing_profiles"])) else 1)
 PY

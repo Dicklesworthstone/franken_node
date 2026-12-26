@@ -17,6 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts import install_locked_packages as installer
+from scripts import npm_builtin_usage as usage
 from scripts import project_compat_runner as runner
 from scripts import project_scanner as scanner
 
@@ -1506,6 +1507,127 @@ def pinned_npm_probe(tmp_path, native_scanner_binary):
     return Path(modules).resolve(strict=True), compare
 
 
+def test_builtin_observer_counts_package_sites_without_arguments_or_harness_calls(tmp_path):
+    results = []
+    for label in ("one", "two"):
+        root = tmp_path / label / "project"
+        package = root / "node_modules/private-package"
+        package.mkdir(parents=True)
+        (root / "main.js").write_text("""
+require("node:path").basename("entrypoint");
+require("private-package");
+""")
+        # Two calls on the same line are distinct sites. The third is
+        # dynamic multiplicity at the first site. Include a constructor,
+        # an aliased global and a throwing call.
+        (package / "index.js").write_text("""
+const {basename} = require("node:path");
+for (let n = 0; n < 2; n++) basename("private-value"); basename("separate");
+const {URL} = require("node:url");
+class Relative extends URL {}
+const url = new Relative("/private", "https://example.invalid");
+if (!(url instanceof Relative)) throw Error("wrong newTarget");
+clearTimeout(setTimeout(() => { throw Error("unexpected timer"); }, 1000));
+try { require("node:assert").strictEqual(1, 2); } catch (e) { console.log(e.code); }
+""")
+        result = subprocess.run(
+            [str(runner.executable("node")), "--no-global-search-paths", "--require", str(usage.PRELOAD), "main.js"],
+            cwd=root, env={"PATH": os.environ["PATH"], "FRANKEN_NPM_APIS": ",".join(usage.APIS)},
+            capture_output=True, timeout=15, check=True,
+        )
+        assert result.stdout == b"ERR_ASSERTION\n" and not result.stderr
+        raw = (root.parent / "calls.json").read_bytes()
+        for value in (b"private", b"example.invalid", b"entrypoint", b"index.js", os.fsencode(root)):
+            assert value not in raw
+        rows = usage.validate_sites(json.loads(raw))
+        assert sorted((api, count) for api, site, count in rows) == [
+            ("assert.strictEqual", 1), ("path.basename", 1), ("path.basename", 2),
+            ("timers.clearTimeout", 1), ("timers.setTimeout", 1), ("url.URL", 1)]
+        results.append(rows)
+    assert results[0] == results[1]
+
+
+def test_usage_rejects_bad_sites_truncation_and_observer_drift(tmp_path):
+    site = ["path.basename", "0" * 64, 1]
+    for invalid in ([[*site[:2], n]] for n in (False, 0, -1, 2**53, 1.5)):
+        with pytest.raises(ValueError):
+            usage.validate_sites(invalid)
+    for invalid in ([site, site], [["undeclared", *site[1:]]], [[site[0], "/guest", 1]], [site + ["input"]]):
+        with pytest.raises(ValueError):
+            usage.validate_sites(invalid)
+    normal = {"outcome": "completed", "exit_code": 0, "elapsed_ms": 1.2, "output_complete": True,
+              "stdin_delivery_complete": True, "stdout_sha256": runner.digest(b"a"), "stdout_bytes": 1,
+              "stderr_sha256": runner.digest(b""), "stderr_bytes": 0}
+    path = tmp_path / "calls.json"
+    assert usage.profile_result(normal, normal, path)["status"] == "invalid_counts"
+    path.write_text(json.dumps([site]))
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    assert usage.profile_result(normal, normal, link)["sites"] is None
+    for change, reason in (({"stdout_sha256": runner.digest(b"b")}, "stdout"), ({"stderr_bytes": 1}, "stderr"),
+                           ({"exit_code": 1}, "termination"), ({"output_complete": False}, "completeness"),
+                           ({"stdin_delivery_complete": False}, "completeness")):
+        rejected = usage.profile_result(normal, {**normal, **change}, path)
+        assert rejected["sites"] is None and rejected["disagreements"] == [reason]
+
+
+def test_usage_shared_sites_and_zero_weight_never_prove_coverage():
+    def row(name, verdict, calls):
+        return {"package": name, "workload": verdict, "profile": {"status": "observed", "sites": calls}}
+
+    a = row("one", "matched", [["util.inherits", "1" * 64, 3]])
+    b = row("two", "mismatched", [["util.inherits", "1" * 64, 7], ["util.inherits", "2" * 64, 1]])
+    zero = row("zero", "matched", [])
+    missing = {"package": "lost", "profile": {"status": "incomplete", "sites": None}}
+    names = ["one", "two", "zero", "lost", "absent"]
+    result = usage.aggregate([a, b, zero, missing], names)
+    assert result == usage.aggregate([missing, zero, b, a], list(reversed(names)))
+    assert result["missing_profiles"] == ["absent", "lost"]
+    assert result["by_api_and_workload"]["util.inherits"] == {
+        "sites": 2, "calls": 11, "matched": 3, "mismatched": 8, "inconclusive": 0}
+    assert result["api_weights"] == {"total": 11, "covered": 0, "conformant": 0, "diverged": 0, "unknown": 11}
+    empty = usage.aggregate([zero], ["zero"])
+    assert not empty["frequency_claim_passed"] and not empty["denominator_bounded"]
+    assert empty["api_weights"]["total"] == 0 and not empty["missing_profiles"]
+    with pytest.raises(ValueError, match="duplicate"):
+        usage.aggregate([a, a], names)
+
+
+def test_usage_verifies_the_selection_even_in_a_resigned_report():
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    selection = usage.sign({"schema_version": "franken-node/npm-selection/v1",
+                            "packages": {"example": {"version": "1.0.0"}}}, key)
+    report = {"schema_version": "franken-node/npm-usage/v1", "selection": selection,
+              "packages": [], "summary": usage.aggregate([], ["example"])}
+    public_key = selection["public_key"]
+    assert usage.verify(usage.sign(report, key), public_key)["missing_profiles"] == ["example"]
+    report["summary"]["frequency_claim_passed"] = True
+    with pytest.raises(ValueError, match="inconsistent"):
+        usage.verify(usage.sign(report, key), public_key)
+    selection["payload"]["packages"]["example"]["version"] = "2.0.0"
+    with pytest.raises(InvalidSignature):
+        usage.verify(usage.sign(report, key), public_key)
+
+
+def test_usage_requires_a_frozen_tree_before_runtime_launch(tmp_path):
+    dest = tmp_path / "profile.json"
+    probe = str(ROOT / "scripts/probe_npm_ecosystem.sh")
+    for flags, error in [
+        ([], "requires --node-modules-dir"),
+        (["--node-modules-dir", str(tmp_path)], "requires --node-modules-dir"),
+        (["--node-modules-dir", str(tmp_path), "--expect-modules-sha256", "0"], "outside the package tree"),
+        (["--node-modules-dir", str(tmp_path), "--expect-modules-sha256", "0", "--out-jsonl", str(dest)],
+         "choose distinct evidence outputs"),
+    ]:
+        run = subprocess.run([probe, "--builtin-usage", str(dest), *flags], env={"PATH": os.environ["PATH"]},
+                             capture_output=True, timeout=15, check=False)
+        assert run.returncode != 0 and error.encode() in run.stderr
+        assert not dest.exists()
+
+
 def test_live_package_comparison_checks_bun_and_each_native_decision(tmp_path, pinned_npm_probe):
     modules, compare = pinned_npm_probe
     dest = tmp_path / "packages.jsonl"
@@ -1531,6 +1653,80 @@ def test_live_package_comparison_checks_bun_and_each_native_decision(tmp_path, p
             assert row["native_receipt"]["status"] == row["native_ledger"]["status"] == "matched"
     assert rows[0]["bun_stdout"] == "dir-entry:60000"
     assert rows[-1]["bun_stdout_sha256"] == hashlib.sha256(b'200 {"ok":true,"msg":"pong"}\n').hexdigest()
+
+    # Keep the scored-only run above as a control. Select the same tree,
+    # overlap cases and collect the profile after the last comparison.
+    dest = tmp_path / "profiled.jsonl"
+    profile = tmp_path / "usage.json"
+    observed = compare(modules, dest, "--jobs", "4", "--expect-modules-sha256", rows[0]["modules_sha256"],
+                       "--builtin-usage", str(profile))
+    assert observed.returncode == result.returncode, observed.stderr
+    rerun = [json.loads(line) for line in dest.read_bytes().splitlines()]
+    for before, after in zip(rows, rerun, strict=True):
+        for field in ("probe", "version", "match", "node_match", "bun_match", "reference_disagreements",
+                      "source_sha256", "node_stdout_sha256", "bun_stdout_sha256", "franken_stdout_sha256"):
+            assert before[field] == after[field]
+    raw = profile.read_bytes()
+    for private in (b"dir-entry:60000", b"hello-world", b"pong", os.fsencode(tmp_path), b"stderr_sha256"):
+        assert private not in raw
+    receipt = json.loads(raw)
+    key = observed.stdout.splitlines()[0].removeprefix("Usage signing key ")
+    summary = usage.verify(receipt, key)
+    report = receipt["payload"]
+    pin = observed.stdout.splitlines()[1].removeprefix("Selection ")
+    assert runner.matches_sha256(runner.digest(runner.encoded(report["selection"])), pin)
+    assert report["selection"]["payload"]["excluded"] == ["dir_entry"]
+    assert [r["package"] for r in report["packages"]] == [row["probe"] for row in rows[1:]]
+    assert not summary["missing_profiles"] and not summary["frequency_claim_passed"]
+    assert summary["by_api_and_workload"]["http.createServer"]["calls"] == 1
+    assert summary["by_api_and_workload"]["crypto.randomUUID"]["calls"] == 1
+    assert summary["api_weights"]["unknown"] == summary["api_weights"]["total"] > 0
+    from cryptography.exceptions import InvalidSignature
+    with pytest.raises(ValueError):
+        usage.verify(receipt, "0" * 64)
+    report["packages"][-1]["profile"]["sites"][0][2] += 1
+    with pytest.raises(InvalidSignature):
+        usage.verify(receipt, key)
+
+
+def test_live_package_inherits_keeps_the_existing_prototype_and_replays(
+        tmp_path, native_scanner_binary, pinned_npm_probe):
+    # http-errors builds its client and server constructors with this
+    # transitive dependency. Exercise the published entry and its fallback
+    # together, without charging the result to the Express application.
+    modules, _ = pinned_npm_probe
+    package = modules / "inherits"
+    if not package.is_dir() or json.loads((package / "package.json").read_bytes())["version"] != "2.0.4":
+        pytest.skip("the separate constructor replay needs inherits@2.0.4 in the offline tree")
+    files = {f"node_modules/inherits/{name}": (package / name).read_bytes().decode()
+             for name in ("package.json", "inherits.js", "inherits_browser.js")}
+    files["main.cjs"] = """const inherits = require('inherits');
+const util = require('node:util');
+function Parent() {}
+Parent.prototype.kind = 'status';
+function ClientError(code) { this.code = code; }
+ClientError.prototype.expose = true;
+const before = ClientError.prototype;
+const result = inherits(ClientError, Parent);
+const error = new ClientError(404);
+console.log(inherits === util.inherits, result === undefined, before === ClientError.prototype);
+console.log(error instanceof Parent, error instanceof ClientError, error.code, error.kind, error.expose);
+const desc = Object.getOwnPropertyDescriptor(ClientError, 'super_');
+console.log(desc.value === Parent, desc.configurable, desc.writable, desc.enumerable);
+try { inherits(ClientError, null); } catch (e) { console.log(e.name, e.code); }
+"""
+    case = {"id": "inherits-constructor-contract", "category": "npm-package", "entry": "main.cjs",
+            "files": files, "expected": {"exit_code": 0, "stderr": "",
+            "stdout": "true true true\ntrue true 404 status true\ntrue true true false\nTypeError ERR_INVALID_ARG_TYPE\n"}}
+    report = runner.run_corpus({"schema_version": runner.SCHEMA, "cases": [case]}, native_scanner_binary,
+                               runner.executable("node"), tmp_path / "replay", bun=runner.executable("bun"),
+                               policy="all", verify_native_ledger=True, verify_native_replay=True)
+    assert report["verdict"] == "PASS"
+    row, = report["results"]
+    assert not row["reference_disagreements"]
+    for policy in ("strict", "balanced", "legacy-risky"):
+        candidate = row["profiles"][policy]["candidate"]
+        assert candidate["native_replay"]["status"] == candidate["native_ledger"]["status"] == "matched"
 
 
 def test_live_package_comparison_rejects_input_drift_and_bun_only_difference(tmp_path, pinned_npm_probe):

@@ -6918,6 +6918,57 @@ outside the eight-package denominator. A mismatch still produces all rows
 and exits nonzero. Choose a new output file for every run. Setup failure,
 cancellation or detected input drift stops publication.
 
+#### Find the builtins a package actually calls
+
+Use `--builtin-usage` to separate a hot call site from a method used once
+in many places. This mode requires a reviewed offline tree digest,
+Node with `util.getCallSites` and Python's `cryptography` package. Run
+from the repository root in the same isolated environment. The probe
+prints a public key and selection digest before the first workload.
+Retain both separately from the report.
+
+```bash
+out="$(mktemp -d)"
+status=0
+bash scripts/probe_npm_ecosystem.sh \
+  --bin "$(command -v franken-node)" --jobs 4 \
+  --node-modules-dir "${NODE_MODULES_DIR:?set the trusted node_modules path}" \
+  --expect-modules-sha256 "${MODULES_SHA256:?set the reviewed sha256: digest}" \
+  --builtin-usage "$out/usage.json" > "$out/run.log" || status=$?
+cat "$out/run.log"
+printf 'Probe exit %s\n' "$status"
+key="$(awk '/^Usage signing key / {print $4}' "$out/run.log")"
+python3 -m scripts.npm_builtin_usage "$out/usage.json" --public-key "$key" |
+  jq '.by_api_and_workload | to_entries | sort_by(-.value.calls)[] |
+      {api: .key, sites: .value.sites, calls: .value.calls,
+       in_failed_workloads: .value.mismatched}'
+```
+
+The probe finishes all three scored runs for every case before starting
+fresh Node processes for the eight packages. The [observer](scripts/npm_builtin_usage.cjs)
+wraps [selected CommonJS methods and constructors](scripts/npm_builtin_usage.py)
+in 14 builtin families. It counts calls made directly by installed code,
+including transitive dependencies. Calls from the entry script and Node
+internals are excluded. A site identifies an API, relative file, line
+and column by hash. A shared site counts once across workloads and each
+invocation adds to `calls`. The directory control has no call weight.
+
+The probe discards counts if the observed process fails, produces
+different stdout or stderr, or lacks a complete valid count file.
+Check `missing_profiles` before interpreting a zero. A missing profile
+makes the probe exit nonzero. The usage receipt omits guest output,
+arguments and source paths. An explicitly requested `--out-jsonl` file
+still includes guest output. The verifier checks the Ed25519 signatures
+on the selection and report and recomputes the totals. Each run uses a
+fresh key, so independent trust requires a separate record of that key.
+
+`matched`, `mismatched` and `inconclusive` describe the **whole
+workload**. A failed application may have stopped before its first
+builtin call. The report keeps all measured calls in
+`api_weights.unknown` until there is direct evidence for those
+operations. This eight-package selection has no popularity ranking
+and cannot establish coverage of the top 1,000 npm packages.
+
 ### Run a Test262 slice
 
 The [Test262 runner](scripts/run_test262_slice.py) asks how two real
