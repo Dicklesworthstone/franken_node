@@ -4768,17 +4768,21 @@ reviewed scope](#replay-a-reviewed-set-of-output-permissions).
 
 #### Choose how many projects run at once
 
-`--jobs N` accepts 1 through 8 and defaults to 1. It limits active projects.
-Within each project the references and native policies run in sequence.
+`--jobs N` accepts 1 through 8 and defaults to 1. It limits how many
+independent entries can run at once during local graph review, offline npm
+scanning and application execution. Within an entry, the references and
+native policies run in sequence.
 Keep the default when projects share a port, a database or other external
 state. If a case hits the default 10-second deadline under load,
 [repeat that case in isolation](#separate-a-deadline-from-a-guest-failure)
 before diagnosing a runtime failure. For [runtime benchmarks](#comparing-a-command-with-node-and-bun),
 measure the same workload on each runtime without overlapping project runs.
 
-The runner completes any required batch checks, including prepared
-capsule checks, npm scans and trust refreshes, before launching the first
-guest. `--prepare-only` requires one job. Parallel runs reject the case ID
+When a batch requires graph review, every entry must pass before any
+offline scans begin. All scans must finish and the staged inputs must
+pass inspection before any requested network refresh. Refreshes run one
+at a time. No application starts until the whole batch passes its checks.
+`--prepare-only` requires one job. Parallel runs reject the case ID
 `node_modules` because a directory with that name could affect another
 project's module lookup.
 
@@ -5139,9 +5143,9 @@ separately. It covers the exact bytes of `preparation.json`. Never take a
 replacement pin from the directory you are checking.
 
 After review, use the saved pin to compare the frozen project. For two
-independent entries, `--jobs 2` lets them run concurrently once both pass
-review. Only run trusted code. Reference runtimes can access files and
-the network.
+independent entries, `--jobs 2` checks both capsules concurrently. Both
+must match before either application runs. Only run trusted code.
+Reference runtimes can access files and the network.
 
 ```bash
 pin="$(jq -er 'select(.verdict == "PREPARED") | .preparation_sha256' \
@@ -5190,9 +5194,12 @@ Add `--scan-installed` to run `init --scan` offline in each fresh native
 project. This works with either cache source, a verified installation or a
 replay containing the full captured npm tree. Before running any application,
 the runner checks the scan's project, profile and item counts for every
-selected entry and policy, then rechecks the staged inputs. A failure
-identifies the `blocked_case` and `blocked_policy` in the report. The other
-entries stay unrun. Successful execution requires a native receipt. Inspect
+selected entry and policy, then rechecks the staged inputs. On a scan
+failure, the runner stops scheduling entries and waits for active scans.
+The report retains each observed failure. `blocked_case` identifies the
+first failing entry in corpus order, and its `blocked_policy` identifies
+the failing profile. No application runs in that batch.
+Successful execution requires a native receipt. Inspect
 `setup.trust_scan` in each observation for card, lockfile and warning counts.
 The scan covers manifest and lockfile metadata, including development and
 optional dependencies omitted from the installed tree. A successful scan

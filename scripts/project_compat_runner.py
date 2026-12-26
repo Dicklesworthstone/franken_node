@@ -71,8 +71,9 @@ Select --policy all to compare balanced, strict and legacy-risky against the
 same reference observations. Each policy receives a fresh native project and
 state directory. The matrix reports the balanced result separately and exits
 successfully only when every selected project passes under every policy.
-For independent trusted projects, --jobs N overlaps up to eight cases. The
-default is serial. Cross-case admission checks still precede guest execution.
+For independent trusted projects, --jobs N overlaps up to eight cases during
+graph review, offline scans and execution. The default is serial. Each batch
+check must finish before the next phase. Network refreshes stay serial.
 Each case keeps its reference and policy order. Parallel timings include
 contention and are unsuitable for comparing runtime speed.
 For a separate scoped run, use --grant-output CASE_ID PATH for a file or
@@ -105,9 +106,9 @@ import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -2839,19 +2840,78 @@ def check_candidate_inputs(case: dict, workspace: Path, cancellation: Cancellati
             raise ValueError(f"candidate has changed fixture package link: {name}")
 
 
+def case_completions(count: int, jobs: int, cancellation: Cancellation, work: Callable[[int], dict],
+                     *, admission: bool = False) -> Iterator[tuple[int, dict]]:
+    """Keep at most jobs cases in flight. Drain started work after an admission failure."""
+    jobs = min(jobs, count)
+    if jobs <= 1:
+        for index in range(count):
+            if cancellation.signum is not None:
+                break
+            row = work(index)
+            yield index, row
+            if admission and row["verdict"] != "NOT_RUN":
+                break
+        return
+
+    with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="project") as pool:
+        active = {}
+        next_index = 0
+        blocked = False
+        while True:
+            while (not blocked and next_index < count and len(active) < jobs
+                   and cancellation.signum is None):
+                active[pool.submit(work, next_index)] = next_index
+                next_index += 1
+            if not active:
+                return
+            completed, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in completed:
+                index = active.pop(future)
+                row = future.result()
+                if admission and row["verdict"] != "NOT_RUN":
+                    blocked = True
+                yield index, row
+
+
+def admit_cases(count: int, report: dict, cancellation: Cancellation, work: Callable[[int], dict]) -> bool:
+    """Join a whole local phase before granting access to the next one."""
+    if report["provenance_errors"] or cancellation.signum is not None:
+        return False
+    results = report["results"]
+    # Keep earlier graph evidence even for entries whose scan never started.
+    completed = dict(case_completions(count, report.get("case_jobs", 1), cancellation, work, admission=True))
+    if not results:
+        results.extend(completed[i] for i in sorted(completed))
+    else:
+        for index, row in completed.items():
+            results[index] = row
+    for row in results:
+        if row["verdict"] != "NOT_RUN":
+            # Failure attribution follows selection order, regardless of which
+            # worker finished first. Retain all other observed failures too.
+            report["blocked_case"] = row["id"]
+            return False
+    return len(completed) == count and cancellation.signum is None
+
+
 def enroll_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, report: dict,
                           limits: dict, scope: dict[str, str] | None) -> bool:
     """Complete each phase for every entry and policy before advancing any of them."""
     cancellation = limits["cancellation"]
 
+    def profiles(index: int):
+        case, row = cases[index], report["results"][index]
+        folder = artifacts / case["id"]
+        if report["policy"] == "all":
+            for profile in POLICIES:
+                yield case, row, profile, folder / profile, row["profiles"][profile]
+        else:
+            yield case, row, report["policy"], folder, row
+
     def candidates():
-        for case, row in zip(cases, report["results"], strict=True):
-            folder = artifacts / case["id"]
-            if report["policy"] == "all":
-                for profile in POLICIES:
-                    yield case, row, profile, folder / profile, row["profiles"][profile]
-            else:
-                yield case, row, report["policy"], folder, row
+        for index in range(len(cases)):
+            yield from profiles(index)
 
     if report["policy"] == "all":
         for row in report["results"]:
@@ -2874,16 +2934,35 @@ def enroll_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, repo
                 raise ValueError("npm metadata changed during trust refresh")
         check_candidate_inputs(case, workspace, cancellation)
 
-    try:
-        for case, row, profile, folder, record in candidates():
-            if cancellation.signum is not None:
-                raise ValueError("cancelled before npm enrollment")
-            output_dirs = report.get("staged_output_dirs", {}).get(case["id"], ())
-            initialize_candidate(case, binary, folder, profile, limits, output_dirs, record,
-                                 scan_installed=True, refresh_scope=scope)
-            verify_inputs(case, folder, record)
+    def reject(row: dict, profile: str, record: dict, error: Exception) -> None:
+        verdict = "CANCELLED" if cancellation.signum is not None else "ERROR"
+        record.update(verdict=verdict, detail=str(error))
+        row.update(verdict=verdict, blocked_policy=profile)
 
+    def scan(index: int) -> dict:
+        # A worker owns one case row and its private directories. Never
+        # interleave the policies for that entry or start network work here.
+        for case, row, profile, folder, record in profiles(index):
+            try:
+                if cancellation.signum is not None:
+                    raise ValueError("cancelled before npm enrollment")
+                output_dirs = report.get("staged_output_dirs", {}).get(case["id"], ())
+                initialize_candidate(case, binary, folder, profile, limits, output_dirs, record,
+                                     scan_installed=True, refresh_scope=scope)
+                verify_inputs(case, folder, record)
+            except (OSError, ValueError, locked.Refusal) as error:
+                reject(row, profile, record, error)
+                break
+        return report["results"][index]
+
+    if not admit_cases(len(cases), report, cancellation, scan):
+        return False
+    try:
         if scope is not None:
+            # A slower scan can outlive a previously verified workspace.
+            # Recheck the entire set before disclosing the first package.
+            for case, row, profile, folder, record in candidates():
+                verify_inputs(case, folder, record)
             for case, row, profile, folder, record in candidates():
                 verify_inputs(case, folder, record)
                 candidate = folder / "candidate"
@@ -2901,9 +2980,7 @@ def enroll_npm_candidates(cases: list[dict], binary: Path, artifacts: Path, repo
         for case, row, profile, folder, record in candidates():
             verify_inputs(case, folder, record)
     except (OSError, ValueError, locked.Refusal) as error:
-        verdict = "CANCELLED" if cancellation.signum is not None else "ERROR"
-        record.update(verdict=verdict, detail=str(error))
-        row.update(verdict=verdict, blocked_policy=profile)
+        reject(row, profile, record, error)
         report["blocked_case"] = case["id"]
         return False
     return True
@@ -3406,20 +3483,18 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
     preflight = enroll or "prepared_input" in report or report.get("verify_node_resolution", False)
     if preflight:
         # A failed last entry must stop the first guest, even without network refresh.
-        for case in cases:
-            if limits["cancellation"].signum is not None or report["provenance_errors"]:
-                return
+        def review(index: int) -> dict:
+            case = cases[index]
             case_id = case["id"]
             try:
-                row = review_case(case, binary, references, artifacts / case_id, limits,
-                                  report.get("staged_output_dirs", {}).get(case_id, ()), **review_options(case_id))
+                return review_case(case, binary, references, artifacts / case_id, limits,
+                                   report.get("staged_output_dirs", {}).get(case_id, ()), **review_options(case_id))
             except (OSError, ValueError) as error:
-                row = {"id": case_id, "category": case["category"],
-                       "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
-            results.append(row)
-            if row["verdict"] != "NOT_RUN":
-                report["blocked_case"] = case_id
-                return
+                return {"id": case_id, "category": case["category"],
+                        "verdict": "ERROR", "detail": f"{type(error).__name__}: {error}"}
+
+        if not admit_cases(len(cases), report, limits["cancellation"], review):
+            return
         if enroll and not enroll_npm_candidates(cases, binary, artifacts, report, limits, refresh_scope):
             return
         publish_report(artifacts / "report.json", report)
@@ -3460,35 +3535,12 @@ def run_selected_cases(cases: list[dict], binary: Path, references: dict[str, Pa
     # immediately, even if an earlier guest is still running or times out.
     rows = dict(enumerate(reviews))
 
-    def checkpoint(index: int, result: dict) -> None:
-        rows[index] = result
-        results[:] = [rows[i] for i in sorted(rows)]
-        publish_report(artifacts / "report.json", report)
-
-    jobs = min(report.get("case_jobs", 1), len(cases))
-    cancellation = limits["cancellation"]
-    if jobs <= 1:
-        for index in range(len(cases)):
-            if cancellation.signum is not None:
-                break
-            checkpoint(index, execute_case(index))
-        return
-
-    # Never queue the rest of the corpus. On cancellation the shared latch
-    # stops each live watchdog and the coordinator records every started case.
-    with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="project") as pool:
-        active = {}
-        next_index = 0
-        while True:
-            while (next_index < len(cases) and len(active) < jobs
-                   and cancellation.signum is None):
-                active[pool.submit(execute_case, next_index)] = next_index
-                next_index += 1
-            if not active:
-                break
-            completed, _ = wait(active, return_when=FIRST_COMPLETED)
-            for future in completed:
-                checkpoint(active.pop(future), future.result())
+    completions = case_completions(len(cases), report.get("case_jobs", 1), limits["cancellation"], execute_case)
+    with closing(completions):
+        for index, result in completions:
+            rows[index] = result
+            results[:] = [rows[i] for i in sorted(rows)]
+            publish_report(artifacts / "report.json", report)
 
 
 def preparation_graph_dir(directory: Path, case_id: str, count: int) -> Path:
@@ -4128,7 +4180,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--case", action="append", default=[], dest="selected", metavar="ID",
                         help="select cases in corpus order (repeatable). Prepared replay requires the reviewed set.")
     parser.add_argument("--jobs", action=StoreOnce, type=int, default=1, metavar="N",
-                        help=f"run up to N independent project cases at once (1..{MAX_CASE_JOBS}, default 1)")
+                        help=f"review, scan and run up to N independent cases at once (1..{MAX_CASE_JOBS}, default 1). "
+                             "Network refreshes stay serial.")
     parser.add_argument("--wall-time-ms", action=StoreOnce, type=positive_ms, default=10000)
     parser.add_argument("--max-output-bytes", action=StoreOnce, type=positive_bytes, default=1024 * 1024)
     args = parser.parse_args(argv)

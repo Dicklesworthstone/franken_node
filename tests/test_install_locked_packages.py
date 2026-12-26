@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import threading
 from pathlib import Path
 
 import pytest
@@ -2647,14 +2648,15 @@ def test_native_truncated_offline_scan_stops_every_guest(tmp_path, native_scanne
     assert all(not row["references"] and "candidate" not in row for row in rows)
 
 
-def test_native_direct_npm_comparison_checks_last_lookup_before_first_guest(tmp_path, native_scanner_binary):
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_native_direct_npm_comparison_checks_last_lookup_before_first_guest(tmp_path, native_scanner_binary, jobs):
     project, cache, archives = fixture(tmp_path)
     invoke(project, cache, archives)
     (project / "main.mjs").write_text('import.meta.resolve("data:text/plain,unsupported");\n')
     corpus = runner.capture_project(project, dual_contracts(tmp_path), include_installed=True)
     dest = tmp_path / "result"
     report = runner.run_corpus(corpus, native_scanner_binary, runner.executable("node"), dest,
-                               verify_node_resolution=True, verify_native_replay=True)
+                               jobs=jobs, verify_node_resolution=True, verify_native_replay=True)
     assert report["verdict"] == "FAIL" and report["blocked_case"] == "use-import"
     first, last = report["results"]
     assert first["verdict"] == "NOT_RUN" and first["module_graph_review"]["node_resolution"]["status"] == "matched"
@@ -2666,6 +2668,103 @@ def test_native_direct_npm_comparison_checks_last_lookup_before_first_guest(tmp_
     rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
     assert [row["phase"] for row in rows] == ["not_run", "module_graph_review"]
     assert all(not row["references"] and "candidate" not in row for row in rows)
+
+
+def test_native_parallel_admission_waits_for_all_graphs_and_scans(
+        tmp_path, native_scanner_binary, monkeypatch):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    corpus = runner.capture_project(project, dual_contracts(tmp_path), include_installed=True)
+    review_case, initialize_candidate, run_case = runner.review_case, runner.initialize_candidate, runner.run_case
+    reviewed = {case["id"]: threading.Event() for case in corpus["cases"]}
+    scanned = {case_id: threading.Event() for case_id in reviewed}
+
+    # Force opposite completion orders in two real phases. Holding a worker
+    # until its peer finishes detects serialization without timing a speedup.
+    def review_entry(case, *args, **kwargs):
+        if case["id"] == "use-require":
+            assert reviewed["use-import"].wait(10), "graph reviews did not overlap"
+        row = review_case(case, *args, **kwargs)
+        assert row["module_graph_review"]["node_resolution"]["status"] == "matched"
+        reviewed[case["id"]].set()
+        return row
+
+    def initialize_entry(case, *args, **kwargs):
+        assert all(done.is_set() for done in reviewed.values())
+        if case["id"] == "use-import":
+            assert scanned["use-require"].wait(10), "offline scans did not overlap"
+        initialize_candidate(case, *args, **kwargs)
+        scanned[case["id"]].set()
+
+    def execute_entry(case, *args, **kwargs):
+        assert all(done.is_set() for done in scanned.values())
+        return run_case(case, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "review_case", review_entry)
+    monkeypatch.setattr(runner, "initialize_candidate", initialize_entry)
+    monkeypatch.setattr(runner, "run_case", execute_entry)
+    dest = tmp_path / "comparison"
+    report = runner.run_corpus(corpus, native_scanner_binary, runner.executable("node"), dest,
+                               jobs=2, verify_node_resolution=True, scan_installed=True, verify_native_ledger=True)
+    assert report["verdict"] == "PASS", report["results"]
+    rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
+    assert [row["id"] for row in rows] == ["use-require", "use-import"]
+    assert len({row["candidate"]["native_ledger"]["public_key_sha256"] for row in rows}) == 2
+    for row in rows:
+        assert row["setup"]["trust_scan"]["status"] == "completed"
+        assert row["candidate"]["native_ledger"]["status"] == "matched"
+        assert row["candidate"]["worker_audit"]["status"] == "matched"
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["two-errors", "cancel-both"])
+def test_native_parallel_scan_drains_failures_without_starting_another_entry(
+        tmp_path, native_scanner_binary, monkeypatch, interrupt):
+    project, cache, archives = fixture(tmp_path)
+    invoke(project, cache, archives)
+    waiting = project_request(tmp_path, "main.js", ["main.js", "main.mjs"], case_id="waiting")
+    corpus = runner.capture_project(project, [*dual_contracts(tmp_path), waiting], include_installed=True)
+    cancellation = runner.Cancellation()
+    initialize, completions = runner.initialize_candidate, runner.case_completions
+    both_scanned = threading.Barrier(2, timeout=10)
+    second_failed = threading.Event()
+    dest = tmp_path / "comparison"
+
+    def after_scan(case, binary, folder, policy, *args, **kwargs):
+        assert case["id"] != "waiting" and policy == "balanced"
+        initialize(case, binary, folder, policy, *args, **kwargs)
+        both_scanned.wait()
+        if case["id"] == "use-require":
+            assert second_failed.wait(10)
+        if interrupt:
+            cancellation.request(15)
+        else:
+            with (folder / "candidate/project/node_modules/leaf/index.js").open("ab") as file:
+                file.write(b"\n")
+
+    def observed(*args, **kwargs):
+        for index, row in completions(*args, **kwargs):
+            if row["id"] == "use-import" and row["verdict"] != "NOT_RUN":
+                second_failed.set()
+            yield index, row
+
+    monkeypatch.setattr(runner, "initialize_candidate", after_scan)
+    monkeypatch.setattr(runner, "case_completions", observed)
+    report = runner.run_corpus(corpus, native_scanner_binary, runner.executable("node"), dest, jobs=2,
+                               policy="all", scan_installed=True, cancellation=cancellation, verify_native_ledger=True)
+    assert report["verdict"] == ("CANCELLED" if interrupt else "FAIL")
+    assert report["blocked_case"] == "use-require"
+    assert all(report["native_ledger_counts"][name]["unobserved"] == 3 for name in runner.POLICIES)
+    for row in report["results"][:2]:
+        assert row["blocked_policy"] == "balanced"
+        if not interrupt:
+            assert "changed installed dependencies" in row["profiles"]["balanced"]["detail"]
+    rows = [json.loads(line) for line in (dest / "observations.jsonl").read_bytes().splitlines()]
+    assert [(row["id"], row["policy"]) for row in rows] == [
+        (case, policy) for case in ("use-require", "use-import", "waiting") for policy in runner.POLICIES]
+    failure = "CANCELLED" if interrupt else "ERROR"
+    assert [row["verdict"] for row in rows] == [failure, "NOT_RUN", "NOT_RUN"] * 2 + ["NOT_RUN"] * 3
+    assert [row["id"] for row in rows if "setup" in row] == ["use-require", "use-import"]
+    assert all(not row["references"] and "candidate" not in row and "trust_refresh" not in row for row in rows)
 
 
 @pytest.mark.parametrize("change", ["cancel-last-scan", "changed-first-tree", "changed-first-key", "prior-ledger"])
@@ -2758,6 +2857,38 @@ def test_native_npm_refresh_rechecks_the_batch_before_disclosure(
         assert not {"trust_refresh", "reference", "candidate"}.intersection(row)
         assert not (dest / row["id"] / "reference").exists()
         assert not (dest / row["id"] / "candidate/execution").exists()
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_native_scans_recheck_later_entry_before_first_disclosure(
+        tmp_path, native_scanner_binary, monkeypatch, jobs):
+    corpus, pin = single_version_npm_cases(tmp_path)
+    dest = tmp_path / "result"
+    verify, supervise = runner.check_candidate_inputs, runner.supervise
+
+    def after_check(case, workspace, cancellation):
+        verify(case, workspace, cancellation)
+        # The second entry passed its local check. If the coordinator only
+        # rechecks one at a time, the first lookup leaks before it notices.
+        if case["id"] == "use-import":
+            with (workspace / "package-lock.json").open("ab") as lock:
+                lock.write(b"\n")
+
+    def no_disclosure(command, directory, **options):
+        assert directory.name != "trust-refresh", "synthetic package must never be disclosed"
+        return supervise(command, directory, **options)
+
+    monkeypatch.setattr(runner, "check_candidate_inputs", after_check)
+    monkeypatch.setattr(runner, "supervise", no_disclosure)
+    report = runner.run_corpus(corpus, native_scanner_binary, runner.executable("node"), dest,
+                               jobs=jobs, policy="strict", refresh_npm_trust=pin)
+    assert report["verdict"] == "FAIL" and report["blocked_case"] == "use-import"
+    first, last = report["results"]
+    assert first["verdict"] == "NOT_RUN" and last["verdict"] == "ERROR"
+    assert "npm metadata changed" in last["detail"]
+    for row in (first, last):
+        assert row["setup"]["trust_scan"]["status"] == "completed"
+        assert not {"trust_refresh", "reference", "candidate"}.intersection(row)
 
 
 @pytest.mark.parametrize("policy", ["strict", "all"])
