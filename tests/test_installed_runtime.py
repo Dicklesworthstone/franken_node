@@ -1247,6 +1247,48 @@ def test_readme_range_batch_uses_one_budget_and_replays_public_arguments(native_
     check_argument_replay(native_project, tmp_path, report)
 
 
+@pytest.mark.parametrize("ext", ["cjs", "mjs"])
+def test_module_loops_share_fuel_and_replay(native_project, tmp_path, ext):
+    project, _, invoke = native_project
+    library = project / f"series.{ext}"
+    entry = project / f"app.{ext}"
+    setup = """
+        let total = 0;
+        for (let i = 0; i < 40000; ++i) total = (total + i * i) % 1000003;
+        function sum(start, stop) {
+            let value = 0;
+            for (let i = start; i < stop; ++i) value = (value + i * i) % 1000003;
+            return value;
+        }
+    """
+    if ext == "cjs":
+        library.write_text(setup + "module.exports = {total, sum};\n")
+        load = "const a = require('./series.cjs'); const b = require('./series.cjs');"
+    else:
+        library.write_text(setup + "export {total, sum};\n")
+        load = "import * as a from './series.mjs'; import * as b from './series.mjs';"
+    entry.write_text(load + "\nconsole.log(a === b, a.total, b.sum(40000, 80000));\n")
+    command = ("run", entry.name, "--policy", "balanced", "--frozen-modules")
+    report = invoke(*command, "--capture-replay")
+    dispatch = report["dispatch"]
+    assert dispatch["used_fallback_runtime"] is False
+    expected = [sum(i * i for i in range(start, start + 40000)) % 1000003
+                for start in (0, 40000)]
+    assert dispatch["captured_output"]["stdout"] == f"true {expected[0]} {expected[1]}\n"
+    decision = dispatch["engine_decision"]
+    assert decision["frozen_modules"] == report["receipt"]["native_module_graph"]
+    ticks = decision["instructions_executed"]
+    assert ticks > 80000
+    # Equal-sized loops span initialization and the subsequent exported call.
+    # Neither a fresh budget on import nor free iterations may reach the log.
+    for cut in (ticks // 4, 3 * ticks // 4):
+        limited = invoke(*command, expected=False,
+                         config={"FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS": str(cut)})
+        assert "instruction budget" in limited["error"].lower()
+        assert limited["dispatch"]["captured_output"]["stdout"] == ""
+    check_argument_replay(native_project, tmp_path, report)
+
+
 def check_argument_replay(native_project, tmp_path, report):
     project, _, invoke = native_project
     dispatch = report["dispatch"]

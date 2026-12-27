@@ -10098,6 +10098,23 @@ A missing, damaged or displaced entry causes a fresh compilation.
 child-process containment, replay capture and independent replay bypass
 this store. Other platforms compile directly.
 
+#### Loops in imported code
+
+A package can build a lookup table when it loads and export a function
+that uses the table. Importing the same module twice in one run reuses its
+initialized exports. A fresh worker runs the initializer again.
+
+The worker starts a synchronous initializer in the interpreter. When a
+branch first jumps backward, an eligible module can use its own verified
+execution plan. A loop inside an unused export incurs no table compilation
+at load time. Instruction observers can still see every step.
+
+The initializer and its exported functions share the entry's instruction
+budget. The engine can group iterations of a counted arithmetic loop under
+a control label when every write preserves its information-flow label. It
+charges every instruction and stops before a cancellation check or a change
+to the control label.
+
 #### Rechecking a large application on launch
 
 The supervisor captures the application's dependency graph before it
