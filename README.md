@@ -10387,6 +10387,64 @@ A conflicting pin stops the measurement. The script can sign its
 report with the temporary workspace's receipt key or a caller-supplied
 `--signing-key`. Trust in the signer requires an independently known key.
 
+### Measuring startup code placement on Linux
+
+A supervised run loads the executable twice. The supervisor admits the
+session, then a separate worker runs the guest. On Linux GNU with ELF lld,
+you can place code used by both processes together at link time. The
+default build uses the linker's normal order.
+
+Use Linux perf, GNU nm and readelf with a symbolized `release-perf`
+binary. Record one successful run per file, using short, representative
+commands in an initialized project.
+Keep a different application for evaluation. For example, from the
+repository root with `app` as the project directory, set `bin` to the
+absolute path of the training executable and run
+
+```bash
+profiles="$(mktemp -d)"
+record_launch() {
+  (cd app && perf record -q -e 'cycles/period=10007/u' \
+    -e 'page-faults/period=1/u' -d -o "$profiles/$1.data" -- \
+    "$bin" run "$2" --policy balanced --console-only)
+}
+record_launch tally tally.cjs
+record_launch report report.cjs
+record_launch before read-file.cjs
+python3 scripts/profile_startup_layout.py --binary "$bin" \
+  --out startup.order "$profiles/tally.data" "$profiles/report.data"
+python3 scripts/profile_startup_layout.py --binary "$bin" \
+  --inspect startup.order "$profiles/before.data"
+```
+
+Train before replacing or moving the executable. The reader matches
+the recorded path and ELF build ID. Each process votes once per Rust
+function. Functions seen in more processes come first, with ties decided
+by their first observed positions. Keep the recordings private. The order
+file contains only source revisions and symbol names.
+
+Use the same compiler, features, linker and profile for both builds.
+Make the order file available at the build host's workspace root.
+The build checks the node and engine revisions and passes the order
+only to the `franken-node` binary.
+
+```bash
+RCH_ENV_ALLOWLIST=FRANKEN_NODE_STARTUP_ORDER \
+  FRANKEN_NODE_STARTUP_ORDER=startup.order \
+  rch exec -- cargo build --locked --profile release-perf -p frankenengine-node --bin franken-node
+```
+
+Set `bin` to the candidate, run `record_launch after read-file.cjs` and
+inspect `"$profiles/after.data"` with the same order file. Under `placement`,
+compare the count of matched symbols, the pages containing their entry
+points and the number of backward address steps in the requested order.
+The reader checks the symbol table independently of sampling. A tighter
+layout can itself generate fewer page faults and fewer observed functions.
+Check the per-process sample counts for workload coverage. Measure actual
+latency with the six-workload comparison above, outside `perf`, with
+live Bun and Node in both runs. Unset `FRANKEN_NODE_STARTUP_ORDER` for
+the default layout.
+
 ### Comparing complete applications
 
 The [installed application runner](scripts/bench_installed_apps.py) launches

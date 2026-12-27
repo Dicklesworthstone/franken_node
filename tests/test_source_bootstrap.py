@@ -56,7 +56,7 @@ class BuildSourceIdentityTests(unittest.TestCase):
         self.crate.mkdir(parents=True)
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith("GIT_")
-                    and key not in SOURCE_ENV}
+                    and key not in SOURCE_ENV and key != "FRANKEN_NODE_STARTUP_ORDER"}
         self.env.update({"CARGO_MANIFEST_DIR": str(self.crate),
                          "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                          "GIT_AUTHOR_NAME": "Build identity test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
@@ -104,6 +104,43 @@ class BuildSourceIdentityTests(unittest.TestCase):
 
     def test_unbound_source_stays_unknown(self):
         self.assert_revision(self.run_build_script(), "unknown")
+
+    def test_startup_order_is_bin_only_and_requires_the_training_revisions(self):
+        node, engine = "a" * 40, "b" * 40
+        order = self.workspace / "local.order"
+        header = f"# franken-node-startup-v1 {node} {engine}\n"
+        symbols = "_RNvCs4demo3foo\n_ZN4demo3barE\n"
+        order.write_text(header + symbols)
+        env = dict(CARGO_CFG_TARGET_OS="linux", CARGO_CFG_TARGET_ENV="gnu",
+                   FRANKEN_ENGINE_SOURCE_GIT_SHA=engine)
+        ordinary = self.run_build_script(node, **env)
+        self.assert_revision(ordinary, node, {"franken_engine": engine})
+        self.assertNotIn("symbol-ordering-file", ordinary.stdout)
+        self.assertIn("cargo:rerun-if-env-changed=FRANKEN_NODE_STARTUP_ORDER", ordinary.stdout)
+
+        env["FRANKEN_NODE_STARTUP_ORDER"] = order.name
+        enabled = self.run_build_script(node, **env)
+        self.assert_revision(enabled, node, {"franken_engine": engine})
+        self.assertIn(f"cargo:rerun-if-changed={order}", enabled.stdout.splitlines())
+        self.assertEqual([line for line in enabled.stdout.splitlines() if "symbol-ordering" in line],
+                         [f"cargo:rustc-link-arg-bin=franken-node=-Wl,--symbol-ordering-file={order}"])
+        for overrides, reason in [
+            ({"FRANKEN_ENGINE_SOURCE_GIT_SHA": "c" * 40}, "does not match"),
+            ({"CARGO_CFG_TARGET_OS": "macos"}, "requires Linux GNU"),
+            ({"FRANKEN_NODE_STARTUP_ORDER": "../local.order"}, "workspace-root"),
+            ({"FRANKEN_NODE_STARTUP_ORDER": "file,-s.order"}, "workspace-root"),
+        ]:
+            with self.subTest(overrides=overrides):
+                self.assert_refused(self.run_build_script(node, **{**env, **overrides}), reason)
+        self.assert_refused(self.run_build_script("d" * 40, **env), "does not match")
+        for content, reason in [
+            (header, "no Rust symbols"),
+            (header + symbols * 2, "duplicate Rust symbol"),
+            (header + symbols + "cargo:rustc-link-arg=-s\n", "invalid or duplicate"),
+        ]:
+            with self.subTest(reason=reason):
+                order.write_text(content)
+                self.assert_refused(self.run_build_script(node, **env), reason)
 
     def test_source_archive_preserves_each_sibling_declaration_without_git(self):
         pins = {name: str(i) * 40 for i, name in enumerate(MANIFESTS, 1)}

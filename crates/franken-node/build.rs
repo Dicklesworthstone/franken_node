@@ -171,6 +171,64 @@ fn configure_linux_gnu_relr_packing() {
     }
 }
 
+// Keep the training and candidate builds on the same rustflags. In particular,
+// changing dependency crate hashes would invalidate the mangled symbol names.
+fn configure_startup_order(repository: &Path, node: &str, engine: &str) -> Result<(), String> {
+    const KEY: &str = "FRANKEN_NODE_STARTUP_ORDER";
+    println!("cargo:rerun-if-env-changed={KEY}");
+    let Some(name) = env::var_os(KEY) else {
+        return Ok(());
+    };
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
+        || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu")
+    {
+        return Err(format!("{KEY} requires Linux GNU and an ELF lld linker"));
+    }
+    validate_git_sha("startup order node revision", node)?;
+    validate_git_sha("startup order engine revision", engine)?;
+    // A single workspace filename travels with the source to the build host.
+    // Never splice a list of driver arguments into a -Wl, option.
+    let name = name
+        .to_str()
+        .filter(|s| {
+            s.ends_with(".order")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+        .ok_or_else(|| format!("{KEY} must name a workspace-root .order file"))?;
+    let path = repository.join(name);
+    let path = path
+        .to_str()
+        .filter(|s| !s.contains([',', '\r', '\n']))
+        .ok_or_else(|| format!("invalid {KEY} path for the linker driver"))?;
+    println!("cargo:rerun-if-changed={path}");
+    let input = std::fs::read_to_string(path).map_err(|error| format!("{KEY}: {error}"))?;
+    let mut lines = input.lines();
+    let header = format!("# franken-node-startup-v1 {node} {engine}");
+    if lines.next() != Some(header.as_str()) {
+        return Err(format!(
+            "{KEY} does not match the node and engine revisions"
+        ));
+    }
+    let mut symbols = std::collections::HashSet::new();
+    if !lines.all(|symbol| {
+        (symbol.starts_with("_R") || symbol.starts_with("_ZN"))
+            && symbol
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.$".contains(&b))
+            && symbols.insert(symbol)
+    }) {
+        return Err(format!(
+            "{KEY} contains an invalid or duplicate Rust symbol"
+        ));
+    }
+    if symbols.is_empty() {
+        return Err(format!("{KEY} contains no Rust symbols"));
+    }
+    println!("cargo:rustc-link-arg-bin=franken-node=-Wl,--symbol-ordering-file={path}");
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed={SOURCE_GIT_SHA}");
@@ -238,6 +296,11 @@ fn main() -> Result<(), String> {
         sibling_revisions.push((out_env, resolved));
     }
 
+    let engine = sibling_revisions
+        .iter()
+        .find(|(key, _)| *key == "FRANKEN_ENGINE_GIT_SHA")
+        .ok_or("missing engine revision slot")?;
+    configure_startup_order(repository, &git_sha, &engine.1)?;
     println!("cargo:rustc-env=FRANKEN_NODE_GIT_SHA={git_sha}");
     for (out_env, resolved) in sibling_revisions {
         println!("cargo:rustc-env={out_env}={resolved}");
