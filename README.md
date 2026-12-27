@@ -8124,6 +8124,35 @@ information flow and an ungranted environment access found in the entry
 source. The [source inventory](#find-the-operation-in-source) helps locate
 that access. It cannot establish which value would have reached an output.
 
+#### Read and edit a Content-Type header
+
+Use `MIMEType` from `node:util` to separate the media type from its
+parameters. The parser lowercases the type, subtype and parameter names.
+It preserves the first value when a name occurs twice.
+
+```js
+const { MIMEType } = require('node:util');
+const mime = new MIMEType('Application/Problem+JSON; Charset=UTF-8; charset=ignored');
+mime.params.set('profile', 'urn:api;v=1');
+console.log(mime.essence);
+console.log(String(mime));
+```
+
+Save this as `mime.cjs` in an initialized project. Running
+`franken-node run mime.cjs --policy strict --runtime franken-engine --console-only`
+prints these two lines.
+
+```text
+application/problem+json
+application/problem+json;charset=UTF-8;profile="urn:api;v=1"
+```
+
+The quotes keep the semicolon inside the profile value. Read the value
+with `mime.params.get('profile')`. A call to `params.set` with a carriage
+return or line feed throws `ERR_INVALID_MIME_SYNTAX` and leaves the previous
+value intact. The [CommonJS and ES module examples](fixtures/compatibility/projects/util-mime.corpus.json)
+also show how to keep a published file intact when validation fails.
+
 #### Parse dotenv text without reading the host environment
 
 `node:util` exports `parseEnv` for both CommonJS and ES modules. Pass

@@ -1439,6 +1439,41 @@ else:
                 self.assertEqual(leg["native_replay"]["event_count"], 1)
 
     @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
+    def test_native_mime_replays_header_files_and_preserves_rejected_publication(self):
+        projects = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("util-mime.corpus.json"))
+        rejected = "mime-parameter-rejection-preserves-publication"
+        # Permit both publication paths in this private test copy. A denied
+        # write must not mask a parser that accepted the invalid parameter.
+        outputs = {
+            "mime-commonjs-content-manifest": (["manifest.json"], 2),
+            "mime-esm-captured-class-and-quoted-profile": (["headers.txt", "receipt.json"], 2),
+            rejected: (["rejection.txt", "published.txt", "unexpected-success.txt"], 1),
+            "mime-live-parameter-registry": (["parameters.json"], 1),
+        }
+        root = self.root / "mime"
+        report = runner.run_corpus(
+            projects, runner.executable(NATIVE_BIN), self.node, root, policy="strict",
+            bun=runner.executable("bun") if shutil.which("bun") else None,
+            grant_outputs=[(name, path) for name, (paths, _) in outputs.items() for path in paths],
+            verify_native_graph=True, verify_native_ledger=True, verify_native_replay=True,
+            compare_filesystem=True,
+        )
+        self.assertEqual(report["verdict"], "PASS", report["results"])
+        self.assertCountEqual([row["id"] for row in report["results"]], outputs)
+        for row in report["results"]:
+            with self.subTest(project=row["id"]):
+                leg = row["candidate"]
+                for check in ("native_module_graph", "output_grant_receipt", "worker_audit",
+                              "native_receipt", "native_ledger", "native_replay"):
+                    self.assertEqual(leg[check]["status"], "matched", check)
+                self.assertEqual(leg["native_replay"]["verification_scope"], "guest_execution_and_policy")
+                self.assertEqual(leg["native_replay"]["event_count"], outputs[row["id"]][1])
+        project = root / rejected / "candidate/project"
+        self.assertEqual((project / "published.txt").read_bytes(), b"previous release\n")
+        self.assertFalse((project / "unexpected-success.txt").exists())
+        self.assertEqual((project / "rejection.txt").read_bytes(), b"ERR_INVALID_MIME_SYNTAX\n")
+
+    @unittest.skipUnless(os.name == "posix" and NATIVE_BIN, "set FRANKEN_NODE_BIN for real incident replay")
     def test_native_dotenv_replays_ordered_configuration_files(self):
         projects = runner.load_corpus(runner.DEFAULT_CORPUS.with_name("dotenv.corpus.json"))
         outputs = {"commonjs-package-dotenv-layers": ("config.json", 3),
