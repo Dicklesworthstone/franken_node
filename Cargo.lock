@@ -328,7 +328,7 @@ dependencies = [
  "js-sys",
  "libc",
  "memchr",
- "nix",
+ "nix 0.31.3",
  "nkeys",
  "parking_lot 0.12.5",
  "pin-project",
@@ -380,7 +380,7 @@ dependencies = [
  "js-sys",
  "libc",
  "memchr",
- "nix",
+ "nix 0.31.3",
  "nkeys",
  "parking_lot 0.12.5",
  "pin-project",
@@ -424,6 +424,12 @@ name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
+
+[[package]]
+name = "base16ct"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
 
 [[package]]
 name = "base64"
@@ -799,9 +805,9 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "cmov"
-version = "0.5.3"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f88a43d011fc4a6876cb7344703e297c71dda42494fee094d5f7c76bf13f746"
+checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "colorchoice"
@@ -1003,6 +1009,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crypto-bigint"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
+dependencies = [
+ "cpubits",
+ "ctutils",
+ "num-traits",
+ "rand_core 0.10.1",
+ "serdect",
+ "zeroize",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1021,6 +1041,16 @@ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "getrandom 0.4.3",
  "hybrid-array",
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "crypto-primes"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f"
+dependencies = [
+ "crypto-bigint 0.7.12",
  "rand_core 0.10.1",
 ]
 
@@ -1049,15 +1079,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0b1fab2ae45819af2d0731d60f2afe17227ebb1a1538a236da84c93e9a60162"
 dependencies = [
  "dispatch2",
- "nix",
+ "nix 0.31.3",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ctutils"
-version = "0.4.2"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
 ]
@@ -1207,7 +1237,7 @@ dependencies = [
  "digest 0.10.7",
  "elliptic-curve",
  "rfc6979",
- "signature",
+ "signature 2.2.0",
  "spki",
 ]
 
@@ -1218,7 +1248,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
  "pkcs8",
- "signature",
+ "signature 2.2.0",
  "zeroize",
 ]
 
@@ -1233,7 +1263,7 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "sha2 0.10.9",
- "signature",
+ "signature 2.2.0",
  "subtle",
  "zeroize",
 ]
@@ -1250,8 +1280,8 @@ version = "0.13.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5e6043086bf7973472e0c7dff2142ea0b680d30e18d9cc40f267efbf222bd47"
 dependencies = [
- "base16ct",
- "crypto-bigint",
+ "base16ct 0.2.0",
+ "crypto-bigint 0.5.5",
  "digest 0.10.7",
  "ff",
  "generic-array",
@@ -1296,6 +1326,7 @@ dependencies = [
  "fastapi-types",
  "getrandom 0.4.3",
  "parking_lot 0.13.0",
+ "regex",
  "serde",
  "serde_json",
 ]
@@ -1312,11 +1343,14 @@ dependencies = [
 name = "fastapi-macros"
 version = "0.6.0"
 dependencies = [
+ "fastapi-router",
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "regex",
  "serde_json",
  "syn 3.0.3",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -1560,11 +1594,13 @@ dependencies = [
  "mimalloc",
  "num-bigint",
  "p256",
+ "p384",
  "pbkdf2",
  "polyval 0.6.2",
  "rand 0.8.6",
  "regex",
  "regex-syntax",
+ "rsa",
  "rustix",
  "ryu-js",
  "salsa20",
@@ -1640,7 +1676,7 @@ dependencies = [
  "lazy_static",
  "loom",
  "mimalloc",
- "nix",
+ "nix 0.31.3",
  "proptest",
  "rand 0.8.6",
  "rcgen",
@@ -1882,7 +1918,7 @@ dependencies = [
  "fsqlite-types",
  "fsqlite-vfs",
  "fsqlite-wal",
- "nix",
+ "nix 0.31.3",
  "parking_lot 0.12.5",
  "serde",
  "smallvec",
@@ -2013,7 +2049,7 @@ dependencies = [
  "fsqlite-observability",
  "fsqlite-types",
  "libc",
- "nix",
+ "nix 0.31.3",
  "pollster",
  "smallvec",
  "tracing",
@@ -2041,10 +2077,11 @@ dependencies = [
 
 [[package]]
 name = "ftui"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "ftui-a11y",
  "ftui-core",
+ "ftui-i18n",
  "ftui-layout",
  "ftui-render",
  "ftui-runtime",
@@ -2055,15 +2092,16 @@ dependencies = [
 
 [[package]]
 name = "ftui-a11y"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "ahash",
  "ftui-core",
+ "nix 0.32.0",
 ]
 
 [[package]]
 name = "ftui-backend"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "ftui-core",
  "ftui-render",
@@ -2071,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-core"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -2090,11 +2128,11 @@ dependencies = [
 
 [[package]]
 name = "ftui-i18n"
-version = "0.11.0"
+version = "0.11.1"
 
 [[package]]
 name = "ftui-layout"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "ftui-core",
  "rustc-hash",
@@ -2105,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-render"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "ahash",
  "bitflags",
@@ -2120,7 +2158,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-runtime"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "arc-swap",
  "ftui-a11y",
@@ -2140,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-style"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -2150,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "ftui-text"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "ftui-core",
  "ftui-layout",
@@ -2161,13 +2199,14 @@ dependencies = [
  "rustc-hash",
  "smallvec",
  "tracing",
+ "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
 ]
 
 [[package]]
 name = "ftui-widgets"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "ahash",
  "bitflags",
@@ -2920,6 +2959,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
 name = "nkeys"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3081,6 +3133,18 @@ name = "p256"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9863ad85fa8f4460f9c48cb909d38a0d689dba1f6f6988a5e3e0d31071bcd4b"
+dependencies = [
+ "ecdsa",
+ "elliptic-curve",
+ "primeorder",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "p384"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe42f1670a52a47d448f14b6a5c61dd78fce51856e68edaa38f7ae3a46b8d6b6"
 dependencies = [
  "ecdsa",
  "elliptic-curve",
@@ -3675,9 +3739,9 @@ dependencies = [
 
 [[package]]
 name = "regex"
-version = "1.12.3"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e10754a14b9137dd7b1e3e5b0493cc9171fdd105e0ab477f51b72e7f3ac0e276"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -3687,9 +3751,9 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.14"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e1dd4122fc1595e8162618945476892eefca7b88c52820e74af6262213cae8f"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -3698,9 +3762,9 @@ dependencies = [
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.10"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rfc6979"
@@ -3753,6 +3817,24 @@ checksum = "93411e420bcd1a75ddd1dc3caf18c23155eda2c090631a85af21ba19e97093b5"
 dependencies = [
  "smallvec",
  "str_indices",
+]
+
+[[package]]
+name = "rsa"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
+dependencies = [
+ "const-oid 0.10.2",
+ "crypto-bigint 0.7.12",
+ "crypto-common 0.2.2",
+ "crypto-primes",
+ "digest 0.11.2",
+ "hmac 0.13.0",
+ "rand_core 0.10.1",
+ "sha2 0.11.0",
+ "signature 3.0.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -3889,7 +3971,7 @@ version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3e97a565f76233a6003f9f5c54be1d9c5bdfa3eccfb189469f11ec4901c47dc"
 dependencies = [
- "base16ct",
+ "base16ct 0.2.0",
  "der",
  "generic-array",
  "pkcs8",
@@ -3968,6 +4050,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6662b5879511e06e8999a8a235d848113e942c9124f211511b16466ee2995f26"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "serdect"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
+dependencies = [
+ "base16ct 1.0.0",
+ "serde",
 ]
 
 [[package]]
@@ -4057,7 +4149,7 @@ checksum = "c1e303f8205714074f6068773f0e29527e0453937fe837c9717d066635b65f31"
 dependencies = [
  "pkcs8",
  "rand_core 0.6.4",
- "signature",
+ "signature 2.2.0",
  "zeroize",
 ]
 
@@ -4069,6 +4161,16 @@ checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "digest 0.10.7",
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "digest 0.11.2",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -4679,9 +4781,9 @@ checksum = "81b79ad29b5e19de4260020f8919b443b2ef0277d242ce532ec7b7a2cc8b6007"
 
 [[package]]
 name = "unicode-ident"
-version = "1.0.24"
+version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unicode-normalization"

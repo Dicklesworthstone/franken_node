@@ -33880,6 +33880,7 @@ exec "$2" pinned-worker-image"#,
             is_file: true,
             is_directory: false,
             is_symbolic_link: false,
+            ..FsMetadata::default()
         });
         let append_data = b"secret-shaped local bytes".to_vec();
         let transcript: Vec<(HostIoRequest, HostIoOutcome)> = vec![
