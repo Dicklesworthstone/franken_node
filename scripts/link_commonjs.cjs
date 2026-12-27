@@ -113,7 +113,30 @@ function linkCalls(source, parse, resolve) {
   return chunks.join('') + source.slice(start);
 }
 
-function link(parse, entry) {
+// A batch is one guest execution. Snapshot each return before the next
+// invocation can mutate a shared object. Publish only after all calls succeed.
+const callsDriver = `
+function __frankenLinkRun(fn, jobs) {
+  if (typeof fn !== 'function') throw new TypeError('expected a callable module.exports');
+  if (!Array.isArray(jobs) || !jobs.length || jobs.length > 256) {
+    throw new RangeError('expected 1 to 256 calls');
+  }
+  const rows = [];
+  for (const job of jobs) {
+    const result = fn(job);
+    if (result != null && typeof result.then === 'function') {
+      throw new TypeError('expected a synchronous result');
+    }
+    const text = JSON.stringify(result);
+    if (text === undefined) throw new TypeError('expected a JSON result');
+    rows.push(text);
+  }
+  console.log('{"calls":[' + rows.join(',') + ']}');
+}
+__frankenLinkRun(module.exports, JSON.parse(process.argv[2]));
+`;
+
+function link(parse, entry, calls) {
   const root = path.dirname(path.resolve(entry));
   const modules = new Map();
   let remaining = maxBytes;
@@ -156,17 +179,21 @@ function link(parse, entry) {
     );
   }
   chunks.push('__frankenLinkApply(__frankenLinkInit0, module.exports, [module.exports, module]);', '');
+  if (calls) chunks.push(callsDriver);
   const artifact = chunks.join('\n');
   parse(artifact);
   return {artifact, inputs};
 }
 
 try {
-  const [acorn, entry, output] = process.argv.slice(2);
-  if (process.argv.length !== 5 || !output.endsWith('.cjs')) {
-    throw new Error('usage: node scripts/link_commonjs.cjs ACORN_JS ENTRY.cjs OUTPUT.cjs');
+  const args = process.argv.slice(2);
+  const calls = args[0] === '--calls';
+  if (calls) args.shift();
+  const [acorn, entry, output] = args;
+  if (args.length !== 3 || !output.endsWith('.cjs')) {
+    throw new Error('usage: node scripts/link_commonjs.cjs [--calls] ACORN_JS ENTRY.cjs OUTPUT.cjs');
   }
-  const {artifact, inputs} = link(parser(acorn), entry);
+  const {artifact, inputs} = link(parser(acorn), entry, calls);
   fs.writeFileSync(output, artifact, {flag: 'wx', mode: 0o600});
   console.log(JSON.stringify({sha256: digest(artifact), inputs}));
 } catch (error) {

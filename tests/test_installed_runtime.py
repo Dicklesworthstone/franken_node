@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir, contextmanager
+import asyncio
 import hashlib
 import hmac
 import json
@@ -1341,9 +1342,10 @@ def link_commonjs():
     node = shutil.which("node")
     assert node, "the offline CommonJS linker needs Node"
 
-    def link(entry, output, error=None, *, acorn=parser):
+    def link(entry, output, error=None, *, acorn=parser, calls=False):
+        options = ["--calls"] if calls else []
         result = subprocess.run(
-            [node, ROOT / "scripts/link_commonjs.cjs", acorn, entry, output],
+            [node, ROOT / "scripts/link_commonjs.cjs", *options, acorn, entry, output],
             capture_output=True, text=True, timeout=15,
         )
         if error is not None:
@@ -1358,6 +1360,185 @@ def link_commonjs():
         return manifest
 
     return link
+
+
+def test_supervised_calls_snapshot_order_and_replay(
+    native_project, runtime_binary, tmp_path, link_commonjs,
+):
+    from scripts.supervised_calls import CallError, SupervisedCalls
+
+    project, owner, invoke = native_project
+    (project / "adjust.cjs").write_text("module.exports = n => n * 3;")
+    entry = project / "price.cjs"
+    entry.write_text("""
+        const adjust = require('./adjust.cjs');
+        const ticket = {id: 0, label: '', price: 0};
+        module.exports = function quote(row) {
+            ++ticket.id;
+            ticket.label = row.label;
+            ticket.price = adjust(row.qty);
+            return ticket;
+        };
+    """)
+    artifact = project / "calls.cjs"
+    link_commonjs(entry, artifact, calls=True)
+    grant = {"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"}
+    env = cli_environment(owner, tmp_path) | grant
+    pin = invoke("verify", "source-graph", ".", artifact.name)["input_hash"]
+    client = SupervisedCalls(project, artifact.name, binary=runtime_binary, env=env,
+                             batch_size=3, capture_replay=True, graph_hash=pin)
+    first = {"qty": 2, "label": "🍐"}
+    jobs = [first, {"qty": 3, "label": "B"}, {"qty": 1, "label": "C"}]
+    arg = json.dumps(jobs, ensure_ascii=False, separators=(",", ":"))
+
+    async def submit():
+        async with client:
+            a, b, c = map(client.submit, jobs)
+            first["qty"] = 20
+            b.cancel()
+            d = client.submit(first)
+            await d
+            with artifact.open("a") as source:
+                source.write("// unreviewed revision\n")
+            with pytest.raises(CallError, match="ERR_MODULE_REGISTRY_PIN_MISMATCH"):
+                await client.submit(first)
+        assert b.cancelled()
+        with pytest.raises(RuntimeError):
+            client.submit(first)
+        return await asyncio.gather(a, c, d)
+
+    a, c, d = asyncio.run(submit())
+    assert [r.value for r in (a, c, d)] == [
+        {"id": 1, "label": "🍐", "price": 6},
+        {"id": 3, "label": "C", "price": 3},
+        {"id": 1, "label": "🍐", "price": 60},
+    ]
+    assert [(r.index, r.size) for r in (a, c, d)] == [(0, 3), (2, 3), (0, 1)]
+    assert a.receipt_path == c.receipt_path != d.receipt_path
+    receipts = list((project / ".franken-node/state/execution-receipts").glob("*/*.json"))
+    assert set(receipts) == {a.receipt_path, d.receipt_path}
+    saved = json.loads(a.receipt_path.read_bytes())
+    assert saved["native_module_graph"]["modules"] == 1
+    assert saved["native_module_graph"]["graph_input_hash"] == pin
+    captured = invoke("incident", "capture", "--from-run", saved["receipt_id"])
+    command = ("run", artifact.name, "--runtime", "franken-engine", "--frozen-modules")
+    report = invoke(*command, "--capture-replay", "--", arg, config=grant)
+    rows = json.loads(report["dispatch"]["captured_output"]["stdout"])["calls"]
+    assert rows == [a.value, {"id": 2, "label": "B", "price": 9}, c.value]
+    # Replay the client's original receipt after the on-disk application
+    # changed. The separate invocation supplies the operator's runtime key.
+    check_captured_arguments(native_project, tmp_path, captured, report["dispatch"])
+    ticks = report["dispatch"]["engine_decision"]["instructions_executed"]
+    limited = invoke(*command, "--", arg, expected=False, config=grant | {
+        "FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS": str(ticks // 2),
+    })
+    assert "instruction budget" in limited["error"].lower()
+    assert limited["dispatch"]["captured_output"]["stdout"] == ""
+
+
+def test_supervised_calls_bound_queue_and_utf8(native_project, runtime_binary, tmp_path, link_commonjs):
+    from scripts.supervised_calls import SupervisedCalls
+
+    project, owner, _ = native_project
+    entry = project / "length.cjs"
+    entry.write_text("module.exports = s => s.length;")
+    link_commonjs(entry, project / "calls.cjs", calls=True)
+    env = cli_environment(owner, tmp_path) | {"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"}
+    for bad in (0, 257, 1.5, True):
+        with pytest.raises(ValueError):
+            SupervisedCalls(project, "calls.cjs", batch_size=bad)
+
+    async def submit():
+        async with SupervisedCalls(project, "calls.cjs", binary=runtime_binary,
+                                   batch_size=256, env=env) as client:
+            with pytest.raises(ValueError, match="64 KiB"):
+                client.submit("é" * 32767)
+            with pytest.raises(ValueError):
+                client.submit(float("nan"))
+            a = client.submit("é" * 32766)
+            b = client.submit("")
+            pending = [client.submit("x" * i) for i in range(254)]
+            with pytest.raises(asyncio.QueueFull):
+                client.submit("")
+            return await asyncio.gather(a, b, *pending)
+
+    a, b, *rest = asyncio.run(submit())
+    assert a.value == 32766 and a.size == 1
+    assert b.value == 0 and b.size == 255 and b.receipt_path != a.receipt_path
+    assert [r.value for r in rest] == list(range(254))
+    assert all(r.receipt_path == b.receipt_path for r in rest)
+
+
+def test_supervised_calls_failed_run_is_not_retried(
+    native_project, runtime_binary, tmp_path, link_commonjs,
+):
+    from scripts.supervised_calls import CallError, SupervisedCalls
+
+    project, owner, _ = native_project
+    entry = project / "parse.cjs"
+    entry.write_text("""
+        module.exports = function parse(x) {
+            if (x === 0) throw new RangeError('zero');
+            if (x === 1) return undefined;
+            if (x === 2) return Promise.resolve(7);
+            if (x === 3) console.log('noise');
+            return x;
+        };
+    """)
+    link_commonjs(entry, project / "calls.cjs", calls=True)
+
+    async def submit(grant, values):
+        env = cli_environment(owner, tmp_path) | {"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": grant}
+        async with SupervisedCalls(project, "calls.cjs", binary=runtime_binary,
+                                   batch_size=2, env=env) as client:
+            return await asyncio.gather(*map(client.submit, values), return_exceptions=True)
+
+    denied, = asyncio.run(submit("false", [7]))
+    assert isinstance(denied, CallError) and "process.shape_read" in str(denied)
+    results = asyncio.run(submit("true", [9, 0, 1, 7, 2, 8, 3, 5, None]))
+    assert all(isinstance(result, CallError) for result in results[:-1])
+    assert "zero" in str(results[0]) and "JSON result" in str(results[2])
+    assert "synchronous result" in str(results[4])
+    assert "driver on stdout" in str(results[6])
+    assert results[-1].value is None and results[-1].size == 1
+    receipts = list((project / ".franken-node/state/execution-receipts").glob("*/*.json"))
+    assert len(receipts) == 6
+
+
+def test_supervised_calls_driver_bounds_and_timeout(
+    native_project, runtime_binary, tmp_path, link_commonjs,
+):
+    from scripts.supervised_calls import CallError, SupervisedCalls
+
+    project, owner, invoke = native_project
+    source = project / "task.cjs"
+    source.write_text("module.exports = x => x + 1;")
+    link_commonjs(source, project / "calls.cjs", calls=True)
+    grant = {"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"}
+    for jobs in (None, {}, [], [1] * 257):
+        failed = invoke("run", "calls.cjs", "--frozen-modules", "--", json.dumps(jobs),
+                        config=grant, expected=False)
+        assert "expected 1 to 256 calls" in failed["error"]
+        assert failed["dispatch"]["captured_output"]["stdout"] == ""
+    full = invoke("run", "calls.cjs", "--frozen-modules", "--", json.dumps(list(range(256))),
+                  config=grant)
+    expected = json.dumps({"calls": list(range(1, 257))}, separators=(",", ":"))
+    assert full["dispatch"]["captured_output"]["stdout"] == expected + "\n"
+
+    async def expire():
+        async with SupervisedCalls(project, "calls.cjs", binary=runtime_binary, batch_size=1,
+                                   env=cli_environment(owner, tmp_path) | grant) as client:
+            # Expire the outer deadline immediately on the real CLI.
+            client._timeout = 0
+            active, queued = client.submit(3), client.submit(4)
+            with pytest.raises(CallError, match="outcome unknown"):
+                await active
+            with pytest.raises(CallError, match="not started"):
+                await queued
+            with pytest.raises(RuntimeError):
+                client.submit(5)
+
+    asyncio.run(expire())
 
 
 def test_linked_commonjs_one_entry_budget_and_signed_replay(native_project, tmp_path, link_commonjs):
@@ -1536,9 +1717,13 @@ def test_commonjs_link_rejections_leave_output_alone(tmp_path, link_commonjs):
 
 
 def check_argument_replay(native_project, tmp_path, report):
-    project, _, invoke = native_project
-    dispatch = report["dispatch"]
+    _, _, invoke = native_project
     capture = invoke("incident", "capture", "--from-run", report["receipt"]["receipt_id"])
+    check_captured_arguments(native_project, tmp_path, capture, report["dispatch"])
+
+
+def check_captured_arguments(native_project, tmp_path, capture, dispatch):
+    project, _, invoke = native_project
     assert capture["verification"]["receipt_binding"] == "authenticated"
     assert capture["native_replay_available"] is True
     assert capture["effect_count"] == 0

@@ -10330,6 +10330,81 @@ The output is `[543,1284,180]`. An invalid range stops the whole run
 before the program prints any results. For an auditable run, replace
 `--console-only` with `--capture-replay --json`.
 
+### Sharing a launch across concurrent Python calls
+
+When several callers have work ready at once, the
+[asyncio client](scripts/supervised_calls.py) can send their requests to
+one JavaScript function in a single supervised run. This saves the cost of
+starting a worker and issuing a receipt for each request. It helps most
+with a backlog of CPU work. A lone request still pays for a full launch.
+
+In an initialized project, save this synchronous CommonJS export as
+`rolling.cjs`. Each call weights earlier terms by a power of `factor`.
+
+```js
+module.exports = function rolling(job) {
+  let value = job.seed;
+  const n = job.length, factor = job.factor, modulus = job.modulus;
+  for (let i = 0; i < n; ++i) value = (value * factor + i * i) % modulus;
+  return value;
+};
+```
+
+Build the entry once using the [offline linker](#shipping-local-commonjs-code-as-one-entry).
+The export takes one JSON value and returns a JSON value. Reserve the
+console for the generated driver. The client leaves process permissions
+to the operator. Grant access to arguments only for **public inputs**.
+Other processes and replay captures may see the entire batch.
+
+Save this as `run_jobs.py` and use Python 3.11 or later.
+
+```python
+import asyncio
+from scripts.supervised_calls import SupervisedCalls
+
+async def main():
+    async with SupervisedCalls(".", "calls.cjs") as calls:
+        jobs = [
+            dict(seed=11, length=1000000, factor=6, modulus=17370),
+            dict(seed=11, length=1000010, factor=83, modulus=777037),
+        ]
+        results = await asyncio.gather(*(calls.submit(job) for job in jobs))
+        print([r.value for r in results])  # [3921, 400469]
+        print(results[0].receipt_path)
+
+asyncio.run(main())
+```
+
+```bash
+node "$FRANKEN_NODE_REPO/scripts/link_commonjs.cjs" --calls \
+  "$FRANKEN_NODE_ACORN_JS" rolling.cjs calls.cjs
+PYTHONPATH="$FRANKEN_NODE_REPO" FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE=true \
+  python3 run_jobs.py
+```
+
+`submit` snapshots its input immediately. Submit before awaiting to let
+calls share a run. The client starts work on the next event-loop turn,
+then collects arrivals while each run finishes. It splits the queue at
+`batch_size` (default 64, range 1–256) or 64 KiB of UTF-8 argument data.
+It raises `asyncio.QueueFull` at 256 waiting calls. Each result includes
+its zero-based `index`, the batch `size` and the shared `receipt_path`.
+Use `capture_replay=True` to capture a whole run for replay.
+
+To require the same reviewed application on every launch, pass
+`graph_hash` with the approved `input_hash` from
+`franken-node verify source-graph . calls.cjs --json`. This hash covers
+the graph. The linker's SHA-256 covers only the artifact bytes.
+
+Keep one client per trust boundary. Calls in a run execute in order and
+share module state, permissions and resource limits. A thrown exception,
+an asynchronous return or malformed output fails the entire batch with
+`CallError`. Prior effects may already have happened. The client never
+retries a failed batch. Cancelling a waiter abandons its answer and leaves
+the submitted work in order. Exiting the context drains accepted work.
+If the supervisor dies by signal or exceeds the client's outer timeout
+(six minutes by default), the client stops and refuses queued work.
+Check the run outcome before submitting those inputs again.
+
 ### Live runtime benchmarks
 
 On Linux, `bench run` executes the current `franken-node` binary, Node.js
