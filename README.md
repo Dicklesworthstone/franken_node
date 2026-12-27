@@ -9724,6 +9724,42 @@ the same child incur two edge visits. The visited set prevents a cycle
 from causing endless descent, and keeping the edge order makes a
 budget refusal reproducible.
 
+#### Parsing the same document twice
+
+Without a reviver, each parse of a JSON document creates fresh objects
+and arrays. Save this as `copies.cjs` and run
+`franken-node run copies.cjs --frozen-modules --console-only`.
+
+```js
+const source = { name: 'oak', tags: ['red'], note: 'x'.repeat(1200) };
+const wire = JSON.stringify(source);
+const a = JSON.parse(wire);
+const b = JSON.parse(wire);
+a.tags.push('gold');
+console.log(a.tags.join(','), b.tags.join(','), source.tags.join(','));
+console.log(JSON.stringify(a) === wire, JSON.stringify(b) === wire);
+```
+
+The program prints
+
+```text
+red,gold red red
+false true
+```
+
+For plain public data, the engine can reuse work when the program
+keeps the exact string returned by `JSON.stringify`. A successful
+parse without a reviver can supply a layout for the next parse.
+The engine copies the fields and redirects each reference to a fresh
+child. A write through an alias invalidates the affected layout.
+
+After a second traversal verifies all the data references, the garbage
+collector can preserve a saved rendering if every object in its range
+survives. It checks the parsed copy separately. The saved information
+keeps neither the string nor the objects alive. Reusing the result
+still consumes the recorded instruction budget and checks cancellation
+at each step.
+
 #### How the parser handles a mixed column
 
 A feed sometimes switches from numeric codes to text in the middle of
@@ -10139,6 +10175,52 @@ when the bytes match. It resolves the signing settings again and reads
 the key from disk. An explicit `--config` path or a deployment pin follows
 its own launch checks.
 
+### Processing a batch in one supervised run
+
+When related jobs share one policy and one trust boundary, the application
+can process them together. The supervisor admits the program once, starts
+one worker and issues a single run receipt. All jobs share the same heap,
+time limit and instruction budget. Use separate runs when jobs need
+independent state, failure handling or receipts.
+
+For example, save this as `ranges.cjs`. Each triple gives an inclusive
+start, exclusive end and positive modulus. The program returns the sum
+of squares modulo that number for each range in input order.
+
+```js
+function sumSquares(start, stop, modulus) {
+  let total = 0;
+  for (let i = start; i < stop; ++i) total = (total + i * i) % modulus;
+  return total;
+}
+
+const ranges = JSON.parse(process.argv[2]);
+if (!Array.isArray(ranges) || ranges.length > 32) throw new RangeError('batch');
+const sums = [];
+for (const range of ranges) {
+  if (!Array.isArray(range) || range.length !== 3 ||
+      !range.every(Number.isSafeInteger) || range[0] < 0 ||
+      range[1] < range[0] || range[1] > 2000000 ||
+      range[2] < 1 || range[2] > 2147483647) throw new RangeError('range');
+  sums.push(sumSquares(range[0], range[1], range[2]));
+}
+console.log(JSON.stringify(sums));
+```
+
+In an initialized project, allow this invocation to read its arguments.
+Use public inputs because arguments can appear in process listings and
+replay captures.
+
+```bash
+FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE=true \
+  franken-node run ranges.cjs --policy balanced --frozen-modules --console-only \
+  -- '[[37,980789,677],[23490,1009898,2027],[34281,984326,733]]'
+```
+
+The output is `[543,1284,180]`. An invalid range stops the whole run
+before the program prints any results. For an auditable run, replace
+`--console-only` with `--capture-replay --json`.
+
 ### Live runtime benchmarks
 
 On Linux, `bench run` executes the current `franken-node` binary, Node.js
@@ -10256,6 +10338,22 @@ the cost of loading a builtin. Then compare one 8,191-byte read, one
 1 MiB read and eight 1 MiB reads. These results live in
 `load_controls.workloads`. They contribute to neither speed verdict.
 An incomplete or invalid set of controls returns exit 2.
+
+For a slow `json_roundtrip`, run the engine's replay checks from the
+sibling `franken_engine` checkout with a matching release build.
+
+```bash
+out="$(mktemp -d)"
+FRANKENCTL_BIN="$PWD/target/release/frankenctl" \
+  python3 -m scripts.e2e.json_parse_replay --out "$out/json"
+```
+
+In `json/events.jsonl`, compare `live-trees-1400` and `live-trees-34000`.
+Both programs keep the same objects alive while allocating different
+amounts of temporary data. In watched mode, `watch_hits` counts eligible
+lookups and `copied_trees` counts finished copies. Expect two of each
+in both programs. These checks isolate the engine. Use the six-workload
+runner above for end-to-end timings.
 
 On Linux, a separate launcher measures each invocation from process
 creation through `wait4`. Under each runtime, compare `cold_maxrss_kb`

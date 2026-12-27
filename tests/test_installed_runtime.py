@@ -127,8 +127,14 @@ def cli_environment(owner, tmp_path):
 
 
 @pytest.fixture
-def project_cli(tmp_path):
-    binary = release_binary("release-perf")
+def runtime_binary():
+    """Resolve the executable once for all participants in this test."""
+    return release_binary("release-perf")
+
+
+@pytest.fixture
+def project_cli(tmp_path, runtime_binary):
+    binary = runtime_binary
     project = tmp_path / "daily report"
     home = tmp_path / "operator"
     for folder in (project, home):
@@ -1190,6 +1196,60 @@ def test_native_cli_disconnected_input_and_argument_replay(native_project, tmp_p
     assert report["receipt"]["process_shape_read_allowed"] is True
     assert report["receipt"] == json.loads(Path(report["receipt_path"]).read_bytes())
     assert not dispatch["host_effect_ledger"]["entries"]
+    check_argument_replay(native_project, tmp_path, report)
+
+
+def test_readme_range_batch_uses_one_budget_and_replays_public_arguments(native_project, tmp_path):
+    project, _, invoke = native_project
+    section = (ROOT / "README.md").read_text().split(
+        "### Processing a batch in one supervised run\n", 1
+    )[1].split("\n### ", 1)[0]
+    source = section.split("```js\n", 1)[1].split("```", 1)[0]
+    entry = project / "ranges.cjs"
+    entry.write_text(source)
+    command = ("run", entry.name, "--policy", "balanced", "--frozen-modules")
+    grant = {"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"}
+    argument = section.split("-- '", 1)[1].split("'", 1)[0]
+
+    denied = invoke(*command, "--", argument, expected=False)
+    assert denied["receipt"]["process_shape_read_allowed"] is False
+    assert denied["dispatch"]["captured_output"]["stdout"] == ""
+    assert "process.shape_read" in denied["error"]
+    for data, answer in [("[]", "[]"), ("[[0,0,1],[1999999,2000000,7]]", "[0,1]")]:
+        assert invoke(*command, "--console-only", "--", data, config=grant,
+                      output="stdout") == answer + "\n"
+    for data in ("[[0,2,7],[1,2,0]]", "[[0,1.5,2]]", json.dumps([[0, 1, 1]] * 33)):
+        failed = invoke(*command, "--", data, config=grant, expected=False)
+        assert "RangeError" in failed["error"]
+        assert failed["dispatch"]["captured_output"]["stdout"] == ""
+
+    # Check the whole answer independently, including order and exclusive ends.
+    def prefix(stop):
+        return stop * (stop - 1) * (2 * stop - 1) // 6
+
+    sums = [(prefix(b) - prefix(a)) % m for a, b, m in json.loads(argument)]
+    assert sums == [543, 1284, 180]
+    limited = grant | {"FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS": "10000000"}
+    for item, total in zip(json.loads(argument), sums, strict=True):
+        single = invoke(*command, "--", json.dumps([item]), config=limited)
+        assert single["dispatch"]["captured_output"]["stdout"] == f"[{total}]\n"
+    exhausted = invoke(*command, "--", argument, config=limited, expected=False)
+    assert "instruction budget" in exhausted["error"].lower()
+    assert exhausted["dispatch"]["captured_output"]["stdout"] == ""
+
+    report = invoke(*command, "--capture-replay", "--", argument, config=grant)
+    dispatch = report["dispatch"]
+    assert dispatch["used_fallback_runtime"] is False
+    assert dispatch["captured_output"]["stdout"] == json.dumps(sums, separators=(",", ":")) + "\n"
+    assert report["receipt"]["process_shape_read_allowed"] is True
+    assert report["receipt"] == json.loads(Path(report["receipt_path"]).read_bytes())
+    assert not dispatch["host_effect_ledger"]["entries"]
+    check_argument_replay(native_project, tmp_path, report)
+
+
+def check_argument_replay(native_project, tmp_path, report):
+    project, _, invoke = native_project
+    dispatch = report["dispatch"]
     capture = invoke("incident", "capture", "--from-run", report["receipt"]["receipt_id"])
     assert capture["verification"]["receipt_binding"] == "authenticated"
     assert capture["native_replay_available"] is True
@@ -1463,14 +1523,14 @@ def test_signed_trust_decisions_control_later_native_runs(native_project):
 
 
 @contextmanager
-def fleet_coordinator(tmp_path, project, owner):
+def fleet_coordinator(tmp_path, project, owner, binary):
     """Run an isolated coordinator and retain its own request log across shutdown."""
     token = project / ".franken-node/keys/fleet-control-plane.token"
     events = tmp_path / "coordinator.jsonl"
     errors = tmp_path / "coordinator.stderr"
     with events.open("xb") as stdout, errors.open("xb") as stderr:
         server = subprocess.Popen(
-            [release_binary("release-perf"), "fleet", "serve", "--bind", "127.0.0.1:0",
+            [binary, "fleet", "serve", "--bind", "127.0.0.1:0",
              "--token-file", token, "--generate-token", "--json"],
             cwd=project, env=cli_environment(owner, tmp_path), stdout=stdout, stderr=stderr,
         )
@@ -1624,7 +1684,9 @@ def test_fleet_metrics_preserve_the_live_database_and_zone_boundaries(native_pro
     assert (counts, unchanged) == ([(2, 2), (1, 1)], [True, True, True])
 
 
-def test_live_fleet_quarantine_and_release_control_member_execution(native_project, tmp_path):
+def test_live_fleet_quarantine_and_release_control_member_execution(
+    native_project, tmp_path, runtime_binary,
+):
     from scripts.check_signed_receipt import verify_receipt_chain
 
     member, _, invoke = native_project
@@ -1644,7 +1706,7 @@ def test_live_fleet_quarantine_and_release_control_member_execution(native_proje
     quarantine = ("trust", "quarantine", "--artifact", extension)
     agent = ("fleet", "agent", "--once", "--node-id", "worker-12", "--zone", "prod")
     status = ("fleet", "status", "--zone", "all")
-    with fleet_coordinator(tmp_path, coordinator, server_home) as (config, events):
+    with fleet_coordinator(tmp_path, coordinator, server_home, runtime_binary) as (config, events):
         url = config["FRANKEN_NODE_FLEET_CONTROL_PLANE_URL"]
         wrong = issuer_home / "wrong-token"
         wrong.write_text("e1" * 32)
@@ -2204,7 +2266,7 @@ def test_live_triad_signed_report_and_independent_replay(tmp_path):
     assert measured.returncode in (0, 1), measured.stderr + measured.stdout
     report = json.loads(output.read_bytes())
     assert report == json.loads(measured.stdout)
-    assert report["signature"]["scheme"] == "ed25519"
+    assert hmac.compare_digest(report["signature"]["scheme"], "ed25519")
     assert report["active_runtimes"] == ["node", "franken-node", "bun"]
     identities = {
         label: "sha256:" + sha256(path)
