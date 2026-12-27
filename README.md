@@ -10398,6 +10398,60 @@ and instruction counts can differ. The worker applies budgets and records
 replay against the generated program. For short runs, process startup
 and linking can cost more than the saved calls.
 
+#### Computing independent totals over one range
+
+Save this as `metrics.cjs`. Each result depends on its own previous value
+and the position in the range. Neither needs the other result.
+
+```js
+function metrics(length) {
+  const n = +length;
+  let a = 1, b = 2;
+  for (let i = 0; i < n; ++i) {
+    a = (37 * a + i) % 100003;
+    b = (5 * b + i * i) % 777037;
+  }
+  console.log(a, b);
+}
+metrics(75000);
+```
+
+```bash
+franken-node run metrics.cjs --runtime franken-engine --console-only
+# 28670 348372
+```
+
+In the native evaluator, up to four independent integer results can share
+one counted loop. The evaluator traces the operations that produce each
+result backwards through the registers. Two totals may use the same
+intermediate, such as `i * i`. An update like `b += a` introduces a
+dependency and prevents independent evaluation. Every intermediate must
+pass the range checks, even one whose value is later discarded. The final
+iteration runs in the original order to restore the temporary registers.
+The instruction budget covers the original loop.
+
+For a separate deployment experiment, the CommonJS linker can give
+each total its own loop. Use a fresh output filename.
+
+```bash
+node "$FRANKEN_NODE_REPO/scripts/link_commonjs.cjs" --split-reductions \
+  "$FRANKEN_NODE_ACORN_JS" metrics.cjs separate.cjs
+franken-node run separate.cjs --runtime franken-engine --console-only
+# 28670 348372
+```
+
+The manifest reports `"split":1` for one distributed loop. This option
+accepts two to four distinct numeric `let` bindings immediately before
+a counted loop. Each statement updates one total using only that total,
+the counter, numeric literals and known numeric constants. Calls, property
+reads and cross-dependencies keep the loop together. When combining
+options, put `--split-reductions` after `--inline-arithmetic`.
+
+The separate loops repeat the counter increments and comparisons, so
+the artifact can exhaust a budget that admits the original program.
+Measure both forms with representative inputs. Short ranges can cost
+more to link than they save in execution.
+
 ### Processing a batch in one supervised run
 
 When related jobs share one policy and one trust boundary, the application

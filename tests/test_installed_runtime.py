@@ -1504,10 +1504,12 @@ def link_commonjs():
     node = shutil.which("node")
     assert node, "the offline CommonJS linker needs Node"
 
-    def link(entry, output, error=None, *, acorn=parser, calls=False, inline=False):
+    def link(entry, output, error=None, *, acorn=parser, calls=False, inline=False, split=False):
         options = ["--calls"] if calls else []
         if inline:
             options.append("--inline-arithmetic")
+        if split:
+            options.append("--split-reductions")
         result = subprocess.run(
             [node, ROOT / "scripts/link_commonjs.cjs", *options, acorn, entry, output],
             capture_output=True, text=True, timeout=15,
@@ -1524,6 +1526,79 @@ def link_commonjs():
         return manifest
 
     return link
+
+
+def test_linked_split_reductions_native_budget_and_replay(native_project, tmp_path, link_commonjs):
+    project, _, invoke = native_project
+    entry = project / "metrics.cjs"
+    section = (ROOT / "README.md").read_text().split(
+        "#### Computing independent totals over one range\n", 1
+    )[1]
+    entry.write_text(section.split("```js\n", 1)[1].split("```", 1)[0])
+    built = project / "separate.cjs"
+    assert link_commonjs(entry, built, split=True)["split"] == 1
+    counts = []
+    for path in (entry, built):
+        command = ("run", path.name, "--runtime", "franken-engine", "--frozen-modules")
+        report = invoke(*command, "--capture-replay")
+        dispatch = report["dispatch"]
+        assert dispatch["used_fallback_runtime"] is False
+        assert dispatch["host_effect_ledger"]["entries"] == []
+        a, b = 1, 2
+        for i in range(75000):
+            a = (37 * a + i) % 100003
+            b = (5 * b + i * i) % 777037
+        assert dispatch["captured_output"]["stdout"] == f"{a} {b}\n"
+        counts.append(dispatch["engine_decision"]["instructions_executed"])
+    assert counts[1] > counts[0] > 75000
+    limited = invoke(*command, expected=False,
+                     config={"FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS": str(counts[0])})
+    assert "instruction budget" in limited["error"].lower()
+    assert limited["dispatch"]["captured_output"]["stdout"] == ""
+    check_argument_replay(native_project, tmp_path, report)
+
+
+def test_linked_split_reductions_preserve_numeric_order_and_reject_dependencies(
+    tmp_path, link_commonjs,
+):
+    source = tmp_path / "main.cjs"
+    source.write_text("""
+        // 🍐 Repeated headers preserve lexical scope and source offsets.
+        const n = 4;
+        let a = 0;
+        let b = -1;
+        let c = 1, d = 3;
+        for (let i=n; i>=0; --i) {
+            a += i
+            b *= i
+            c = (c + i*i) % 7
+            d /= 2
+        }
+        console.log(a, Object.is(b, -0), c, d);
+        let x=0, y=0;
+        for (let i=0; i<n; ++i) { x += i; y += x; }
+        let s=1, t=2;
+        for (let i=0; i<n; i++) { s += t; t += i; }
+        let hits=0;
+        const hazard={valueOf(){ ++hits; return 3; }};
+        let p=1, q=+(p=hazard);
+        for (let i=0; i<n; i++) { p += i; q += i; }
+        let r=0, u=1;
+        for (let i=0; i<n; ++i) { r += +hazard; u += i; }
+        let f=0, g=1;
+        for (let i=0; i<n; ++i) { f += i; f += 1; }
+        let e=0, h=1;
+        for (let i=0; i<+hazard; ++i) { e += i; h += 2; }
+        console.log(x,y,s,t,p,q,r,u,f,g,e,h,hits);
+    """)
+    out = tmp_path / "linked.cjs"
+    untouched = tmp_path / "ordinary.cjs"
+    assert "split" not in link_commonjs(source, untouched, inline=True)
+    manifest = link_commonjs(source, out, inline=True, split=True)
+    assert manifest["split"] == 1 and manifest["inlined"] == 0
+    for path in (source, untouched, out):
+        result = subprocess.run(["node", path], capture_output=True, text=True, check=True, timeout=10)
+        assert result.stdout == "10 true 3 0.09375\n6 10 13 8 9 9 12 7 10 1 3 7 10\n"
 
 
 def test_linked_arithmetic_native_limits_and_replay(native_project, tmp_path, link_commonjs):

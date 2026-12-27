@@ -59,10 +59,58 @@ function readSource(root, name, remaining) {
   return {source, bytes: bytes.length, sha256: digest(bytes)};
 }
 
+// Distribute independent scalar updates over identical counted ranges.
+// Neither the repeated header nor a reordered assignment may call guest
+// code. In particular a later initializer must not mutate an earlier total.
+function splitReductions(source, statements, index, counter, numeric) {
+  const loop = statements[index];
+  const steps = loop.body.body;
+  if (loop.body.type !== 'BlockStatement' || steps.length < 2 || steps.length > 4 ||
+      loop.body.start - loop.start > 1024 ||
+      (loop.test.operator.startsWith('<') ? '++' : '--') !== loop.update.operator) return;
+
+  const totals = new Set();
+  for (let k = index - 1; k >= 0 && totals.size < steps.length; --k) {
+    const decl = statements[k];
+    if (decl.type !== 'VariableDeclaration' || decl.kind !== 'let') return;
+    for (const {id, init} of decl.declarations) {
+      if (id.type !== 'Identifier' || id.name === counter || id.name === 'arguments' ||
+          !(numeric(init) || (init?.type === 'UnaryExpression' &&
+            ['+', '-'].includes(init.operator) && numeric(init.argument)))) return;
+      totals.add(id.name);
+    }
+  }
+  if (totals.size !== steps.length) return;
+
+  const header = source.slice(loop.start, loop.body.start);
+  const loops = [];
+  for (const step of steps) {
+    const expr = step.expression;
+    if (step.type !== 'ExpressionStatement' || expr.type !== 'AssignmentExpression' ||
+        !['=', '+=', '-=', '*=', '/=', '%='].includes(expr.operator) ||
+        expr.left.type !== 'Identifier' || !totals.delete(expr.left.name)) return;
+    let remaining = 64;
+    let readsTotal = expr.operator !== '=';
+    function pure(node) {
+      if (--remaining < 0) return false;
+      if (numeric(node)) return true;
+      if (node.type === 'Identifier') {
+        if (node.name === expr.left.name) readsTotal = true;
+        return node.name === counter || node.name === expr.left.name;
+      }
+      return node.type === 'BinaryExpression' && ['+', '-', '*', '/', '%'].includes(node.operator) &&
+        pure(node.left) && pure(node.right);
+    }
+    if (!pure(expr.right) || !readsTotal) return;
+    loops.push(header + '{' + source.slice(step.start, step.end) + '\n}');
+  }
+  return loops.join('\n');
+}
+
 // Each block has its own proof. Only immutable bindings declared earlier in
 // that block survive arbitrary statements. A loop may also read its private
 // counter and the accumulator initialized immediately before the loop.
-function inlineArithmetic(statements, edits, stats) {
+function optimizeArithmetic(source, statements, edits, stats) {
   const numbers = new Set();
   const helpers = new Map();
   const numeric = node => node && (
@@ -93,18 +141,28 @@ function inlineArithmetic(statements, edits, stats) {
       }
     }
     if (stmt.type !== 'ForStatement') continue;
-    const acc = singleLet(statements[index - 1]);
     const counter = singleLet(stmt.init);
-    if (!acc || !counter || !initialized(acc.init) || !numeric(counter.init)) continue;
-    const name = acc.id.name;
+    if (!counter || !numeric(counter.init)) continue;
     const i = counter.id.name;
     const {test, update, body} = stmt;
-    if (name === i || numbers.has(i) || helpers.has(i) ||
+    if (i === 'arguments' || numbers.has(i) || helpers.has(i) ||
         test?.type !== 'BinaryExpression' || !['<', '<=', '>', '>='].includes(test.operator) ||
         test.left.type !== 'Identifier' || test.left.name !== i || !numeric(test.right) ||
         update?.type !== 'UpdateExpression' || update.argument.type !== 'Identifier' ||
         update.argument.name !== i) continue;
 
+    if (stats.split !== undefined) {
+      const replacement = splitReductions(source, statements, index, i, numeric);
+      if (replacement) {
+        edits.push([stmt.start, stmt.end, replacement]);
+        stats.split++;
+        continue;
+      }
+    }
+    if (stats.inlined === undefined) continue;
+    const acc = singleLet(statements[index - 1]);
+    if (!acc || acc.id.name === i || !initialized(acc.init)) continue;
+    const name = acc.id.name;
     const step = body.type === 'BlockStatement' && body.body.length === 1 ? body.body[0] : body;
     const assign = step.expression;
     if (step.type !== 'ExpressionStatement' || assign.type !== 'AssignmentExpression' ||
@@ -167,7 +225,7 @@ function linkCalls(source, parse, resolve, stats) {
       throw new Error('unsupported ' + node.type);
     }
     if (stats && (node.type === 'Program' || node.type === 'BlockStatement')) {
-      inlineArithmetic(node.body, edits, stats);
+      optimizeArithmetic(source, node.body, edits, stats);
     }
     if (node.type === 'Identifier') {
       const name = node.name;
@@ -291,11 +349,14 @@ try {
   const args = process.argv.slice(2);
   const calls = args[0] === '--calls';
   if (calls) args.shift();
-  const stats = args[0] === '--inline-arithmetic' ? {inlined: 0} : null;
-  if (stats) args.shift();
+  const inline = args[0] === '--inline-arithmetic';
+  if (inline) args.shift();
+  const split = args[0] === '--split-reductions';
+  if (split) args.shift();
+  const stats = inline || split ? {...(inline && {inlined: 0}), ...(split && {split: 0})} : null;
   const [acorn, entry, output] = args;
   if (args.length !== 3 || !output.endsWith('.cjs')) {
-    throw new Error('usage: node scripts/link_commonjs.cjs [--calls] [--inline-arithmetic] ACORN_JS ENTRY.cjs OUTPUT.cjs');
+    throw new Error('usage: node scripts/link_commonjs.cjs [--calls] [--inline-arithmetic] [--split-reductions] ACORN_JS ENTRY.cjs OUTPUT.cjs');
   }
   const {artifact, inputs} = link(parser(acorn), entry, calls, stats);
   fs.writeFileSync(output, artifact, {flag: 'wx', mode: 0o600});
