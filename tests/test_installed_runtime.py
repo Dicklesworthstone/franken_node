@@ -1362,6 +1362,54 @@ def test_readme_range_batch_uses_one_budget_and_replays_public_arguments(native_
     check_argument_replay(native_project, tmp_path, report)
 
 
+def test_public_loop_with_file_data_preserves_effect_budget_and_replay(native_project, tmp_path):
+    project, _, invoke = native_project
+    data = project / "input.txt"
+    entry = project / "series.cjs"
+    entry.write_text("""
+        const seed = Number(require('node:fs').readFileSync('input.txt', 'utf8'));
+        function series(initial) {
+            let value = initial;
+            for (let i = 0; i < 25000; ++i) value = (value * 37 + i * i) % 777037;
+            return value;
+        }
+        console.log(series(seed), series(3));
+    """)
+
+    def series(value):
+        for i in range(25000):
+            value = (value * 37 + i * i) % 777037
+        return value
+
+    command = ("run", entry.name, "--runtime", "franken-engine", "--frozen-modules")
+
+    def run(seed, *args):
+        data.write_text(str(seed))
+        report = invoke(*command, *args)
+        dispatch = report["dispatch"]
+        assert dispatch["used_fallback_runtime"] is False
+        assert dispatch["captured_output"]["stdout"] == f"{series(seed)} {series(3)}\n"
+        effect, = dispatch["host_effect_ledger"]["entries"]
+        read = effect["receipt"]
+        assert read["effect_kind"] == "fs_read"
+        assert read["policy_outcome"]["outcome"] == "allowed"
+        return report, read["result_hash"], dispatch["engine_decision"]["instructions_executed"]
+
+    first, original, ticks = run(11, "--capture-replay")
+    second, changed, repeated = run(19)
+    assert first["receipt"]["receipt_id"] != second["receipt"]["receipt_id"]
+    assert original != changed
+    assert ticks == repeated and ticks > 50000
+    limited = invoke(*command, expected=False,
+                     config={"FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS": str(ticks // 4)})
+    assert "instruction budget" in limited["error"].lower()
+    assert limited["dispatch"]["captured_output"]["stdout"] == ""
+    assert limited["dispatch"]["host_effect_ledger"]["effect_count"] == 1
+    capture = invoke("incident", "capture", "--from-run", first["receipt"]["receipt_id"])
+    assert capture["effect_count"] == 1
+    check_captured_run(native_project, tmp_path, capture, first["dispatch"])
+
+
 @pytest.mark.parametrize("ext", ["cjs", "mjs"])
 def test_module_loops_share_fuel_and_replay(native_project, tmp_path, ext):
     project, _, invoke = native_project
@@ -1961,10 +2009,14 @@ def check_argument_replay(native_project, tmp_path, report):
 
 
 def check_captured_arguments(native_project, tmp_path, capture, dispatch):
+    assert capture["effect_count"] == 0
+    check_captured_run(native_project, tmp_path, capture, dispatch)
+
+
+def check_captured_run(native_project, tmp_path, capture, dispatch):
     project, _, invoke = native_project
     assert capture["verification"]["receipt_binding"] == "authenticated"
     assert capture["native_replay_available"] is True
-    assert capture["effect_count"] == 0
     exported = invoke("incident", "bundle", "--id", capture["incident_id"], "--verify")
     recipient = tmp_path / "offline"
     recipient.mkdir(mode=0o700)

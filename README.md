@@ -9148,10 +9148,41 @@ every live temporary and the final condition.
 The budget still counts the guest instructions. A batch spans at most
 4,096 trips, polls for cancellation at completed loop jumps and stops
 short of a tier-promotion event. The regular interpreter accounts for
-the crossing itself. A pending observation hook, a non-public label
-or a failed numeric check can prevent batching. For example, replacing
+the crossing itself. An observation hook or a failed numeric check
+can prevent batching. For example, replacing
 `-0` with integer zero would change the second line above. If a check
 fails before publication, execution resumes from the original registers.
+
+#### Reading a starting value from a file
+
+Save this as `series.cjs` in an initialized project with the balanced
+profile. The two calls use the same public loop bound. Only the first
+depends on the file contents.
+
+```js
+const seed = Number(require('node:fs').readFileSync('input.txt', 'utf8'));
+function series(initial) {
+    let value = initial;
+    for (let i = 0; i < 25000; ++i) value = (value * 37 + i * i) % 777037;
+    return value;
+}
+console.log(series(seed), series(3));
+```
+
+```bash
+printf '11' > input.txt
+franken-node run series.cjs --frozen-modules --console-only
+# 439692 16671
+```
+
+The read produces one host effect. The interpreter checks the labels of
+the registers the loop uses. A temporary can hold a private product and
+then a public comparison result. To batch whole trips, the interpreter
+checks that each destination regains its starting label by the jump back
+to the loop body. If a label still propagates between trips, execution
+continues one instruction at a time until the labels settle. Custom labels
+in the calculation keep it on the ordinary path. Both calls draw from the
+same instruction budget.
 
 #### Rolling calculations and the limits of exact arithmetic
 
