@@ -8148,10 +8148,18 @@ application/problem+json;charset=UTF-8;profile="urn:api;v=1"
 ```
 
 The quotes keep the semicolon inside the profile value. Read the value
-with `mime.params.get('profile')`. A call to `params.set` with a carriage
-return or line feed throws `ERR_INVALID_MIME_SYNTAX` and leaves the previous
-value intact. The [CommonJS and ES module examples](fixtures/compatibility/projects/util-mime.corpus.json)
-also show how to keep a published file intact when validation fails.
+with `mime.params.get('profile')`. When preparing several edits, keep
+`const params = mime.params` and serialize the header once at the end.
+The map stays live. An iterator sees later insertions and skips entries
+deleted before it reaches them.
+
+The native engine shares Content-Type parsing and quoting with Fetch.
+The selected Node profile controls malformed input recovery. Parsing,
+validation and serialization count against the execution budget.
+A call to `params.set` with a carriage return or line feed throws
+`ERR_INVALID_MIME_SYNTAX` and leaves the previous value intact.
+The [CommonJS and ES module examples](fixtures/compatibility/projects/util-mime.corpus.json)
+show how to keep a published file intact when validation fails.
 
 #### Parse dotenv text without reading the host environment
 
