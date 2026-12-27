@@ -1333,6 +1333,208 @@ def test_method_reads_recheck_live_slots_and_replay(native_project, tmp_path, ex
     check_argument_replay(native_project, tmp_path, report)
 
 
+@pytest.fixture
+def link_commonjs():
+    parser = os.environ.get("FRANKEN_NODE_ACORN_JS")
+    if not parser:
+        pytest.skip("set FRANKEN_NODE_ACORN_JS to Acorn 8.17.0 dist/acorn.js")
+    node = shutil.which("node")
+    assert node, "the offline CommonJS linker needs Node"
+
+    def link(entry, output, error=None, *, acorn=parser):
+        result = subprocess.run(
+            [node, ROOT / "scripts/link_commonjs.cjs", acorn, entry, output],
+            capture_output=True, text=True, timeout=15,
+        )
+        if error is not None:
+            assert result.returncode == 1 and not result.stdout
+            assert error in result.stderr
+            return
+        assert result.returncode == 0 and not result.stderr, result.stderr
+        manifest = json.loads(result.stdout)
+        assert sha256(output) == manifest["sha256"]
+        for item in manifest["inputs"]:
+            assert item["sha256"] == sha256(entry.parent / item["name"])
+        return manifest
+
+    return link
+
+
+def test_linked_commonjs_one_entry_budget_and_signed_replay(native_project, tmp_path, link_commonjs):
+    project, _, invoke = native_project
+    sources = tmp_path / "source tree"
+    (sources / "lib").mkdir(parents=True)
+    entry = sources / "report.cjs"
+    entry.write_text("""
+        'use strict';
+        const label = '🍐'; // require('./absent.cjs')
+        const quote = require('./lib/quote.cjs');
+        const again = require('./lib/quote.cjs');
+        const counter = require('./counter.cjs');
+        console.log(label, quote === again, quote(600), again(2), counter.next());
+    """)
+    (sources / "lib/quote.cjs").write_text("""
+        const count = require('../counter.cjs');
+        module.exports = function quote(n) {
+            let sum = 0;
+            for (let i=0; i<n; ++i) sum += i;
+            return sum + count.next();
+        };
+    """)
+    (sources / "counter.cjs").write_text("let n = 0; exports.next = () => ++n; // end")
+    artifact = project / "daily.cjs"
+    manifest = link_commonjs(entry, artifact)
+    assert [row["name"] for row in manifest["inputs"]] == [
+        "report.cjs", "lib/quote.cjs", "counter.cjs",
+    ]
+    assert json.loads(artifact.read_text().splitlines()[0].removeprefix(
+        "// franken-node CommonJS inputs "
+    )) == manifest["inputs"]
+    assert link_commonjs(entry, tmp_path / "again.cjs") == manifest
+    assert str(sources) not in artifact.read_text()
+    expected = "🍐 true 179701 3 3\n"
+    for path in (entry, artifact):
+        result = subprocess.run(["node", path], capture_output=True, text=True, check=True, timeout=10)
+        assert result.stdout == expected and not result.stderr
+    command = ("run", artifact.name, "--policy", "balanced", "--frozen-modules")
+    report = invoke(*command, "--capture-replay")
+    assert report["dispatch"]["used_fallback_runtime"] is False
+    assert report["dispatch"]["captured_output"]["stdout"] == expected
+    graph = report["receipt"]["native_module_graph"]
+    assert graph["modules"] == 1 and graph["routes"] == 0
+    ticks = report["dispatch"]["engine_decision"]["instructions_executed"]
+    limited = invoke(*command, expected=False,
+                     config={"FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS": str(ticks // 2)})
+    assert "instruction budget" in limited["error"].lower()
+    assert limited["dispatch"]["captured_output"]["stdout"] == ""
+    check_argument_replay(native_project, tmp_path, report)
+
+
+def test_linked_commonjs_lazy_cycles_and_failed_loads(native_project, link_commonjs):
+    project, _, invoke = native_project
+    entry = project / "main.cjs"
+    entry.write_text("""
+        exports.phase = 'started';
+        const lib = require('./cycle.cjs');
+        exports.phase = 'done';
+        console.log(lib.phase, lib.receiver, lib.once(), lib.once());
+        for (let i = 0; i < 2; ++i) {
+            try { require('./failure.cjs'); } catch (e) { console.log(e); }
+        }
+        if (false) require('./unused.cjs');
+    """)
+    (project / "cycle.cjs").write_text("""
+        'use strict';
+        exports.phase = require('./main.cjs').phase;
+        exports.receiver = this === exports;
+        exports.once = () => require('./once.cjs');
+    """)
+    (project / "once.cjs").write_text("console.log('once'); module.exports = 0;")
+    (project / "failure.cjs").write_text("throw 'retry';")
+    (project / "unused.cjs").write_text("throw 'unused';")
+    artifact = project / "linked.cjs"
+    link_commonjs(entry, artifact)
+    expected = "once\nstarted true 0 0\nretry\nretry\n"
+    for path in (entry, artifact):
+        result = subprocess.run(["node", path], capture_output=True, text=True, check=True, timeout=10)
+        assert result.stdout == expected
+    dispatch = invoke("run", artifact.name, "--policy", "balanced", "--frozen-modules")["dispatch"]
+    assert dispatch["used_fallback_runtime"] is False
+    assert dispatch["captured_output"]["stdout"] == expected
+
+
+def test_linked_commonjs_retains_host_read(native_project, link_commonjs):
+    project, _, invoke = native_project
+    entry = project / "print.cjs"
+    entry.write_text("console.log(require('./read.cjs')());")
+    (project / "read.cjs").write_text("""
+        const fs = require('node:fs');
+        module.exports = () => fs.readFileSync('message.txt', 'utf8');
+    """)
+    artifact = project / "print-linked.cjs"
+    link_commonjs(entry, artifact)
+    for message in ("first", "second"):
+        (project / "message.txt").write_text(message)
+        report = invoke("run", artifact.name, "--policy", "balanced", "--frozen-modules")
+        dispatch = report["dispatch"]
+        assert dispatch["used_fallback_runtime"] is False
+        assert dispatch["captured_output"]["stdout"] == message + "\n"
+        effect, = dispatch["host_effect_ledger"]["entries"]
+        assert effect["receipt"]["effect_kind"] == "fs_read"
+        assert effect["receipt"]["policy_outcome"]["outcome"] == "allowed"
+
+    # Process arguments require an independent grant in both layouts.
+    (project / "args.cjs").write_text("module.exports = () => process.argv[2];")
+    (project / "arg-print.cjs").write_text("console.log(require('./args.cjs')());")
+    link_commonjs(project / "arg-print.cjs", project / "args-linked.cjs")
+    setting = "FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE"
+    for path in ("arg-print.cjs", "args-linked.cjs"):
+        args = ("run", path, "--policy", "balanced", "--frozen-modules", "--", "north")
+        denied = invoke(*args, expected=False, config={setting: "false"})
+        assert "access to 'process.argv' requires effect 'process.shape_read'" in denied["error"]
+        assert denied["receipt"]["process_shape_read_allowed"] is False
+        assert denied["dispatch"]["captured_output"]["stdout"] == ""
+        allowed = invoke(*args, config={setting: "true"})
+        assert allowed["receipt"]["process_shape_read_allowed"] is True
+        assert allowed["dispatch"]["captured_output"]["stdout"] == "north\n"
+
+
+def test_commonjs_link_limits_apply_to_the_whole_graph(tmp_path, link_commonjs):
+    entry = tmp_path / "main.cjs"
+    output = tmp_path / "out.cjs"
+    for i in range(256):
+        (tmp_path / f"part{i}.cjs").write_text("module.exports = 1;")
+    entry.write_text("".join(f"require('./part{i}.cjs');\n" for i in range(256)))
+    link_commonjs(entry, output, "too many modules")
+    assert not output.exists()
+    large = tmp_path / "large.cjs"
+    large.write_bytes(b" " * (4 * 1024 * 1024))
+    (tmp_path / "other.cjs").write_text("require('./large.cjs');")
+    link_commonjs(tmp_path / "other.cjs", output, "oversized source")
+    assert not output.exists()
+    (tmp_path / "invalid.cjs").write_bytes(b"//\xff")
+    link_commonjs(tmp_path / "invalid.cjs", output, "not valid")
+    assert not output.exists()
+
+
+def test_commonjs_link_rejections_leave_output_alone(tmp_path, link_commonjs):
+    root = tmp_path / "app"
+    root.mkdir()
+    target = tmp_path / "outside.cjs"
+    target.write_text("throw 'must not run';")
+    (root / "alias.cjs").symlink_to(target)
+    (root / "lib").symlink_to(tmp_path, target_is_directory=True)
+    output = root / "linked.cjs"
+    for i, (source, error) in enumerate([
+        ("require('../outside.cjs')", "outside"),
+        ("require('./lib/outside.cjs')", "symlink"),
+        ("require('./alias.cjs')", "symlink"),
+        ("require('./node_modules/lib.cjs')", "local .cjs"),
+        ("require('package')", "relative"),
+        ("require('./a' + '.cjs')", "direct call"),
+        ("const load = require;", "direct call"),
+        ("function f(require) {}", "direct call"),
+        ("require.resolve('./a.cjs')", "direct call"),
+        ("require('./missing.cjs')", "ENOENT"),
+        ("import('./dynamic.cjs')", "ImportExpression"),
+        ("console.log(module.parent)", "module.exports"),
+        ("console.log(__dirname)", "__dirname"),
+        ("console.log(arguments[1])", "arguments"),
+        (r"let __franken\u004cinkInit0", "reserved identifier"),
+        ("eval('1')", "eval"),
+        ("} console.log('outside wrapper')", "Unexpected token"),
+    ]):
+        entry = root / f"case{i}.cjs"
+        entry.write_text(source)
+        link_commonjs(entry, output, error)
+        assert not output.exists()
+    link_commonjs(target, output, "expected Acorn", acorn=target)
+    assert not output.exists()
+    output.write_text("retain these bytes")
+    link_commonjs(target, output, "EEXIST")
+    assert output.read_text() == "retain these bytes"
+
+
 def check_argument_replay(native_project, tmp_path, report):
     project, _, invoke = native_project
     dispatch = report["dispatch"]

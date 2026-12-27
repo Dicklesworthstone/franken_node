@@ -10215,6 +10215,75 @@ when the bytes match. It resolves the signing settings again and reads
 the key from disk. An explicit `--config` path or a deployment pin follows
 its own launch checks.
 
+### Shipping local CommonJS code as one entry
+
+If a command spends most of its time in a loop inside a required file,
+try building a single entry with [the offline CommonJS linker](scripts/link_commonjs.cjs).
+The interpreter can then use the entry's execution plan for functions
+from the whole application. The supervisor still starts a worker and
+records a receipt on every launch. For small jobs that fixed cost can
+outweigh any savings. Time both forms with the inputs you actually use.
+
+Use this for **reviewed application code with one trust boundary**.
+The deployment unit is the generated file. Review and approve it as a
+unit. The signed run covers that file and its runtime effects. It does
+not attest to the original files individually. Keep the original module
+graph when you need separate module provenance, distinct information-flow
+labels, package policy or independent updates.
+
+For example, put these files in the same source directory.
+
+```js
+// scores.cjs
+exports.sum = function sum(n) {
+  let total = 0;
+  for (let i = 0; i < n; ++i) total += i * i;
+  return total;
+};
+```
+
+```js
+// report.cjs
+const scores = require('./scores.cjs');
+console.log(scores.sum(100000));
+```
+
+In an initialized project containing those files, point `FRANKEN_NODE_REPO`
+at the checkout and `FRANKEN_NODE_ACORN_JS` at a local copy of Acorn
+8.17.0's `dist/acorn.js`. The build tool uses Node and verifies the
+parser's SHA-256 before loading it. It reads the application without
+executing it. Only the generated file and franken-node are needed to run
+this example.
+
+```bash
+node "$FRANKEN_NODE_REPO/scripts/link_commonjs.cjs" \
+  "$FRANKEN_NODE_ACORN_JS" report.cjs daily.cjs
+franken-node run daily.cjs --policy balanced --frozen-modules --console-only
+```
+
+The linker prints a JSON manifest with the output SHA-256 and each
+input's relative name and digest. The same input list is embedded in the
+artifact. The run prints `333328333350000`. Use `--capture-replay --json`
+in place of `--console-only` for signed replay. Build from a stable source
+tree and choose a fresh output name each time. Rebuild when any input changes.
+
+* Use literal relative `require` calls with explicit `.cjs` names under
+  the entry directory. Each module runs on first use, shares its exports
+  with later callers and retries initialization if it throws. Builtins
+  such as `require('node:fs')` still load at runtime under the run policy.
+  The linker reads even conditionally imported files. The engine can
+  reject a missing permission while preparing the combined entry, before
+  the program reaches the corresponding `require`.
+* The linker accepts up to 256 files and 4 MiB of UTF-8 input. Normal
+  entry parser, memory and instruction limits apply to the combined
+  file. The wrapper code also consumes instructions.
+* Keep package imports, symlinks, dynamic loading, loader introspection
+  and paths derived from `__dirname` or `__filename` in separate files
+  under the ordinary loader. The linker handles `exports` and
+  `module.exports`, reserves identifiers beginning with `__frankenLink`
+  and rejects unsupported wrapper references. Stack locations and the
+  entry path in `process.argv` refer to the artifact.
+
 ### Processing a batch in one supervised run
 
 When related jobs share one policy and one trust boundary, the application
