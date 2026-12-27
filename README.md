@@ -9261,6 +9261,29 @@ accessor or an object requiring an observation hook goes through
 ordinary property access. A read of a classified value still carries
 its label even if the value equals the original public value.
 
+For a method such as `position() { return this.pos; }`, the interpreter
+can load the receiver and read its field in one compact instruction
+block. Each instruction still counts against the budget. The interpreter
+remembers a likely slot number for the field and checks its name on the
+current receiver before reading it. Two records can store `pos` in
+different slots, even when they share the same method.
+
+```js
+function position() { return this.pos; }
+const a = {source: "left", pos: 3, position};
+const b = {pos: 5, source: "right", position};
+console.log(a.position(), b.position());  // 3 5
+a.pos = 7;
+console.log(a.position());                // 7
+delete a.pos;
+Object.setPrototypeOf(a, {pos: 17});
+console.log(a.position());                // 17
+```
+
+The last read follows the prototype. If a getter replaces the field,
+the getter runs on each read. A derived constructor that reads `this`
+before calling `super()` still raises a catchable `ReferenceError`.
+
 For an assignment such as `count = count + 1` in a Script, the runtime
 must establish both that the name exists and that the property accepts
 the write. Once local bindings have been ruled out, a single slot lookup

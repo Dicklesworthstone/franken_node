@@ -1289,6 +1289,50 @@ def test_module_loops_share_fuel_and_replay(native_project, tmp_path, ext):
     check_argument_replay(native_project, tmp_path, report)
 
 
+@pytest.mark.parametrize("ext", ["cjs", "mjs"])
+def test_method_reads_recheck_live_slots_and_replay(native_project, tmp_path, ext):
+    project, _, invoke = native_project
+    library = project / f"cursor.{ext}"
+    entry = project / f"scan.{ext}"
+    library.write_text("""
+        function position() { return this.pos; }
+    """ + ("module.exports = position;" if ext == "cjs" else "export default position;"))
+    load = ("const position = require('./cursor.cjs');" if ext == "cjs"
+            else "import position from './cursor.mjs';")
+    entry.write_text(load + """
+        const left = {source: 'left', pos: 3, position};
+        const right = {pos: 5, source: 'right', position};
+        const answers = [];
+        for (let i = 0; i < 8; i++) {
+            const cursor = i % 2 ? right : left;
+            answers.push(cursor.position());
+            cursor.pos += 2;
+        }
+        let hits = 0;
+        Object.defineProperty(left, 'pos', {
+            configurable: true, get() { ++hits; return 41; }
+        });
+        answers.push(left.position());
+        delete left.pos;
+        Object.setPrototypeOf(left, {pos: 17});
+        answers.push(left.position());
+        left.pos = 29;
+        answers.push(left.position());
+        console.log(answers.join(','), hits);
+    """)
+    command = ("run", entry.name, "--policy", "balanced", "--frozen-modules")
+    report = invoke(*command, "--capture-replay")
+    dispatch = report["dispatch"]
+    assert dispatch["used_fallback_runtime"] is False
+    assert dispatch["captured_output"]["stdout"] == "3,5,5,7,7,9,9,11,41,17,29 1\n"
+    ticks = dispatch["engine_decision"]["instructions_executed"]
+    limited = invoke(*command, expected=False,
+                     config={"FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS": str(ticks // 2)})
+    assert "instruction budget" in limited["error"].lower()
+    assert limited["dispatch"]["captured_output"]["stdout"] == ""
+    check_argument_replay(native_project, tmp_path, report)
+
+
 def check_argument_replay(native_project, tmp_path, report):
     project, _, invoke = native_project
     dispatch = report["dispatch"]
