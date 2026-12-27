@@ -59,14 +59,115 @@ function readSource(root, name, remaining) {
   return {source, bytes: bytes.length, sha256: digest(bytes)};
 }
 
+// Each block has its own proof. Only immutable bindings declared earlier in
+// that block survive arbitrary statements. A loop may also read its private
+// counter and the accumulator initialized immediately before the loop.
+function inlineArithmetic(statements, edits, stats) {
+  const numbers = new Set();
+  const helpers = new Map();
+  const numeric = node => node && (
+    (node.type === 'Literal' && typeof node.value === 'number') ||
+    (node.type === 'Identifier' && numbers.has(node.name))
+  );
+  // Unary plus produces a Number or throws before the loop starts.
+  const initialized = node => numeric(node) || (node?.type === 'UnaryExpression' &&
+    (node.operator === '+' || (node.operator === '-' && numeric(node.argument))));
+  const singleLet = node => node?.type === 'VariableDeclaration' &&
+    node.kind === 'let' && node.declarations.length === 1 &&
+    node.declarations[0].id.type === 'Identifier' ? node.declarations[0] : null;
+
+  for (const [index, stmt] of statements.entries()) {
+    if (stmt.type === 'VariableDeclaration' && stmt.kind === 'const') {
+      for (const {id, init} of stmt.declarations) {
+        if (id.type !== 'Identifier' || id.name === 'arguments') continue;
+        if (initialized(init)) numbers.add(id.name);
+        if (!['ArrowFunctionExpression', 'FunctionExpression'].includes(init?.type) ||
+            init.async || init.generator || init.id ||
+            !init.params.every(p => p.type === 'Identifier' && p.name !== 'arguments') ||
+            new Set(init.params.map(p => p.name)).size !== init.params.length) continue;
+        const stmts = init.body.body;
+        if (init.expression) helpers.set(id.name, {params: init.params, expr: init.body});
+        else if (stmts.length === 1 && stmts[0].type === 'ReturnStatement' && stmts[0].argument) {
+          helpers.set(id.name, {params: init.params, expr: stmts[0].argument});
+        }
+      }
+    }
+    if (stmt.type !== 'ForStatement') continue;
+    const acc = singleLet(statements[index - 1]);
+    const counter = singleLet(stmt.init);
+    if (!acc || !counter || !initialized(acc.init) || !numeric(counter.init)) continue;
+    const name = acc.id.name;
+    const i = counter.id.name;
+    const {test, update, body} = stmt;
+    if (name === i || numbers.has(i) || helpers.has(i) ||
+        test?.type !== 'BinaryExpression' || !['<', '<=', '>', '>='].includes(test.operator) ||
+        test.left.type !== 'Identifier' || test.left.name !== i || !numeric(test.right) ||
+        update?.type !== 'UpdateExpression' || update.argument.type !== 'Identifier' ||
+        update.argument.name !== i) continue;
+
+    const step = body.type === 'BlockStatement' && body.body.length === 1 ? body.body[0] : body;
+    const assign = step.expression;
+    if (step.type !== 'ExpressionStatement' || assign.type !== 'AssignmentExpression' ||
+        !['=', '+=', '-=', '*=', '/=', '%='].includes(assign.operator) ||
+        assign.left.type !== 'Identifier' || assign.left.name !== name) continue;
+    const call = assign.right;
+    if (call.type !== 'CallExpression' || call.optional || call.callee.type !== 'Identifier') continue;
+    const fn = helpers.get(call.callee.name);
+    if (!fn || fn.params.length !== call.arguments.length ||
+        !call.arguments.every(a => numeric(a) ||
+          (a.type === 'Identifier' && (a.name === name || a.name === i)))) continue;
+
+    // Arguments are side-effect-free reads of Numbers, even after the
+    // first iteration. Preserve every operator, grouping and rounding step.
+    const args = new Map(fn.params.map((p, n) => [p.name, call.arguments[n]]));
+    const captures = new Map();
+    let remaining = 64;
+    function render(node) {
+      if (--remaining < 0) return null;
+      if (node.type === 'Identifier' && args.has(node.name)) {
+        const arg = args.get(node.name);
+        if (arg.end - arg.start > 1024) return null;
+        return arg.type === 'Identifier' ? arg.name : arg.raw;
+      }
+      if (numeric(node) && node.end - node.start <= 1024) {
+        if (node.type === 'Literal') return node.raw;
+        // The helper can still escape. Keep its original closure, but load
+        // each immutable numeric capture into a register before the loop.
+        if (!captures.has(node.name)) {
+          captures.set(node.name, prefix + 'Number' + stats.inlined + '_' + captures.size);
+        }
+        return captures.get(node.name);
+      }
+      if (node.type !== 'BinaryExpression' || !['+', '-', '*', '/', '%'].includes(node.operator)) {
+        return null;
+      }
+      const left = render(node.left);
+      const right = render(node.right);
+      return left && right ? '(' + left + ' ' + node.operator + ' ' + right + ')' : null;
+    }
+    const expression = render(fn.expr);
+    if (expression && Buffer.byteLength(expression) <= 1024) {
+      if (captures.size) {
+        const bindings = Array.from(captures, ([key, alias]) => alias + ' = ' + key);
+        edits.push([stmt.start, stmt.start, ';const ' + bindings.join(', ') + ';\n']);
+      }
+      edits.push([call.start, call.end, expression]);
+      stats.inlined++;
+    }
+  }
+}
+
 // Restrict references to the CommonJS wrapper parameters. In particular a
 // shadow binding or escaped require must never turn into a static import.
-function linkCalls(source, parse, resolve) {
+function linkCalls(source, parse, resolve, stats) {
   const edits = [];
   function visit(node, parent, inFunction) {
     if (!node || typeof node.type !== 'string') return;
     if (node.type === 'WithStatement' || node.type === 'ImportExpression') {
       throw new Error('unsupported ' + node.type);
+    }
+    if (stats && (node.type === 'Program' || node.type === 'BlockStatement')) {
+      inlineArithmetic(node.body, edits, stats);
     }
     if (node.type === 'Identifier') {
       const name = node.name;
@@ -80,7 +181,7 @@ function linkCalls(source, parse, resolve) {
           throw new Error('require must be a direct call with one string literal');
         }
         if (!/^node:[a-zA-Z0-9_/-]+$/.test(arg.value)) {
-          edits.push([node.start, node.end, resolve(arg.value)]);
+          edits.push([node.start, node.end, prefix + 'Load' + resolve(arg.value)]);
         }
       } else if (name === 'module') {
         if (parent.type !== 'MemberExpression' || parent.object !== node ||
@@ -107,7 +208,7 @@ function linkCalls(source, parse, resolve) {
   let start = 0;
   const chunks = [];
   for (const [from, to, target] of edits.sort((a, b) => a[0] - b[0])) {
-    chunks.push(source.slice(start, from), prefix + 'Load' + target);
+    chunks.push(source.slice(start, from), target);
     start = to;
   }
   return chunks.join('') + source.slice(start);
@@ -136,7 +237,7 @@ function __frankenLinkRun(fn, jobs) {
 __frankenLinkRun(module.exports, JSON.parse(process.argv[2]));
 `;
 
-function link(parse, entry, calls) {
+function link(parse, entry, calls, stats) {
   const root = path.dirname(path.resolve(entry));
   const modules = new Map();
   let remaining = maxBytes;
@@ -148,7 +249,7 @@ function link(parse, entry, calls) {
     const item = {id: modules.size, name, sha256};
     modules.set(name, item);
     try {
-      item.body = linkCalls(source, parse, specifier => add(localName(name, specifier)));
+      item.body = linkCalls(source, parse, specifier => add(localName(name, specifier)), stats);
     } catch (error) {
       throw new Error(name + ': ' + error.message);
     }
@@ -181,6 +282,7 @@ function link(parse, entry, calls) {
   chunks.push('__frankenLinkApply(__frankenLinkInit0, module.exports, [module.exports, module]);', '');
   if (calls) chunks.push(callsDriver);
   const artifact = chunks.join('\n');
+  if (stats && Buffer.byteLength(artifact) > maxBytes) throw new Error('oversized inline artifact');
   parse(artifact);
   return {artifact, inputs};
 }
@@ -189,13 +291,15 @@ try {
   const args = process.argv.slice(2);
   const calls = args[0] === '--calls';
   if (calls) args.shift();
+  const stats = args[0] === '--inline-arithmetic' ? {inlined: 0} : null;
+  if (stats) args.shift();
   const [acorn, entry, output] = args;
   if (args.length !== 3 || !output.endsWith('.cjs')) {
-    throw new Error('usage: node scripts/link_commonjs.cjs [--calls] ACORN_JS ENTRY.cjs OUTPUT.cjs');
+    throw new Error('usage: node scripts/link_commonjs.cjs [--calls] [--inline-arithmetic] ACORN_JS ENTRY.cjs OUTPUT.cjs');
   }
-  const {artifact, inputs} = link(parser(acorn), entry, calls);
+  const {artifact, inputs} = link(parser(acorn), entry, calls, stats);
   fs.writeFileSync(output, artifact, {flag: 'wx', mode: 0o600});
-  console.log(JSON.stringify({sha256: digest(artifact), inputs}));
+  console.log(JSON.stringify({sha256: digest(artifact), inputs, ...stats}));
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

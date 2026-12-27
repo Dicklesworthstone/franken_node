@@ -656,6 +656,120 @@ def test_signed_rewrite_verification_and_pinned_rollback(project_cli):
     assert "applied rewrite" in verify(expected=False)["reason"]
 
 
+@pytest.fixture
+def prepare_builtins(tmp_path, runtime_binary, native_project):
+    if sys.platform != "linux":
+        pytest.skip("native factory persistence requires Linux")
+    project, owner, _ = native_project
+
+    def prepare(out, entry="report.cjs", *, expected=True, config=None):
+        result = subprocess.run(
+            [sys.executable, "-I", ROOT / "scripts/prepare_builtins.py", project, entry,
+             "--binary", runtime_binary, "--out-dir", out],
+            cwd=tmp_path, env=cli_environment(owner, tmp_path) | (config or {}),
+            text=True, capture_output=True, timeout=90,
+        )
+        assert result.returncode == (0 if expected else 1), result.stderr
+        if expected:
+            return json.loads(result.stdout)
+        assert result.stdout == ""
+        return result.stderr
+
+    return prepare
+
+
+def test_prepare_builtins_reuses_factories_across_projects(native_project, tmp_path, prepare_builtins):
+    project, owner, invoke = native_project
+    (project / "reader.cjs").write_text(
+        "module.exports = require('node:fs').readFileSync;\n"
+    )
+    (project / "report.cjs").write_text(
+        "const read = require('./reader.cjs');\n"
+        "const fs = require('fs'); const path = require('node:path');\n"
+        "console.log(fs.readFileSync === read, read(path.join('.', 'input'), 'utf8'));\n"
+    )
+    # The file doesn't exist yet. Executing the target would fail and leave
+    # a receipt in the application's state directory.
+    out = tmp_path / "load factories"
+    graph = invoke("verify", "source-graph", ".", "report.cjs", expected=False)
+    report = prepare_builtins(out)
+    assert report["input_hash"] == graph["input_hash"]
+    assert [r["modules"] for r in report["runs"]] == [["fs"], ["path"]]
+    assert not list((project / ".franken-node/state/execution-receipts").glob("*/*.json"))
+    assert out.stat().st_mode & 0o777 == 0o700
+    receipts = set()
+    for run in report["runs"]:
+        receipt = Path(run["receipt"])
+        assert receipt.resolve().is_relative_to(out)
+        saved = json.loads(receipt.read_bytes())
+        assert saved["runtime_used"] == "franken_engine"
+        assert saved["exit_code"] == 0
+        receipts.add(saved["receipt_id"])
+    assert len(receipts) == 2
+    store = owner / "state/franken-node/runtime-evidence/native-ir3-v3"
+
+    def records():
+        return {p.name: (p.stat().st_ino, sha256(p)) for p in store.glob("*.frkncir3")}
+
+    prepared = records()
+    assert len(prepared) >= 2
+    for value in ("first", "different"):
+        (project / "input").write_text(value)
+        result = invoke("run", "report.cjs", "--runtime", "franken-engine", "--policy", "balanced")
+        dispatch = result["dispatch"]
+        assert dispatch["captured_output"]["stdout"] == f"true {value}\n"
+        effect, = dispatch["host_effect_ledger"]["entries"]
+        assert effect["receipt"]["effect_kind"] == "fs_read"
+        assert effect["receipt"]["policy_outcome"]["outcome"] == "allowed"
+        assert records() == prepared
+        receipts.add(result["receipt"]["receipt_id"])
+    assert len(receipts) == 4
+    assert "File exists" in prepare_builtins(out, expected=False)
+    assert records() == prepared
+
+
+def test_prepare_builtins_refuses_unknown_graphs_and_disabled_cache(
+        native_project, tmp_path, prepare_builtins):
+    project, owner, _ = native_project
+    entry = project / "report.cjs"
+    out = tmp_path / "receipts"
+    entry.write_text("throw Error('must never execute');\n")
+    assert prepare_builtins(out)["runs"] == []
+    entry.write_text("require('fs');\n")
+    assert "cache enabled" in prepare_builtins(
+        out, expected=False, config={"FRANKEN_NATIVE_CACHE": "off"},
+    )
+    assert "replay capture" in prepare_builtins(
+        out, expected=False, config={"FRANKEN_NODE_RUNTIME_CAPTURE_REPLAY": "yes"},
+    )
+    assert "outside" in prepare_builtins(
+        out, expected=False, config={"XDG_STATE_HOME": str(project / "state")},
+    )
+    assert "outside" in prepare_builtins(project / "overlap", expected=False)
+    assert not (project / "overlap").exists()
+    for source in ("require('./missing.cjs')", "require(process.argv[2])",
+                   "require('node:child_process')", "require('node:fs/../../wrong')"):
+        entry.write_text(f"require('fs'); {source};\n")
+        assert "preparation failed" in prepare_builtins(out, expected=False)
+    assert not out.exists()
+    assert not (owner / "state/franken-node/runtime-evidence/native-ir3-v3").exists()
+
+
+def test_prepare_builtins_checks_all_export_groups(native_project, tmp_path, prepare_builtins):
+    project, _, _ = native_project
+    modules = (
+        "assert assert/strict buffer events fs fs/promises path path/posix path/win32 "
+        "stream stream/consumers stream/promises stream/web string_decoder util util/types"
+    ).split()
+    (project / "report.cjs").write_text(
+        "".join(f"require('node:{module}');\n" for module in modules)
+        + "throw Error('application ran');\n"
+    )
+    report = prepare_builtins(tmp_path / "library")
+    assert sorted(m for run in report["runs"] for m in run["modules"]) == modules
+    assert len({run["receipt"] for run in report["runs"]}) == len(report["runs"])
+
+
 @pytest.mark.parametrize("bundled", [False, True], ids=["module-graph", "single-entry"])
 def test_frozen_verifier_dependency_preserves_live_effects_limits_and_replay(native_project, bundled):
     project, owner, invoke = native_project
@@ -1342,8 +1456,10 @@ def link_commonjs():
     node = shutil.which("node")
     assert node, "the offline CommonJS linker needs Node"
 
-    def link(entry, output, error=None, *, acorn=parser, calls=False):
+    def link(entry, output, error=None, *, acorn=parser, calls=False, inline=False):
         options = ["--calls"] if calls else []
+        if inline:
+            options.append("--inline-arithmetic")
         result = subprocess.run(
             [node, ROOT / "scripts/link_commonjs.cjs", *options, acorn, entry, output],
             capture_output=True, text=True, timeout=15,
@@ -1360,6 +1476,128 @@ def link_commonjs():
         return manifest
 
     return link
+
+
+def test_linked_arithmetic_native_limits_and_replay(native_project, tmp_path, link_commonjs):
+    project, _, invoke = native_project
+    entry = project / "source.cjs"
+    entry.write_text("""
+        const score = require('./score.cjs');
+        console.log(score(75000, 13));
+    """)
+    (project / "score.cjs").write_text("""
+        module.exports = function score(length, seed) {
+            const n = +length, m = 37;
+            const advance = (x, y, d) => (x * m + y * y) % d;
+            let total = +seed;
+            for (let i=0; i<n; i++) { total = advance(total, i, 10103); }
+            return total;
+        };
+    """)
+    plain = project / "ordinary.cjs"
+    built = project / "linked.cjs"
+    assert "inlined" not in link_commonjs(entry, plain)
+    assert link_commonjs(entry, built, inline=True)["inlined"] == 1
+    total = 13
+    for i in range(75000):
+        total = (total * 37 + i * i) % 10103
+    counts = []
+    for path in (plain, built):
+        command = ("run", path.name, "--runtime", "franken-engine", "--frozen-modules")
+        report = invoke(*command, "--capture-replay")
+        dispatch = report["dispatch"]
+        assert dispatch["captured_output"]["stdout"] == f"{total}\n"
+        assert dispatch["used_fallback_runtime"] is False
+        counts.append(dispatch["engine_decision"]["instructions_executed"])
+    assert 0 < counts[1] < counts[0]
+    limited = invoke(*command, expected=False,
+                     config={"FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS": str(counts[1] // 2)})
+    assert "instruction budget" in limited["error"].lower()
+    assert limited["dispatch"]["captured_output"]["stdout"] == ""
+    check_argument_replay(native_project, tmp_path, report)
+
+
+def test_linked_arithmetic_preserves_numbers_and_declines_effects(tmp_path, link_commonjs):
+    entry = tmp_path / "source.cjs"
+    built = tmp_path / "output.cjs"
+    entry.write_text("""
+        // 🍐 UTF-16 offsets, reordered arguments and nested subtraction
+        const step = function(a,b) { return b - (a - 0.125); };
+        let sum = 0;
+        for (let i=7; i>=0; --i) sum += step(i, sum);
+        console.log(sum);
+        const negate = x => x * 0;
+        let z = -4;
+        for (let k=0; k<1; ++k) z = negate(z);
+        console.log(Object.is(z, -0));
+        const bad = x => x / 0;
+        let v = 0;
+        for (let i=0; i<1; ++i) v = bad(v);
+        console.log(Number.isNaN(v));
+        let seen = 0;
+        const effect = x => x + (++seen);
+        let value = 0;
+        for (let i=0; i<3; ++i) value = effect(i);
+        console.log(value, seen);
+        const twice = x => x + x;
+        let count = 0;
+        for (let i=0; i<2; ++i) count = twice(++seen);
+        console.log(count, seen);
+        const obj = {valueOf() { ++seen; return 10; }};
+        let other = obj;
+        for (let i=0; i<1; ++i) other = twice(other);
+        console.log(other, seen);
+        const outer = 13;
+        const capture = x => x + outer;
+        let local = 1;
+        for (let outer=0; outer<2; ++outer) local = capture(local);
+        console.log(local);
+        let calls = 0;
+        try {
+            const shadow = x => x - 1;
+            let a = 0;
+            for (let shadow=0; shadow<1; ++shadow) a = shadow(a);
+        } catch (e) { calls += e instanceof TypeError; }
+        console.log(calls);
+    """)
+    assert link_commonjs(entry, built, inline=True)["inlined"] == 3
+    expected = 0
+    for i in reversed(range(8)):
+        expected += expected - (i - 0.125)
+    for path in (entry, built):
+        result = subprocess.run(["node", path], capture_output=True, text=True, check=True, timeout=10)
+        assert result.stdout == f"{expected}\ntrue\ntrue\n5 3\n10 5\n20 7\n27\n1\n"
+
+
+def test_linked_arithmetic_leaves_observable_reads_and_mutations(tmp_path, link_commonjs):
+    entry = tmp_path / "source.cjs"
+    built = tmp_path / "output.cjs"
+    entry.write_text("""
+        let hits = 0;
+        const obj = {get value() { return ++hits; }};
+        const add = (a, b) => a + b;
+        let s = 0;
+        for (let i=0; i<3; ++i) s = add(s, obj.value);
+        console.log(s, hits);
+        const withDefault = (x, y = ++hits) => x + y;
+        let t = 0;
+        for (let i=0; i<2; ++i) t = withDefault(t);
+        console.log(t, hits);
+        let mutable = x => x * 2;
+        mutable = x => x - 1;
+        let u = 5;
+        for (let i=0; i<2; ++i) u = mutable(u);
+        console.log(u);
+        const odd = x => x + 1;
+        let v = 0;
+        for (let i=0; i<2; ++i) { v = odd(v); v = String(v); }
+        console.log(v);
+    """)
+    assert link_commonjs(entry, built, inline=True)["inlined"] == 0
+    plain = tmp_path / "ordinary.cjs"
+    link_commonjs(entry, plain)
+    assert built.read_bytes() == plain.read_bytes()
+    assert subprocess.check_output(["node", built], timeout=10) == b"6 3\n9 5\n3\n11\n"
 
 
 def test_supervised_calls_snapshot_order_and_replay(

@@ -10086,6 +10086,41 @@ record sends the worker through normal compilation. Application sources,
 live exports, file contents, permission decisions and receipts stay out
 of these records.
 
+#### Preparing builtins before a first launch
+
+On Linux, [prepare_builtins.py](scripts/prepare_builtins.py) reads an
+application's static source graph and loads the requested standard modules
+in parallel. Use the same account, executable and state directory as the
+application. This example assumes an initialized application in a separate
+directory and a checkout in the current directory.
+
+```bash
+python3 -I scripts/prepare_builtins.py "$HOME/invoices" daily.cjs \
+  --out-dir "$HOME/invoice-preparation" --jobs 3
+(cd "$HOME/invoices" && franken-node run daily.cjs --runtime franken-engine --json)
+```
+
+Choose a fresh output directory outside the application. It contains
+private, initialized projects with their own signing material and run
+receipts. Keep it private. The tool never launches the application.
+It groups related imports such as `fs` and `node:fs/promises`, then runs
+fixed CommonJS programs that inspect the types of known exports. Each
+program has to finish in the native engine with an empty host-effect ledger.
+The JSON output lists the graph hash, module groups and receipt paths.
+No requested builtins means an empty run list.
+
+The selection covers file, stream, event, string decoder, utility, path,
+buffer and assertion modules. An unresolved dependency, a computed
+request the graph cannot resolve or a builtin outside the tool's list
+stops preparation. Reuse depends on the compiler context and cache
+validation at launch. A preparation receipt proves that a loader ran.
+The application still needs its own admission, permissions and receipt.
+
+This is most useful on a fresh installation with several expensive
+independent imports. A single import can take longer overall once you
+count the extra process and graph scan. Skip this step when the cache is
+already warm or the application runs with cache reuse disabled.
+
 #### Reusing compiled dependencies in a fresh worker
 
 On Linux a frozen application can also reuse the compiler's work when
@@ -10283,6 +10318,54 @@ tree and choose a fresh output name each time. Rebuild when any input changes.
   `module.exports`, reserves identifiers beginning with `__frankenLink`
   and rejects unsupported wrapper references. Stack locations and the
   entry path in `process.argv` refer to the artifact.
+
+#### Keeping a numeric loop in the native evaluator
+
+A helper call on every iteration can keep an otherwise simple calculation
+in the general interpreter. For public numeric inputs, the linker's
+`--inline-arithmetic` option can substitute the helper's expression at the
+call site. This gives the engine a chance to evaluate the loop in groups
+of iterations. The linker leaves the calculation itself to the runtime.
+
+Save this example as `series.cjs` in an initialized project. It computes a
+sum of squares with a running remainder.
+
+```js
+function series(length, divisor) {
+  const n = +length, d = +divisor;
+  const addSquare = (s, i) => (s + i * i) % d;
+  let total = 0;
+  for (let i = 0; i < n; ++i) total = addSquare(total, i);
+  return total;
+}
+console.log(series(12000000, 1000003));
+```
+
+```bash
+node "$FRANKEN_NODE_REPO/scripts/link_commonjs.cjs" --inline-arithmetic \
+  "$FRANKEN_NODE_ACORN_JS" series.cjs calculate.cjs
+franken-node run calculate.cjs --runtime franken-engine --console-only
+```
+
+The manifest reports `"inlined":1` and the program prints `983797`.
+The helper keeps its original closure. The generated code copies the
+immutable value of `d` into a local constant before the loop so the
+worker can use it without reading the closure on each iteration. The
+loop computes the same expression in the same order. The worker decides
+at runtime whether the values fit a fast path.
+
+The linker looks in one block for a `const` arrow or anonymous function
+with a single arithmetic return, a numeric `let` accumulator immediately
+before a counted `for` loop and a single assignment in the loop. Arguments
+must be numeric literals or known numeric bindings. A unary plus in an
+initializer makes conversion explicit. The linker never adds one.
+Getters, unknown coercions, reassigned helpers and calls with side effects
+stay in the source. Check the manifest for the number of substitutions.
+
+Review the artifact as its own program. Function source text, call frames
+and instruction counts can differ. The worker applies budgets and records
+replay against the generated program. For short runs, process startup
+and linking can cost more than the saved calls.
 
 ### Processing a batch in one supervised run
 
