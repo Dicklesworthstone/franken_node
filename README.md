@@ -9807,6 +9807,12 @@ parse without a reviver can supply a layout for the next parse.
 The engine copies the fields and redirects each reference to a fresh
 child. A write through an alias invalidates the affected layout.
 
+When the two trees occupy separate heap chunks, the engine reserves
+space for consecutive objects together. It stops at either chunk boundary
+and checks cancellation before copying each object. If a reference leads
+outside the original tree, the engine discards the partial copy and reads
+the document normally.
+
 After a second traversal verifies all the data references, the garbage
 collector can preserve a saved rendering if every object in its range
 survives. It checks the parsed copy separately. The saved information
@@ -10275,6 +10281,12 @@ catalog query. Both paths still inspect the applicable drain rows and
 enforce capacity. The private file checks, signed records and durable
 commit remain part of the launch time.
 
+Both the inventory and the evidence ledger use write-ahead logs.
+Opening them includes checking the frames accumulated since the last
+checkpoint. Development builds compile the WAL decoder at optimization
+level 2 so each four-byte read can be inlined. Use `release-perf` for
+comparisons with another runtime.
+
 When `run` discovers its configuration automatically, it reads the file
 again to locate the receipt signing key. It reuses the parsed TOML only
 when the bytes match. It resolves the signing settings again and reads
@@ -10572,6 +10584,68 @@ the submitted work in order. Exiting the context drains accepted work.
 If the supervisor dies by signal or exceeds the client's outer timeout
 (six minutes by default), the client stops and refuses queued work.
 Check the run outcome before submitting those inputs again.
+
+### Keeping a CommonJS module loaded between dependent calls
+
+When the next input depends on the previous answer, a batch cannot
+collect both in advance. [`ResidentCalls`](scripts/supervised_calls.py)
+keeps one standalone `frankenctl` process open. The module loads once
+and its exports share a heap, module state and timers.
+
+Use this interface for a reviewed program with public arguments in
+one trust domain. **It runs outside the franken-node supervisor.** It
+does not apply project admission policy or issue product receipts.
+Use [`SupervisedCalls`](#sharing-a-launch-across-concurrent-python-calls)
+when those guarantees are required.
+
+Save this module as `score.cjs`. Its second call will use the first
+call's result as its starting value.
+
+```js
+exports.score = function (seed, count, modulus) {
+  let total = seed;
+  for (let i = 0; i < count; ++i) total = (total + i * i) % modulus;
+  return total;
+};
+```
+
+Run the following with Python 3.11 or later, the repository on
+`PYTHONPATH` and the sibling engine's `frankenctl` on `PATH`. Choose a
+fresh output directory for each session.
+
+```python
+import asyncio
+from scripts.supervised_calls import ResidentCalls
+
+async def main():
+    async with ResidentCalls("score.cjs", "score-run") as calls:
+        first = await calls.call("score", 7, 1000000, 1000003, budget=10000000)
+        second = await calls.call("score", first, 960173, 700001, budget=10000000)
+    print(first, second)  # 999996 526625
+
+asyncio.run(main())
+```
+
+Calls execute one at a time. Return one JSON value and keep the console
+quiet. Each call defaults to 100,000 instructions and a 30-second
+timeout. The client accepts up to 64 KiB per request, 4 MiB of requests
+and 4,096 calls per session. A timeout, cancellation in flight, exception
+or invalid reply ends the session without retrying the call.
+
+The client checks the chain of requests and replies as they arrive.
+Treat results as provisional until the context exits with
+`calls.completed` true. At that point the client has matched the chain
+and every request against `score-run/report.json`. To re-execute the
+session with its accompanying public trust snapshot, run
+
+```bash
+frankenctl replay run --trace score-run/report.json --mode strict \
+  --trust-snapshot score-run/trust.json \
+  --expected-trust-digest "$(jq -r .evidence_trust_snapshot_digest score-run/report.json)"
+```
+
+This checks local reproducibility. For independent verification, obtain
+the expected trust digest from a trusted source outside the report.
 
 ### Live runtime benchmarks
 

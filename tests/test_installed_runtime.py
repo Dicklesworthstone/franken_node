@@ -1723,6 +1723,169 @@ def test_linked_arithmetic_leaves_observable_reads_and_mutations(tmp_path, link_
     assert subprocess.check_output(["node", built], timeout=10) == b"6 3\n9 5\n3\n11\n"
 
 
+@pytest.fixture
+def resident_engine(tmp_path, monkeypatch):
+    explicit = os.environ.get("FRANKENCTL_BIN")
+    binary = shutil.which(explicit or "frankenctl")
+    if not explicit and not binary:
+        pytest.skip("set FRANKENCTL_BIN to a release frankenctl with --calls")
+    assert binary, f"FRANKENCTL_BIN is not executable: {explicit}"
+    monkeypatch.setenv("FRANKENENGINE_STATE_DB", str(tmp_path / "engine.db"))
+    return binary
+
+
+def test_resident_calls_keep_state_check_replies_and_replay(tmp_path, resident_engine):
+    from scripts.supervised_calls import CallError, ResidentCalls, _public_answer
+
+    entry = tmp_path / "steps.cjs"
+    entry.write_text("""
+        let total = 0;
+        exports.add = n => total += n;
+        exports.inspect = label => ({value: total, label, rate: 1.9e-7});
+        exports.empty = () => null;
+    """)
+    client = ResidentCalls(entry, tmp_path / "session", binary=resident_engine)
+
+    async def run():
+        async with client:
+            assert await client.call("add", 3) == 3
+            with pytest.raises(ValueError):
+                await client.call("add", float("nan"))
+            with pytest.raises(ValueError):
+                await client.call("add", 1, budget=0)
+            with pytest.raises(ValueError):
+                await client.call("inspect", "🍐" * 17_000)
+            assert await asyncio.gather(client.call("add", 4), client.call("add", 6)) == [7, 13]
+            assert await client.call("empty") is None
+            assert await client.call("inspect", "🍐\n") == {
+                "value": 13, "label": "🍐\n", "rate": 1.9e-7,
+            }
+            assert not client.completed
+        assert client.completed
+        with pytest.raises(RuntimeError):
+            await client.call("add", 1)
+
+    asyncio.run(run())
+    report = json.loads(client.report_path.read_bytes())
+    records = report["replay_input"]["calls"]["records"]
+    assert [row["call"]["export"] for row in records] == ["add"] * 3 + ["empty", "inspect"]
+    assert report["calls"] == {"calls": 5, "head": records[-1]["head"]}
+    replay = subprocess.run(
+        [resident_engine, "replay", "run", "--trace", client.report_path, "--mode", "strict",
+         "--trust-snapshot", client.trust_path,
+         "--expected-trust-digest", report["evidence_trust_snapshot_digest"]],
+        capture_output=True, check=True, timeout=30,
+    )
+    proof = json.loads(replay.stdout)
+    assert proof["complete"] is True and proof["evidence_authenticated"] is True
+    assert proof["replay_kind"] == "reexecution" and proof["divergence_count"] == 0
+
+    # Bind the value as well as the request to the actual first chain head.
+    first = records[0]
+    answer = dict(id=0, index=0, outcome="returned", value=3, label="Public", open=True,
+                  instructions=first["instructions"], head=first["head"])
+
+    def decode(**changes):
+        frame = json.dumps(answer | changes, separators=(",", ":")).encode()
+        return _public_answer(frame, 0, first["call"], "")
+
+    assert decode() == (3, first)
+    for edit in (dict(value=4), dict(id=True), dict(label="Internal"), dict(open=False),
+                 dict(head=records[-1]["head"]), dict(instructions=first["instructions"] + 1)):
+        with pytest.raises(CallError):
+            decode(**edit)
+
+    frame = json.dumps(answer, separators=(",", ":")).encode()
+    for bad in (b'NaN', b'{"a":1,"a":2}', b'3,"value":3'):
+        with pytest.raises(CallError):
+            _public_answer(frame.replace(b'"value":3', b'"value":' + bad), 0, first["call"], "")
+
+    wrong_index = tmp_path / "wrong-index.json"
+    records[0]["index"] = False
+    wrong_index.write_text(json.dumps(report))
+    client.report_path = wrong_index
+    with pytest.raises(CallError, match="does not match"):
+        client._check_report()
+    records[0]["index"] = 0
+
+    changed = tmp_path / "incomplete.json"
+    records.pop()
+    changed.write_text(json.dumps(report))
+    client.report_path = changed
+    with pytest.raises(CallError, match="does not match"):
+        client._check_report()
+
+
+def test_resident_calls_empty_session_and_failures(tmp_path, resident_engine):
+    from scripts.supervised_calls import CallError, ResidentCalls
+
+    entry = tmp_path / "failure.cjs"
+    entry.write_text("""
+        exports.nothing = () => undefined;
+        exports.problem = () => { throw new Error('test'); };
+        exports.noisy = () => { console.log(7); return 42; };
+    """)
+
+    async def run():
+        async with ResidentCalls(entry, tmp_path / "unused", binary=resident_engine) as empty:
+            pass
+        assert empty.completed
+        assert json.loads(empty.report_path.read_bytes())["calls"]["calls"] == 0
+        for export in ("nothing", "problem", "noisy", "missing"):
+            async with ResidentCalls(entry, tmp_path / export, binary=resident_engine) as client:
+                with pytest.raises(CallError):
+                    await client.call(export)
+                with pytest.raises(RuntimeError):
+                    await client.call("problem")
+            assert not client.completed and client._process.returncode is not None
+        with pytest.raises(FileExistsError):
+            async with ResidentCalls(entry, tmp_path / "unused", binary=resident_engine):
+                pytest.fail("must preserve the existing run")
+
+    asyncio.run(run())
+
+
+def test_resident_calls_cancel_in_flight_without_reusing_a_reply(tmp_path, resident_engine):
+    from scripts.supervised_calls import CallError, ResidentCalls
+
+    entry = tmp_path / "loop.cjs"
+    entry.write_text("exports.loop = () => { while (true) {} };")
+
+    async def run():
+        async with ResidentCalls(entry, tmp_path / "cancel", binary=resident_engine) as client:
+            task = asyncio.create_task(client.call("loop", budget=10_000_000_000))
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            with pytest.raises(RuntimeError):
+                await client.call("loop")
+        assert client._process.returncode is not None and not client.completed
+        async with ResidentCalls(entry, tmp_path / "timeout", binary=resident_engine,
+                                 timeout=0.01) as client:
+            with pytest.raises(TimeoutError):
+                await client.call("loop", budget=10_000_000_000)
+        assert client._process.returncode is not None and not client.completed
+
+        client = ResidentCalls(entry, tmp_path / "busy", binary=resident_engine)
+        busy = None
+
+        async def close_while_busy():
+            nonlocal busy
+            async with client:
+                busy = asyncio.create_task(client.call("loop", budget=10_000_000_000))
+                await asyncio.sleep(0)
+                asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.create_task(close_while_busy())
+        with pytest.raises(CallError):
+            await busy
+        assert client._process.returncode is not None and not client.completed
+
+    asyncio.run(run())
+
+
 def test_supervised_calls_snapshot_order_and_replay(
     native_project, runtime_binary, tmp_path, link_commonjs,
 ):
