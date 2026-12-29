@@ -4814,6 +4814,14 @@ mod engine {
                 .map_err(|error| format!("invalid captured runtime settings: {error}"))?;
             match self.ambient_authority {
                 AmbientAuthorityGrant::DenyAll => {}
+                // Native dispatch only captures DenyAll or TrustedProcessShape.
+                // An envelope cannot opt into a broader ambient name policy.
+                AmbientAuthorityGrant::CheckedAtUse => {
+                    return Err(
+                        "native replay does not support checked-at-use ambient authority"
+                            .to_string(),
+                    );
+                }
                 AmbientAuthorityGrant::TrustedProcessShape => {
                     // This is an exhaustive match over supported engine grants:
                     // adding another grant requires a replay policy decision.
@@ -13392,6 +13400,23 @@ port1.postMessage(value);"#,
                         "expected exception provenance rejection, got: {err}"
                     );
                 }
+            });
+        }
+
+        #[test]
+        fn native_replay_rejects_uncaptured_authority_mode_bd_ucnom() {
+            on_native_stack(|| {
+                let root = tempfile::tempdir().unwrap();
+                let capture = record(root.path(), "console.log(42);");
+                let mut payload: NativeReplayPayload =
+                    serde_json::from_str(&capture.payload_json).unwrap();
+                payload.validate().expect("native capture validates");
+                payload.ambient_authority = AmbientAuthorityGrant::CheckedAtUse;
+                let error = payload.validate().unwrap_err();
+                assert!(
+                    error.contains("checked-at-use ambient authority"),
+                    "{error}"
+                );
             });
         }
 

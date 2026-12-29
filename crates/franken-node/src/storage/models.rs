@@ -1737,6 +1737,17 @@ fn describe_schema_operation(op: &sqlmodel_schema::diff::SchemaOperation) -> Str
         SchemaOperation::AlterColumnDefault { table, column, .. } => {
             format!("column_default_drift:{table}.{column}")
         }
+        SchemaOperation::AlterSqliteColumnCollation {
+            table_info,
+            column,
+            from_collation,
+            to_collation,
+        } => format!(
+            "column_collation_drift:{}.{column}:{}->{}",
+            table_info.name,
+            from_collation.as_deref().unwrap_or("BINARY"),
+            to_collation.as_deref().unwrap_or("BINARY")
+        ),
         SchemaOperation::AlterMysqlColumn {
             from,
             to,
@@ -3227,6 +3238,28 @@ mod tests {
         assert!(audit.is_drift_free, "{:?}", audit.operations_summary);
         assert_eq!(audit.event_code, EVENT_SQLMODEL_ROUND_TRIP_PASS);
         assert_eq!(audit.operation_count, 0);
+    }
+
+    #[test]
+    fn audit_reports_sqlite_collation_direction_bd_ucnom() {
+        let expected = expected_telemetry_store_schema();
+        let mut observed = expected.clone();
+        let column = observed
+            .tables
+            .get_mut("adapter_store")
+            .unwrap()
+            .columns
+            .iter_mut()
+            .find(|c| c.name == "updated_at")
+            .unwrap();
+        column.sqlite_collation = Some("NOCASE".into());
+        let audit = audit_database_schema("telemetry", &observed, &expected);
+        assert!(!audit.is_drift_free);
+        assert_eq!(
+            audit.operations_summary,
+            ["column_collation_drift:adapter_store.updated_at:NOCASE->BINARY"]
+        );
+        assert!(!audit.remediation_ddl.is_empty());
     }
 
     #[test]
