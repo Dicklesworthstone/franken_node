@@ -59,18 +59,63 @@ function readSource(root, name, remaining) {
   return {source, bytes: bytes.length, sha256: digest(bytes)};
 }
 
-// Distribute independent scalar updates over identical counted ranges.
+// In a zero-based loop, a branch i % m === r visits exactly the indices
+// k*m+r. Keep one step per residue. A final else must name just one lane.
+function periodicSteps(loop, counter, branches) {
+  if (loop.init.declarations[0].init.value !== 0 || loop.test.operator !== '<') return;
+  const lanes = new Map();
+  let period;
+  const add = (r, statement) => {
+    if (statement.type === 'BlockStatement') {
+      if (statement.body.length !== 1) return false;
+      statement = statement.body[0];
+    }
+    if (lanes.has(r) || lanes.size >= 4) return false;
+    lanes.set(r, statement);
+    return true;
+  };
+  for (let branch of branches) {
+    if (branch.type !== 'IfStatement') return;
+    while (branch) {
+      if (branch.type !== 'IfStatement') {
+        if (branches.length !== 1 || lanes.size !== period - 1) return;
+        let r = 0;
+        while (lanes.has(r)) ++r;
+        if (!add(r, branch)) return;
+        break;
+      }
+      const {test, consequent, alternate} = branch;
+      const mod = test.left;
+      if (test.type !== 'BinaryExpression' || test.operator !== '===' ||
+          mod.type !== 'BinaryExpression' || mod.operator !== '%' ||
+          mod.left.type !== 'Identifier' || mod.left.name !== counter ||
+          mod.right.type !== 'Literal' || !Number.isSafeInteger(mod.right.value) ||
+          test.right.type !== 'Literal' || !Number.isSafeInteger(test.right.value)) return;
+      period ??= mod.right.value;
+      const r = test.right.value;
+      if (period < 2 || period !== mod.right.value || r < 0 || r >= period ||
+          !add(r, consequent)) return;
+      branch = alternate;
+    }
+  }
+  return {period, lanes};
+}
+
+// Distribute independent scalar updates over counted ranges.
 // Neither the repeated header nor a reordered assignment may call guest
 // code. In particular a later initializer must not mutate an earlier total.
 function splitReductions(source, statements, index, counter, numeric) {
   const loop = statements[index];
-  const steps = loop.body.body;
-  if (loop.body.type !== 'BlockStatement' || steps.length < 2 || steps.length > 4 ||
-      loop.body.start - loop.start > 1024 ||
+  const body = loop.body.type === 'BlockStatement' ? loop.body.body : [loop.body];
+  if (!body.length || body.length > 4 || loop.body.start - loop.start > 1024 ||
       (loop.test.operator.startsWith('<') ? '++' : '--') !== loop.update.operator) return;
+  const periodic = body[0].type === 'IfStatement' && periodicSteps(loop, counter, body);
+  if (!periodic && body.length < 2) return;
+  const steps = periodic ? periodic.lanes : body;
+  const count = periodic ? steps.size : steps.length;
 
   const totals = new Set();
-  for (let k = index - 1; k >= 0 && totals.size < steps.length; --k) {
+  for (let k = index - 1; k >= 0 && totals.size < count; --k) {
     const decl = statements[k];
     if (decl.type !== 'VariableDeclaration' || decl.kind !== 'let') return;
     for (const {id, init} of decl.declarations) {
@@ -80,29 +125,61 @@ function splitReductions(source, statements, index, counter, numeric) {
       totals.add(id.name);
     }
   }
-  if (totals.size !== steps.length) return;
+  if (totals.size !== count) return;
 
   const header = source.slice(loop.start, loop.body.start);
   const loops = [];
-  for (const step of steps) {
+  const p = prefix + 'Lane';
+  for (const [r, step] of steps.entries()) {
     const expr = step.expression;
     if (step.type !== 'ExpressionStatement' || expr.type !== 'AssignmentExpression' ||
         !['=', '+=', '-=', '*=', '/=', '%='].includes(expr.operator) ||
         expr.left.type !== 'Identifier' || !totals.delete(expr.left.name)) return;
     let remaining = 64;
     let readsTotal = expr.operator !== '=';
-    function pure(node) {
+    const reads = [];
+    const pure = node => {
       if (--remaining < 0) return false;
       if (numeric(node)) return true;
       if (node.type === 'Identifier') {
+        if (node.name === counter) reads.push(node);
         if (node.name === expr.left.name) readsTotal = true;
         return node.name === counter || node.name === expr.left.name;
       }
       return node.type === 'BinaryExpression' && ['+', '-', '*', '/', '%'].includes(node.operator) &&
         pure(node.left) && pure(node.right);
-    }
+    };
     if (!pure(expr.right) || !readsTotal) return;
-    loops.push(header + '{' + source.slice(step.start, step.end) + '\n}');
+    if (!periodic) {
+      loops.push(header + '{' + source.slice(step.start, step.end) + '\n}');
+      continue;
+    }
+    // Rewrite only proved reads. Keep every operator and rounding point
+    // in the original update, including parentheses and repeated reads.
+    const i = p + 'Index';
+    const value = '(' + i + ' * ' + periodic.period + ' + ' + r + ')';
+    let update = '';
+    let cursor = step.start;
+    for (const read of reads) {
+      update += source.slice(cursor, read.start) + value;
+      cursor = read.end;
+    }
+    update += source.slice(cursor, step.end);
+    const end = p + 'End' + r;
+    loops.push(`const ${end} = ${p}Full + (${r} < ${p}Tail ? 1 : 0);`,
+      `for (let ${i} = 0; ${i} < ${end}; ++${i}) {\n${update}\n}`);
+  }
+  if (periodic) {
+    // Subtract the remainder first. All visited indices and all partial
+    // products in the reconstruction are exact nonnegative safe integers.
+    const cap = loop.test.right;
+    const n = source.slice(cap.start, cap.end);
+    return [
+      `if (${n} >= 0 && ${n} <= 9007199254740991 && ${n} % 1 === 0) {`,
+      `const ${p}Tail = ${n} % ${periodic.period};`,
+      `const ${p}Full = (${n} - ${p}Tail) / ${periodic.period};`,
+      ...loops, '} else {', source.slice(loop.start, loop.end), '}',
+    ].join('\n');
   }
   return loops.join('\n');
 }
@@ -215,20 +292,180 @@ function optimizeArithmetic(source, statements, edits, stats) {
   }
 }
 
+// Recognize a closed numeric recurrence, never a particular sequence.
+// Every recursive edge must decrease a coordinate without crossing zero.
+// A row can then replace the entire call tree, with no cross-call cache.
+function tabulate(source, fn, self) {
+  if (fn.async || fn.generator || !fn.params.length || fn.params.length > 4 ||
+      !fn.params.every(p => p.type === 'Identifier')) return;
+  const params = fn.params.map(p => p.name);
+  if (new Set([self, ...params]).size !== params.length + 1 ||
+      [self, ...params].includes('arguments')) return;
+
+  let test, base, step;
+  const body = fn.body;
+  const [first, second] = fn.expression ? [] : body.body;
+  const result = fn.expression ? body :
+    body.body.length === 1 && first.type === 'ReturnStatement' ? first.argument : null;
+  if (result?.type === 'ConditionalExpression') {
+    ({test, consequent: base, alternate: step} = result);
+  } else if (body.body?.length === 2 && first.type === 'IfStatement' && !first.alternate &&
+             first.consequent.type === 'ReturnStatement' && second.type === 'ReturnStatement') {
+    test = first.test;
+    base = first.consequent.argument;
+    step = second.argument;
+  } else return;
+
+  // The base region includes every point with coordinate below its bound.
+  const grid = test.type === 'LogicalExpression' && test.operator === '||';
+  const guards = grid ? [test.left, test.right] : [test];
+  if (guards.length > params.length) return;
+  const coords = params.slice(0, guards.length);
+  const constants = params.slice(guards.length);
+  const bounds = new Map();
+  for (const {type, left, operator, right} of guards) {
+    if (type !== 'BinaryExpression' || left.type !== 'Identifier' ||
+        !coords.includes(left.name) || right.type !== 'Literal' ||
+        !Number.isSafeInteger(right.value)) return;
+    const n = right.value;
+    if (operator === '<') bounds.set(left.name, n);
+    else if (operator === '<=' || (operator === '===' && n === 0)) bounds.set(left.name, n + 1);
+    else return;
+  }
+  if (bounds.size !== coords.length || [...bounds.values()].some(n => n < 1 || n > 4096)) return;
+
+  const [x, y] = coords;
+  const p = prefix + 'DP';
+  const index = new Map([[x, p + 'I']]);
+  if (grid) index.set(y, p + 'J');
+  for (const name of constants) index.set(name, name);
+  const edges = new Set();
+  let remaining = 128;
+  let depth = 0;
+  function render(node, recursive) {
+    if (!node || --remaining < 0) return null;
+    if (node.type === 'Identifier') return index.get(node.name) ?? null;
+    if (node.type === 'Literal' && typeof node.value === 'number') return node.raw;
+    if (node.type === 'UnaryExpression' && ['+', '-'].includes(node.operator)) {
+      const a = render(node.argument, recursive);
+      return a && '(' + node.operator + ' ' + a + ')';
+    }
+    if (node.type === 'BinaryExpression' && ['+', '-', '*', '/', '%'].includes(node.operator)) {
+      const a = render(node.left, recursive);
+      const b = render(node.right, recursive);
+      return a && b && '(' + a + ' ' + node.operator + ' ' + b + ')';
+    }
+    if (!recursive || node.type !== 'CallExpression' || node.optional ||
+        node.callee.type !== 'Identifier' || node.callee.name !== self ||
+        node.arguments.length !== params.length) return null;
+    const offsets = [];
+    for (const [k, arg] of node.arguments.entries()) {
+      const name = params[k];
+      if (arg.type === 'Identifier' && arg.name === name) offsets.push(0);
+      else if (k < coords.length && arg.type === 'BinaryExpression' && arg.operator === '-' &&
+               arg.left.type === 'Identifier' && arg.left.name === name &&
+               arg.right.type === 'Literal' && Number.isSafeInteger(arg.right.value) &&
+               arg.right.value >= 1 && arg.right.value <= bounds.get(name) &&
+               arg.right.value <= (grid ? 1 : 8)) offsets.push(arg.right.value);
+      else return null;
+    }
+    const [di, dj] = offsets;
+    if (!di && !dj) return null;
+    edges.add(offsets.join(','));
+    if (grid) return p + (di ? (dj ? 'Diagonal' : 'Above') : 'Left');
+    depth = Math.max(depth, di);
+    return p + 'Lag' + di;
+  }
+  const initial = render(base, false);
+  const update = render(step, true);
+  if (!initial || !update || edges.size < 2) return;
+
+  // Leave the original function body available to every other input,
+  // including negative zero, objects with coercions and large dimensions.
+  const width = 128;
+  const guard = coords.map(name =>
+    `typeof ${name} === "number" && ${name} > 0 && ${name} <= ${grid ? width - 1 : 4095} && ${name} % 1 === 0`
+  ).concat(constants.map(name => `typeof ${name} === "number"`)).join(' && ');
+  const small = coords.map(name => index.get(name) + ' < ' + bounds.get(name)).join(' || ');
+  const next = `const ${p}Next = ${small} ? ${initial} : ${update};`;
+  const outer = `for (let ${p}I = 0; ${p}I <= ${x}; ++${p}I) {`;
+  const lines = [`if (${guard}) {`];
+  if (grid) {
+    // At column j the old slot is from the preceding row. Save it before
+    // overwriting it, since the next cell may also need its diagonal.
+    // Give every possible column an own slot. Reads and writes must never
+    // reach inherited accessors or depend on a guest's Array constructor.
+    const row = Array(width).fill(0).join(',');
+    lines.push(`const ${p}Row = [${row}];`, outer,
+      `let ${p}Left, ${p}Diagonal;`,
+      `for (let ${p}J = 0; ${p}J <= ${y}; ++${p}J) {`,
+      `const ${p}Above = ${p}Row[${p}J];`, next,
+      `${p}Row[${p}J] = ${p}Next;`, `${p}Left = ${p}Next;`, `${p}Diagonal = ${p}Above;`,
+      '}', '}', `return ${p}Row[${y}];`);
+  } else {
+    for (let k = 1; k <= depth; ++k) lines.push(`let ${p}Lag${k};`);
+    lines.push(outer, next);
+    for (let k = depth; k > 1; --k) lines.push(`${p}Lag${k} = ${p}Lag${k - 1};`);
+    lines.push(`${p}Lag1 = ${p}Next;`, '}', `return ${p}Lag1;`);
+  }
+  lines.push('}');
+  const fast = lines.join('\n') + '\n';
+  if (fn.expression) {
+    return [fn.start, fn.end, `(${params.join(', ')}) => {\n${fast}return (${source.slice(body.start, body.end)});\n}`];
+  }
+  return [body.start + 1, body.start + 1, '\n' + fast];
+}
+
 // Restrict references to the CommonJS wrapper parameters. In particular a
 // shadow binding or escaped require must never turn into a static import.
 function linkCalls(source, parse, resolve, stats) {
   const edits = [];
+  const program = parse(source);
+  const tables = stats?.tabulated !== undefined;
+  const declarations = new Map();
+  if (tables) {
+    for (const stmt of program.body) {
+      if (stmt.type === 'FunctionDeclaration' && stmt.id.name !== 'exports') {
+        declarations.set(stmt.id.name, stmt);
+      }
+    }
+  }
+  function tryTable(fn, name) {
+    const edit = tabulate(source, fn, name);
+    if (edit) {
+      edits.push(edit);
+      stats.tabulated++;
+    }
+  }
   function visit(node, parent, inFunction) {
     if (!node || typeof node.type !== 'string') return;
     if (node.type === 'WithStatement' || node.type === 'ImportExpression') {
       throw new Error('unsupported ' + node.type);
     }
-    if (stats && (node.type === 'Program' || node.type === 'BlockStatement')) {
+    // Named expressions have a private immutable self binding. Anonymous
+    // expressions need a direct const binding in the surrounding scope.
+    if (tables && node.type === 'FunctionExpression' && node.id) {
+      tryTable(node, node.id.name);
+    } else if (tables && node.type === 'VariableDeclaration' && node.kind === 'const') {
+      for (const {id, init} of node.declarations) {
+        if (id.type === 'Identifier' && !init?.id &&
+            ['FunctionExpression', 'ArrowFunctionExpression'].includes(init?.type)) {
+          tryTable(init, id.name);
+        }
+      }
+    }
+    if ((stats?.inlined !== undefined || stats?.split !== undefined) &&
+        (node.type === 'Program' || node.type === 'BlockStatement')) {
       optimizeArithmetic(source, node.body, edits, stats);
     }
     if (node.type === 'Identifier') {
       const name = node.name;
+      // Top-level declarations can be reassigned. Require that every other
+      // occurrence in this file is a direct call, even in nested scopes.
+      if (declarations.size && declarations.get(name)?.id !== node &&
+          !(parent.type === 'CallExpression' && parent.callee === node)) {
+        declarations.delete(name);
+      }
       if (name.startsWith(prefix)) throw new Error('reserved identifier ' + name);
       if ((parent.type === 'MemberExpression' && parent.property === node && !parent.computed) ||
           (parent.type === 'Property' && parent.key === node && !parent.computed && !parent.shorthand)) return;
@@ -261,7 +498,8 @@ function linkCalls(source, parse, resolve, stats) {
       }
     }
   }
-  visit(parse(source), null, false);
+  visit(program, null, false);
+  for (const [name, fn] of declarations) tryTable(fn, name);
   // Acorn positions and JS string slices both count UTF-16 code units.
   let start = 0;
   const chunks = [];
@@ -353,10 +591,14 @@ try {
   if (inline) args.shift();
   const split = args[0] === '--split-reductions';
   if (split) args.shift();
-  const stats = inline || split ? {...(inline && {inlined: 0}), ...(split && {split: 0})} : null;
+  const table = args[0] === '--tabulate';
+  if (table) args.shift();
+  const stats = inline || split || table ? {
+    ...(inline && {inlined: 0}), ...(split && {split: 0}), ...(table && {tabulated: 0}),
+  } : null;
   const [acorn, entry, output] = args;
   if (args.length !== 3 || !output.endsWith('.cjs')) {
-    throw new Error('usage: node scripts/link_commonjs.cjs [--calls] [--inline-arithmetic] [--split-reductions] ACORN_JS ENTRY.cjs OUTPUT.cjs');
+    throw new Error('usage: node scripts/link_commonjs.cjs [--calls] [--inline-arithmetic] [--split-reductions] [--tabulate] ACORN_JS ENTRY.cjs OUTPUT.cjs');
   }
   const {artifact, inputs} = link(parser(acorn), entry, calls, stats);
   fs.writeFileSync(output, artifact, {flag: 'wx', mode: 0o600});

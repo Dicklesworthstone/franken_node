@@ -1504,12 +1504,15 @@ def link_commonjs():
     node = shutil.which("node")
     assert node, "the offline CommonJS linker needs Node"
 
-    def link(entry, output, error=None, *, acorn=parser, calls=False, inline=False, split=False):
+    def link(entry, output, error=None, *, acorn=parser, calls=False, inline=False, split=False,
+             tabulate=False):
         options = ["--calls"] if calls else []
         if inline:
             options.append("--inline-arithmetic")
         if split:
             options.append("--split-reductions")
+        if tabulate:
+            options.append("--tabulate")
         result = subprocess.run(
             [node, ROOT / "scripts/link_commonjs.cjs", *options, acorn, entry, output],
             capture_output=True, text=True, timeout=15,
@@ -1526,6 +1529,315 @@ def link_commonjs():
         return manifest
 
     return link
+
+
+def check_linked_numeric_run(native_project, tmp_path, built, expected):
+    _, _, invoke = native_project
+    command = ("run", built.name, "--runtime", "franken-engine", "--frozen-modules")
+    report = invoke(*command, "--capture-replay")
+    dispatch = report["dispatch"]
+    assert dispatch["captured_output"] == {"stdout": expected, "stderr": ""}
+    assert dispatch["used_fallback_runtime"] is False
+    assert dispatch["host_effect_ledger"]["entries"] == []
+    assert report["receipt"]["runtime_used"] == "franken_engine"
+    receipt = Path(report["receipt_path"])
+    try:
+        saved = json.loads(receipt.read_bytes())
+    except json.JSONDecodeError as error:
+        pytest.fail(f"Invalid persisted receipt {receipt} for {built.name}: {error}")
+    assert saved == report["receipt"]
+    ticks = dispatch["engine_decision"]["instructions_executed"]
+    limited = invoke(*command, expected=False,
+                     config={"FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS": str(ticks // 2)})
+    assert "instruction budget" in limited["error"].lower()
+    assert limited["dispatch"]["captured_output"]["stdout"] == ""
+    check_argument_replay(native_project, tmp_path, report)
+    return ticks
+
+
+def test_linked_tabulation_native_budget_and_replay(native_project, tmp_path, link_commonjs):
+    project, _, _ = native_project
+    entry = project / "routes.cjs"
+    section = (ROOT / "README.md").read_text().split(
+        "#### Computing overlapping subproblems once\n", 1
+    )[1]
+    entry.write_text(section.split("```js\n", 1)[1].split("```", 1)[0])
+    built = project / "counted.cjs"
+    assert link_commonjs(entry, built, tabulate=True)["tabulated"] == 1
+    # Count by number of diagonal steps, independently of the row algorithm.
+    expected = sum(math.comb(11, k) * math.comb(23 - k, 11) for k in range(12))
+    assert expected == 103274625
+    ticks = check_linked_numeric_run(native_project, tmp_path, built, f"{expected}\n")
+    assert 156 < ticks < 100_000
+
+
+def test_linked_tabulation_numeric_boundaries_and_fallback(native_project, link_commonjs):
+    project, _, invoke = native_project
+    entry = project / "range.cjs"
+    entry.write_text("""
+        const jumps = function walk(n) {
+            if (n < 8) return n + 1;
+            return (walk(n - 1) * 3 + walk(n - 8)) % 997;
+        };
+        const ways = x => (x <= 1 ? x : ways(x - 1) + ways(x - 2));
+        const cost = function (x, y) {
+            return y < 1 || x <= 0 ? x + y :
+                (cost(x, y - 1) - cost(x - 1, y - 1) * 2 + x) % 97;
+        };
+        console.log(jumps(8), jumps(37), ways(32), cost(12, 9));
+        console.log(ways(0), ways(-2), ways(0.5), typeof ways('1'), ways(1 / 2));
+    """)
+    built = project / "linear.cjs"
+    assert link_commonjs(entry, built, tabulate=True, inline=True, split=True)["tabulated"] == 3
+    report = invoke("run", built.name, "--runtime", "franken-engine")
+    jumps = list(range(1, 9))
+    for i in range(8, 38):
+        jumps.append((3 * jumps[i-1] + jumps[i-8]) % 997)
+
+    def cost(x, y):
+        if y == 0 or x == 0:
+            return x + y
+        return int(math.fmod(cost(x, y-1) - 2 * cost(x-1, y-1) + x, 97))
+
+    expected = f"25 {jumps[37]} 2178309 {cost(12, 9)}\n0 -2 0.5 string 0.5\n"
+    assert report["dispatch"]["captured_output"]["stdout"] == expected
+    assert subprocess.check_output(["node", built], text=True, timeout=10) == expected
+
+
+def test_linked_tabulation_rejects_effects_and_unproved_steps(tmp_path, link_commonjs):
+    entry = tmp_path / "unsafe-steps.cjs"
+    entry.write_text("""
+        let hits = 0;
+        const getter = {get x() { hits++; return 3; }};
+        const f = n => n < 2 ? getter.x : f(n-1) + f(n-2);
+        const g = n => n < 2 ? 1 : g(n-1) + g(n-3);
+        const h = n => n < 2 ? 1 : h(n-1) + h(n);
+        const a = n => n < 2 ? hits : a(n-1) + a(n-2);
+        const b = n => n < 2 ? 1 : b(n-1) + f(n-2);
+        const c = n => n < 2 ? 1 : c(n-1) + c(n-1);
+        const d = n => n < 2 ? 1 : d(n-1) + d(n-2, hits++);
+        const e = (x,y) => x < 1 || x < 2 ? 1 : e(x-1,y) + e(x,y-1);
+        const p = (x,y) => x < 1 || y < 1 ? 1 : p(y-1,x) + p(x,y-1);
+        const q = q => q < 2 ? 1 : q(q-1) + q(q-2);
+        const r = (n,k) => n < 2 ? k : r(n-1,k) + r(n-2,k-1);
+        const s = (n,k,m) => n < 2 ? m : s(n-1,k,m) + s(n-2,m,k);
+        const z = x => y => x+y;
+        let mutable = n => n < 2 ? 1 : mutable(n-1) + mutable(n-2);
+        function bound(n) { return n < 2 ? 1 : bound(n-1) + bound(n-2); }
+        function change() { bound = () => 99; }
+        function alias(n) { return n < 2 ? 1 : alias(n-1) + alias(n-2); }
+        const old = alias;
+        console.log(f(4), hits, z(3)(4));
+    """)
+    built = tmp_path / "linked.cjs"
+    plain = tmp_path / "plain.cjs"
+    assert link_commonjs(entry, built, tabulate=True)["tabulated"] == 0
+    assert "tabulated" not in link_commonjs(entry, plain)
+    assert built.read_bytes() == plain.read_bytes()
+    assert subprocess.check_output(["node", built], timeout=10) == b"15 5 7\n"
+
+
+def test_linked_tabulation_does_not_consult_inherited_slots(tmp_path, link_commonjs):
+    entry = tmp_path / "slots.cjs"
+    entry.write_text("""
+        const routes = (x,y) => x === 0 || y === 0 ? 1 :
+            routes(x-1,y) + routes(x,y-1);
+        let hits = 0;
+        Object.defineProperty(Array.prototype, "117", {
+            get() { ++hits; return 13; }, set(v) { ++hits; },
+        });
+        const value = routes(2, 120);
+        console.log(value, hits);
+    """)
+    built = tmp_path / "slots-built.cjs"
+    assert link_commonjs(entry, built, tabulate=True)["tabulated"] == 1
+    expected = f"{math.comb(122, 2)} 0\n"
+    for path in (entry, built):
+        assert subprocess.check_output(["node", path], text=True, timeout=10) == expected
+
+
+def test_linked_tabulation_declarations_boundaries_and_calls(native_project, link_commonjs):
+    project, _, invoke = native_project
+    entry = project / "jobs.cjs"
+    entry.write_text("""
+        function price(n) {
+            if (n <= 1) return n;
+            return (price(n-1) + price(n-2)) % 127;
+        }
+        module.exports = function paths(n, m) {
+            if (m === 0 || n === 0) return 1;
+            return (paths(n-1,m) + paths(n,m-1)) % 65521;
+        };
+        console.log(price(4095), module.exports(127, 127));
+    """)
+    built = project / "dense.cjs"
+    assert link_commonjs(entry, built, tabulate=True)["tabulated"] == 2
+    a, b = 0, 1
+    for _ in range(4095):
+        a, b = b, (a + b) % 127
+    expected = f"{a} {math.comb(254, 127) % 65521}\n"
+    report = invoke("run", built.name, "--runtime", "franken-engine")
+    assert report["dispatch"]["captured_output"]["stdout"] == expected
+
+    entry = project / "coercion.cjs"
+    entry.write_text("""
+        const ways = n => n < 2 ? n : ways(n-1) + ways(n-2);
+        let calls = 0;
+        const x = {valueOf() { calls++; return 0; }};
+        console.log(ways(x) === x, calls, Object.is(ways(-0), -0), ways(1n) === 1n);
+        module.exports = ways;
+    """)
+    out = project / "queue.cjs"
+    assert link_commonjs(entry, out, tabulate=True, calls=True)["tabulated"] == 1
+    assert subprocess.check_output(["node", out, "[0,1,7,30]"], timeout=10) == (
+        b'true 1 true true\n{"calls":[0,1,13,832040]}\n'
+    )
+
+
+def test_linked_tabulation_preserves_parameters_per_call(native_project, link_commonjs):
+    project, _, invoke = native_project
+    entry = project / "fees.cjs"
+    entry.write_text("""
+        const fee = (n, rate, fixed, divisor) => n < 2 ? fixed :
+            (fee(n-1,rate,fixed,divisor) * rate + fee(n-2,rate,fixed,divisor)) % divisor;
+        const paths = (x,y,w) => x === 0 || y === 0 ? 1 :
+            paths(x-1,y,w) + paths(x,y-1,w) + w*paths(x-1,y-1,w);
+        let hits = 0;
+        const observed = {valueOf() { ++hits; return 2; }};
+        console.log(fee(35,3,7,1009), fee(35,2,9,73), paths(9,8,2), paths(9,8,0));
+        console.log(fee(5,observed,1,1009), hits);
+    """)
+    built = project / "fees-built.cjs"
+    assert link_commonjs(entry, built, tabulate=True)["tabulated"] == 2
+    report = invoke("run", built.name, "--runtime", "franken-engine")
+
+    def fee(rate, fixed, divisor):
+        a = b = fixed
+        for _ in range(34):
+            a, b = b, (b * rate + a) % divisor
+        return b
+
+    weighted = sum(math.comb(9, k) * math.comb(8, k) * 3**k for k in range(9))
+    expected = f"{fee(3, 7, 1009)} {fee(2, 9, 73)} {weighted} {math.comb(17, 8)}\n41 7\n"
+    assert report["dispatch"]["captured_output"]["stdout"] == expected
+
+
+def test_linked_periodic_native_budget_and_replay(native_project, tmp_path, link_commonjs):
+    project, _, _ = native_project
+    entry = project / "samples.cjs"
+    section = (ROOT / "README.md").read_text().split("#### Summing periodic samples\n", 1)[1]
+    entry.write_text(section.split("```js\n", 1)[1].split("```", 1)[0])
+    built = project / "sums.cjs"
+    assert link_commonjs(entry, built, split=True)["split"] == 1
+    even = (7 + sum(i*i for i in range(0, 100001, 2))) % 1000003
+    odd = (11 + sum(i*i for i in range(1, 100001, 2))) % 700001
+    assert f"# {even} {odd}\n" in section.split("####", 1)[0]
+    ticks = check_linked_numeric_run(native_project, tmp_path, built, f"{even} {odd}\n")
+    assert ticks > 100001
+
+
+def test_linked_periodic_sparse_and_incomplete_groups(native_project, link_commonjs):
+    project, _, invoke = native_project
+    entry = project / "groups.cjs"
+    entry.write_text("""
+        function visit(size) {
+            const n = +size;
+            let a=3, b=4;
+            for(let i=0;i<n;++i) {
+                if (i%5===4) { a = (a * 3 + i*i) % 97; }
+                if (i%5===1) b -= i;
+            }
+            let c=1, d=2, e=3;
+            for(let j=0;j<n;j++)
+                if (j%3===2) c *= 2;
+                else if (j%3===0) { d += j; }
+                else e = (e + j*(j+1)) % 127;
+            let f = 5;
+            for(let i=0;i<n;++i) if(i%11===7) f += i;
+            console.log(a,b,c,d,e,f);
+        }
+        visit(-1); visit(0); visit(1); visit(2); visit(2.5);
+        visit(4); visit(5); visit(6); visit(9.25); visit(23); visit('34');
+    """)
+    built = project / "groups-built.cjs"
+    assert link_commonjs(entry, built, split=True, inline=True, tabulate=True)["split"] == 3
+    expected = []
+    for n in (-1, 0, 1, 2, 2.5, 4, 5, 6, 9.25, 23, 34):
+        a, b, c, d, e, f = 3, 4, 1, 2, 3, 5
+        for i in range(math.ceil(n)):
+            if i % 5 == 4:
+                a = (a * 3 + i*i) % 97
+            if i % 5 == 1:
+                b -= i
+            if i % 3 == 2:
+                c *= 2
+            elif i % 3 == 0:
+                d += i
+            else:
+                e = (e + i*(i+1)) % 127
+            if i % 11 == 7:
+                f += i
+        expected.append(f"{a} {b} {c} {d} {e} {f}\n")
+    for path in (entry, built):
+        assert subprocess.check_output(["node", path], text=True, timeout=10) == "".join(expected)
+        report = invoke("run", path.name, "--runtime", "franken-engine")
+        assert report["dispatch"]["captured_output"]["stdout"] == "".join(expected)
+
+
+def test_linked_periodic_declines_ambiguous_or_observable_steps(tmp_path, link_commonjs):
+    entry = tmp_path / "unsafe-steps.cjs"
+    entry.write_text("""
+        const n = 8;
+        let a=0, b=1;
+        for(let i=0;i<n;++i) { if(i%3===0) a+=i; else b+=i; }
+        let c=0, d=1;
+        for(let i=0;i<n;++i) { if(i%2===0) c+=i; else d+=c; }
+        let e=0, f=1;
+        for(let i=0;i<n;++i) { if(i%3===0) e+=i; if(i%2===1) f+=i; }
+        let g=0, h=1;
+        for(let i=0;i<n;++i) { if(i%2===0) g+=i; if(i%2===0) h+=i; }
+        let hits=0;
+        const obj = {valueOf(){ ++hits; return 3; }};
+        let j=0;
+        for(let i=0;i<n;++i) if(i%2===0) j+=obj;
+        let k=0;
+        for(let i=1;i<n;++i) if(i%2===0) k+=i;
+        let m=0;
+        for(let i=0;i<=n;++i) if(i%2===0) m+=i;
+        let p=0;
+        for(let i=0;i<n;++i) if(i%2===2) p+=i;
+        let q=0;
+        for(let i=0;i<n;++i) if(i%2===1) { q+=i; ++hits; }
+        console.log(a,b,c,d,e,f,g,h,hits,j,k,m,p,q);
+    """)
+    built, plain = tmp_path / "built.cjs", tmp_path / "plain.cjs"
+    assert link_commonjs(entry, built, split=True)["split"] == 0
+    link_commonjs(entry, plain)
+    assert built.read_bytes() == plain.read_bytes()
+    assert subprocess.check_output(["node", built], timeout=10) == (
+        b"9 20 12 21 9 17 12 13 8 12 12 20 0 16\n"
+    )
+
+
+def test_linked_periodic_preserves_rounding_and_counter_scope(tmp_path, link_commonjs):
+    entry = tmp_path / "numeric.cjs"
+    entry.write_text("""
+        const n = 9;
+        const bias = 9007199254740992;
+        let i = 12;
+        let a = 0, b = -1, c = 1, d = 0;
+        for (let i=0; i<n; ++i) {
+            if (i%4===2) a += (bias + i / 2) - bias;
+            else if (i%4===0) b *= i;
+            else if (i%4===1) c /= i - 1;
+            else d += (i /* 🍐 */ + 1) * (i - 1);
+        }
+        console.log(a, Object.is(b, -0), c, d, i);
+    """)
+    built = tmp_path / "numeric-built.cjs"
+    assert link_commonjs(entry, built, split=True)["split"] == 1
+    for path in (entry, built):
+        assert subprocess.check_output(["node", path], timeout=10) == b"4 true Infinity 56 12\n"
 
 
 def test_linked_split_reductions_native_budget_and_replay(native_project, tmp_path, link_commonjs):

@@ -10464,6 +10464,98 @@ the artifact can exhaust a budget that admits the original program.
 Measure both forms with representative inputs. Short ranges can cost
 more to link than they save in execution.
 
+#### Summing periodic samples
+
+Save this example as `samples.cjs`. It keeps separate sums of squares
+for even and odd sample positions.
+
+```js
+function samples(length) {
+  const n = +length;
+  let even = 7, odd = 11;
+  for (let i = 0; i < n; ++i) {
+    if (i % 2 === 0) even = (even + i * i) % 1000003;
+    else odd = (odd + i * i) % 700001;
+  }
+  console.log(even, odd);
+}
+samples(100001);
+```
+
+```bash
+node "$FRANKEN_NODE_REPO/scripts/link_commonjs.cjs" --split-reductions \
+  "$FRANKEN_NODE_ACORN_JS" samples.cjs sums.cjs
+franken-node run sums.cjs --runtime franken-engine --frozen-modules --console-only
+# 686509 655114
+```
+
+The linker emits one unit-step loop for each selected remainder. The
+even loop visits 50,001 positions and the odd loop visits 50,000. Each
+reconstructs the original index inside the calculation. This lets the
+native evaluator run a long arithmetic reduction without checking a
+branch at each sample. The generated program has its own instruction
+count, budget check and replay record.
+
+Start the counter at zero and use `i < n` with `++i` or `i++`. Use
+`if (i % period === remainder)` with integer literals and a common
+period of at least two. Up to four distinct remainders can each update
+one independent total. You can omit positions entirely, such as taking
+only positions 1 and 4 in each group of five. An `else` can cover the
+last remaining position in one chain. For bounds outside the nonnegative
+safe integers, the artifact runs the original loop. Short ranges and
+simple additions can still be faster without linking.
+
+#### Computing overlapping subproblems once
+
+Suppose a route can advance one block east, one block north or one
+block diagonally. The number of routes to a corner depends on the
+counts at three neighboring corners. A recursive implementation
+visits some corners many times.
+
+Save this example as `routes.cjs` in an initialized project.
+
+```js
+const routes = (east, north) => {
+  if (east === 0 || north === 0) return 1;
+  return routes(east - 1, north) + routes(east, north - 1)
+       + routes(east - 1, north - 1);
+};
+console.log(routes(11, 12));
+```
+
+```bash
+node "$FRANKEN_NODE_REPO/scripts/link_commonjs.cjs" --tabulate \
+  "$FRANKEN_NODE_ACORN_JS" routes.cjs counted.cjs
+franken-node run counted.cjs --runtime franken-engine --frozen-modules --console-only
+# 103274625
+```
+
+The manifest reports `"tabulated":1`. The worker computes 156 counts
+in row order, storing just one row and the preceding diagonal value.
+Each invocation starts fresh. The linker never runs the application.
+
+Use `--tabulate` for public numeric inputs. Put it last among the linker
+options. The linker recognizes named function expressions, anonymous
+functions or arrows assigned to a `const`, and top-level function
+declarations whose name occurs only in direct calls elsewhere in the
+file. Each needs one or two leading coordinates, a base case and at least
+two distinct recursive steps. Extra numeric parameters such as a rate
+or a modulus can follow the coordinates, up to four parameters in all.
+Every recursive call must pass each extra parameter through unchanged
+in the same position. The body can use a conditional expression or an
+`if` with a direct return followed by a return. Both results must use
+only numeric literals, parameters, arithmetic and proven recursive
+calls in the step. The base case must cover every decrement. Captures,
+property reads and other calls leave the function alone.
+
+For one positive integer up to 4,095, the generated loop retains up to
+eight earlier values. For two positive integers up to 127 each, a step
+can subtract one from either or both coordinates. Other arguments take
+the original body. The generated code keeps the order of arithmetic
+within a result. It can evaluate unused cells, so measure sparse cases
+and short inputs before deploying. Review, budget and replay the
+generated file as its own program.
+
 ### Processing a batch in one supervised run
 
 When related jobs share one policy and one trust boundary, the application
