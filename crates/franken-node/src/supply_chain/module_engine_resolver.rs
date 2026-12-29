@@ -89,6 +89,9 @@ pub struct CapturedModuleAttributionSpec {
 /// normalization use the engine; linking and evaluation remain engine work.
 pub struct CapturedEngineResolver {
     registry: PinnedModuleRegistry,
+    // Set only by the constructor that verifies the graph pin and source
+    // closure and completes engine preparation for every source record.
+    verified_program: bool,
     chain_source_budget: usize,
     // One small cell per admitted module, not an unbounded request-key cache.
     // Cache content identity only. Authorization and request/event context are
@@ -164,6 +167,7 @@ impl CapturedEngineResolver {
         )?;
         let mut resolver = Self::from_registry(registry);
         resolver.prepared_sources = preparer.finish();
+        resolver.verified_program = true;
         Ok(resolver)
     }
 
@@ -295,6 +299,7 @@ impl CapturedEngineResolver {
             .collect();
         Self {
             registry,
+            verified_program: false,
             chain_source_budget: MAX_CHAIN_SOURCE_BYTES,
             content_hashes,
             shared_records,
@@ -504,6 +509,28 @@ impl CapturedEngineResolver {
         .with_compatibility_mode(CompatibilityMode::NodeCompat)
     }
 
+    /// Only executable JS/TS from a verified capture can share the entry's
+    /// public code label. Neither metadata-only resolutions nor JSON tables
+    /// are program code, including data under node_modules.
+    fn frozen_program_code(&self) -> BTreeSet<String> {
+        if !self.verified_program {
+            return BTreeSet::new();
+        }
+        self.registry
+            .modules()
+            .filter(|module| matches!(module.kind(), ModuleKind::CommonJs | ModuleKind::EsModule))
+            .filter(|module| {
+                matches!(
+                    Path::new(&module.origin().path)
+                        .extension()
+                        .and_then(|s| s.to_str()),
+                    Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx")
+                )
+            })
+            .map(|module| module.id().to_owned())
+            .collect()
+    }
+
     /// Install this immutable registry for native runtime loads. The absolute
     /// root supplies guest-visible origins; constructing metadata opens no files.
     /// Authorization remains a per-request decision, including cache hits.
@@ -522,7 +549,8 @@ impl CapturedEngineResolver {
             }),
             policy,
         )
-        .with_source_locations(locations))
+        .with_source_locations(locations)
+        .with_frozen_program_code(self.frozen_program_code()))
     }
 
     /// Install an explicit immutable capability policy that the engine can
@@ -547,7 +575,8 @@ impl CapturedEngineResolver {
             }),
             policy,
         )
-        .with_source_locations(locations))
+        .with_source_locations(locations)
+        .with_frozen_program_code(self.frozen_program_code()))
     }
 
     fn execution_source_locations(
@@ -1797,6 +1826,54 @@ mod tests {
     }
     fn granted() -> CapabilityPolicyHook {
         CapabilityPolicyHook::new(BTreeSet::from([RuntimeCapability::ModuleLoad]))
+    }
+
+    #[test]
+    fn only_verified_frozen_code_reaches_the_engine_and_replay_bd_x1sch() {
+        use frankenengine_engine::module_resolver::ModuleReplayLimits;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(
+            root,
+            "app.cjs",
+            "require('./value.cts'); require('./data.json'); require('node:path');",
+        );
+        put(
+            root,
+            "value.cts",
+            "const value: number = 42; module.exports = value;",
+        );
+        put(root, "data.json", r#"{"value":7}"#);
+        let graph = capture(root, "app.cjs", GraphOptions::default()).unwrap();
+        let pin = graph.report().input_hash.clone();
+        let resolver = Arc::new(CapturedEngineResolver::new(graph, &pin).unwrap());
+        let policy = granted();
+        let entry = resolver
+            .resolve(&resolver.entry_request(), &context(), &policy)
+            .unwrap();
+        let installed = resolver
+            .execution_replayable_resolver(root, policy, None)
+            .unwrap();
+        let limits = ModuleReplayLimits {
+            max_source_bytes: 4096,
+            max_graph_bytes: 65536,
+            max_events: 8,
+        };
+        let (_, capture) = installed.start_replay_capture(&entry, limits).unwrap();
+        let inputs = capture.finish().unwrap();
+        let code = resolver
+            .registry
+            .modules()
+            .filter(|m| inputs.frozen_program_code.contains(m.id()))
+            .map(|m| m.origin().path.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(code, BTreeSet::from(["app.cjs", "value.cts"]));
+        assert_eq!(inputs.frozen_program_code.len(), 2);
+        drop(installed);
+        let registry = Arc::into_inner(resolver).unwrap().registry;
+        let plain = CapturedEngineResolver::from_registry(registry);
+        assert!(plain.frozen_program_code().is_empty());
     }
 
     #[test]
