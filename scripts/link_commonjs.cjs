@@ -137,12 +137,16 @@ function splitReductions(source, statements, index, counter, numeric) {
         expr.left.type !== 'Identifier' || !totals.delete(expr.left.name)) return;
     let remaining = 64;
     let readsTotal = expr.operator !== '=';
-    const reads = [];
+    let readsCounter = false;
+    const captures = new Set();
     const pure = node => {
       if (--remaining < 0) return false;
-      if (numeric(node)) return true;
+      if (numeric(node)) {
+        if (node.type === 'Identifier') captures.add(node.name);
+        return true;
+      }
       if (node.type === 'Identifier') {
-        if (node.name === counter) reads.push(node);
+        if (node.name === counter) readsCounter = true;
         if (node.name === expr.left.name) readsTotal = true;
         return node.name === counter || node.name === expr.left.name;
       }
@@ -154,20 +158,19 @@ function splitReductions(source, statements, index, counter, numeric) {
       loops.push(header + '{' + source.slice(step.start, step.end) + '\n}');
       continue;
     }
-    // Rewrite only proved reads. Keep every operator and rounding point
-    // in the original update, including parentheses and repeated reads.
+    // Keep each reduction in a small register frame. Bind the original
+    // counter once per selected position, even when it occurs many times.
+    // Only Numbers cross the call boundary. The update stays byte-for-byte
+    // intact, including its rounding points and any escaped identifiers.
     const i = p + 'Index';
-    const value = '(' + i + ' * ' + periodic.period + ' + ' + r + ')';
-    let update = '';
-    let cursor = step.start;
-    for (const read of reads) {
-      update += source.slice(cursor, read.start) + value;
-      cursor = read.end;
-    }
-    update += source.slice(cursor, step.end);
-    const end = p + 'End' + r;
-    loops.push(`const ${end} = ${p}Full + (${r} < ${p}Tail ? 1 : 0);`,
-      `for (let ${i} = 0; ${i} < ${end}; ++${i}) {\n${update}\n}`);
+    const total = expr.left.name;
+    const end = `${p}Full + (${r} < ${p}Tail ? 1 : 0)`;
+    const params = [total, p + 'End', ...captures].join(', ');
+    const args = [total, end, ...captures].join(', ');
+    loops.push(`${total} = (function (${params}) {`,
+      `for (let ${i} = 0; ${i} < ${p}End; ++${i}) {`);
+    if (readsCounter) loops.push(`const ${counter} = ${i} * ${periodic.period} + ${r};`);
+    loops.push(source.slice(step.start, step.end), '}', `return ${total};`, `})(${args});`);
   }
   if (periodic) {
     // Subtract the remainder first. All visited indices and all partial

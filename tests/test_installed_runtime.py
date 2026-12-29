@@ -1784,6 +1784,45 @@ def test_linked_periodic_sparse_and_incomplete_groups(native_project, link_commo
         assert report["dispatch"]["captured_output"]["stdout"] == "".join(expected)
 
 
+def test_linked_periodic_weighted_totals_keep_order_and_captures(native_project, link_commonjs):
+    project, _, invoke = native_project
+    entry = project / "weighted.cjs"
+    entry.write_text("""
+        function scores(length, scale, divisor) {
+            const n = +length, weight = +scale, m = +divisor;
+            let a=7, b=2, c=17, d=3;
+            for(let i=0; i<n; ++i) {
+                if (i%4===2) c = (weight*c + (i+3)*i) % m;
+                else if (i%4===1) b = (7*b + (i+1)*i) % 700601;
+                else if (i%4===3) d = (2*d + i*i) % 700003;
+                else a = (3*a + i*i) % 1000003;
+            }
+            console.log(a,b,c,d);
+        }
+        scores(20483, 5, 700001);
+        scores(31111, 6, 11237);
+    """)
+    built = project / "scores.cjs"
+    assert link_commonjs(entry, built, split=True)["split"] == 1
+    expected = []
+    for n, weight, m in [(20483, 5, 700001), (31111, 6, 11237)]:
+        totals = [7, 2, 17, 3]
+        for r, (factor, bias, divisor) in enumerate([
+            (3, 0, 1000003), (7, 1, 700601), (weight, 3, m), (2, 0, 700003),
+        ]):
+            for i in range(r, n, 4):
+                totals[r] = (factor * totals[r] + (i + bias) * i) % divisor
+        expected.append(" ".join(map(str, totals)) + "\n")
+    counts = []
+    for path in (entry, built):
+        report = invoke("run", path.name, "--runtime", "franken-engine", "--frozen-modules")
+        dispatch = report["dispatch"]
+        assert dispatch["used_fallback_runtime"] is False
+        assert dispatch["captured_output"] == {"stdout": "".join(expected), "stderr": ""}
+        counts.append(dispatch["engine_decision"]["instructions_executed"])
+    assert 0 < counts[1] < counts[0]
+
+
 def test_linked_periodic_declines_ambiguous_or_observable_steps(tmp_path, link_commonjs):
     entry = tmp_path / "unsafe-steps.cjs"
     entry.write_text("""

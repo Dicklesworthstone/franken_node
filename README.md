@@ -10489,12 +10489,14 @@ franken-node run sums.cjs --runtime franken-engine --frozen-modules --console-on
 # 686509 655114
 ```
 
-The linker emits one unit-step loop for each selected remainder. The
-even loop visits 50,001 positions and the odd loop visits 50,000. Each
-reconstructs the original index inside the calculation. This lets the
-native evaluator run a long arithmetic reduction without checking a
-branch at each sample. The generated program has its own instruction
-count, budget check and replay record.
+The linker emits one small function for each selected remainder. Its
+loop counts by one and computes the original index once per sample.
+The even loop visits 50,001 positions and the odd loop visits 50,000.
+Each function receives its starting total, sample count and any numeric
+constants it uses. This keeps the active values close together in the
+evaluator's registers and removes the branch from the loop. The
+generated program has its own instruction count, budget check and
+replay record.
 
 Start the counter at zero and use `i < n` with `++i` or `i++`. Use
 `if (i % period === remainder)` with integer literals and a common
