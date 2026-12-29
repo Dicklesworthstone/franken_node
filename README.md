@@ -10355,12 +10355,17 @@ tree and choose a fresh output name each time. Rebuild when any input changes.
 * The linker accepts up to 256 files and 4 MiB of UTF-8 input. Normal
   entry parser, memory and instruction limits apply to the combined
   file. The wrapper code also consumes instructions.
-* Keep package imports, symlinks, dynamic loading, loader introspection
-  and paths derived from `__dirname` or `__filename` in separate files
-  under the ordinary loader. The linker handles `exports` and
+* Keep symlinks, dynamic loading, loader introspection and paths derived
+  from `__dirname` or `__filename` under the ordinary loader. Package
+  imports also need the ordinary loader, with one exception for
+  [command entries](#running-an-existing-commonjs-command-with-several-argument-lists).
+  The linker handles `exports` and
   `module.exports`, reserves identifiers beginning with `__frankenLink`
   and rejects unsupported wrapper references. Stack locations and the
   entry path in `process.argv` refer to the artifact.
+* The linker calls module initializers directly when they do not use
+  the wrapper's `this`. When the module reads `this`, even inside an
+  arrow function, it receives the original exports object.
 
 #### Keeping a numeric loop in the native evaluator
 
@@ -10557,6 +10562,62 @@ the original body. The generated code keeps the order of arithmetic
 within a result. It can evaluate unused cells, so measure sparse cases
 and short inputs before deploying. Review, budget and replay the
 generated file as its own program.
+
+### Running an existing CommonJS command with several argument lists
+
+Use `--commands` when you have a backlog of calls to the same synchronous
+command. The entry can read `process.argv` and write to the console as
+usual. It needs no exported function. The supervisor admits the program
+once and records one receipt for the entire list.
+
+Save this as `total.cjs` in an initialized project. It prints a label and
+the sum of squares below a limit, reduced modulo a supplied number.
+
+```js
+const label = process.argv[2];
+const limit = +process.argv[3];
+const modulus = +process.argv[4];
+let total = 0;
+for (let i = 0; i < limit; ++i) total = (total + i * i) % modulus;
+console.log(label, total);
+```
+
+Link the entry once using the pinned [Acorn parser](#shipping-local-commonjs-code-as-one-entry).
+Give the artifact exactly one JSON argument. Each inner array holds
+the strings you would put after the original entry's name.
+
+```bash
+node "$FRANKEN_NODE_REPO/scripts/link_commonjs.cjs" --commands \
+  "$FRANKEN_NODE_ACORN_JS" total.cjs totals.cjs
+FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE=true \
+  franken-node run totals.cjs --runtime franken-engine --frozen-modules --console-only \
+  -- '[["north","1000000","1000003"],["east","10","17"],["south","4","5"]]'
+# north 999989
+# east 13
+# south 4
+```
+
+The driver validates all 1–256 argument arrays before starting the first
+command. Strings cannot contain NUL. The executable and artifact path
+occupy slots zero and one. Arguments are public and can appear in process
+listings and replay captures. Each invocation gets its own argument
+array, entry exports and cache of linked local modules. A local module
+sees the same arguments as its caller.
+
+Only direct `process.argv` reads are supported. Keep process aliases,
+other process APIs, asynchronous work and global state out of these
+commands. The entry may use literal bare module names such as `fs` or
+`@scope/library`. The manifest lists these under `external`. The native
+loader resolves them at the artifact's location under the normal import
+policy. Deploy the artifact beside the entry to keep the same package
+lookup. External packages and builtins are shared and receive no private
+argument array. Use libraries that take their inputs explicitly.
+
+Commands share one realm, effect ledger and execution budget. Output
+appears in order without an extra separator. An uncaught exception stops
+the list, and earlier effects may already have occurred. Use separate
+launches for independent permissions, receipts or failure recovery. A
+single short command usually costs less to run directly.
 
 ### Processing a batch in one supervised run
 

@@ -1504,9 +1504,11 @@ def link_commonjs():
     node = shutil.which("node")
     assert node, "the offline CommonJS linker needs Node"
 
-    def link(entry, output, error=None, *, acorn=parser, calls=False, inline=False, split=False,
-             tabulate=False):
+    def link(entry, output, error=None, *, acorn=parser, calls=False, commands=False,
+             inline=False, split=False, tabulate=False):
         options = ["--calls"] if calls else []
+        if commands:
+            options.append("--commands")
         if inline:
             options.append("--inline-arithmetic")
         if split:
@@ -2414,6 +2416,185 @@ def test_supervised_calls_driver_bounds_and_timeout(
                 client.submit(5)
 
     asyncio.run(expire())
+
+
+def test_linked_commands_readme_permission_budget_and_replay(native_project, tmp_path, link_commonjs):
+    project, _, invoke = native_project
+    section = (ROOT / "README.md").read_text().split(
+        "### Running an existing CommonJS command with several argument lists\n", 1
+    )[1].split("### ", 1)[0]
+    source = project / "total.cjs"
+    source.write_text(section.split("```js\n", 1)[1].split("```", 1)[0])
+    built = project / "totals.cjs"
+    assert link_commonjs(source, built, commands=True)["commands"] is True
+    argument = section.split("  -- '", 1)[1].split("'", 1)[0]
+    expected = ""
+    for label, limit, modulus in json.loads(argument):
+        n = int(limit)
+        total = (n * (n-1) * (2*n-1) // 6) % int(modulus)
+        assert f"# {label} {total}\n" in section
+        expected += f"{label} {total}\n"
+    command = ("run", built.name, "--runtime", "franken-engine", "--frozen-modules",
+               "--capture-replay", "--", argument)
+    grant = "FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE"
+    denied = invoke(*command, expected=False, config={grant: "false"})
+    assert denied["receipt"]["process_shape_read_allowed"] is False
+    assert "process.shape_read" in denied["error"]
+    assert denied["dispatch"]["captured_output"]["stdout"] == ""
+    report = invoke(*command, config={grant: "true"})
+    assert report["receipt"]["process_shape_read_allowed"] is True
+    dispatch = report["dispatch"]
+    assert dispatch["used_fallback_runtime"] is False
+    assert dispatch["captured_output"] == {"stdout": expected, "stderr": ""}
+    ticks = dispatch["engine_decision"]["instructions_executed"]
+    assert ticks > 1_000_000
+    limited = invoke(*command, expected=False, config={
+        grant: "true", "FRANKEN_NODE_RUNTIME_MAX_INSTRUCTIONS": str(ticks // 2),
+    })
+    assert "instruction budget" in limited["error"].lower()
+    assert limited["dispatch"]["captured_output"]["stdout"] == ""
+    check_argument_replay(native_project, tmp_path, report)
+
+
+def test_linked_commands_fresh_modules_and_vectors(native_project, link_commonjs):
+    project, _, invoke = native_project
+    source = project / "main.cjs"
+    source.write_text("""
+        'use strict';
+        exports.phase = "start";
+        const lib = require('./lib.cjs');
+        exports.phase = "end";
+        console.log(lib.phase, this === exports, lib.args === process.argv,
+                    lib.next(), require('./lib.cjs').next(), JSON.stringify(process.argv.slice(2)));
+        process.argv.push('must not escape');
+    """)
+    (project / "lib.cjs").write_text("""
+        const entry = require('./main.cjs');
+        exports.phase = entry.phase;
+        exports.args = process.argv;
+        let count = 0;
+        exports.next = () => ++count;
+    """)
+    built = project / "jobs.cjs"
+    manifest = link_commonjs(source, built, commands=True, inline=True, split=True, tabulate=True)
+    assert [r["name"] for r in manifest["inputs"]] == ["main.cjs", "lib.cjs"]
+    assert "external" not in manifest
+    jobs = [[], ["--", "--policy", "a b", ""], ["café", "🍐"], ["1"], ["1"]]
+    expected = "".join(subprocess.check_output(
+        ["node", source, *args], text=True, timeout=10,
+    ) for args in jobs)
+    assert expected.count("start true true 1 2 ") == len(jobs)
+    arg = json.dumps(jobs, ensure_ascii=False)
+    assert subprocess.check_output(["node", built, arg], text=True, timeout=10) == expected
+    report = invoke("run", built.name, "--frozen-modules", "--", arg,
+                    config={"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"})
+    assert report["dispatch"]["captured_output"] == {"stdout": expected, "stderr": ""}
+
+
+def test_linked_commands_maximum_list_and_lexical_receiver(native_project, link_commonjs):
+    project, _, invoke = native_project
+    source = project / "labels.cjs"
+    source.write_text("""
+        'use strict';
+        const label = require('./label.cjs');
+        console.log(label());
+    """)
+    (project / "label.cjs").write_text("""
+        'use strict';
+        exports.text = process.argv[2];
+        module.exports = () => this.text;
+    """)
+    built = project / "batch.cjs"
+    link_commonjs(source, built, commands=True)
+    labels = [str(i) for i in range(256)]
+    arg = json.dumps([[label] for label in labels])
+    expected = "".join(label + "\n" for label in labels)
+    assert subprocess.check_output(["node", built, arg], text=True, timeout=10) == expected
+    report = invoke("run", built.name, "--frozen-modules", "--", arg,
+                    config={"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"})
+    assert report["dispatch"]["captured_output"] == {"stdout": expected, "stderr": ""}
+
+
+def test_linked_commands_live_reads_and_external_resolution(native_project, tmp_path, link_commonjs):
+    project, _, invoke = native_project
+    package = project / "node_modules/@books/price"
+    package.mkdir(parents=True)
+    (package / "package.json").write_text(
+        '{"name":"@books/price","version":"1.0.0","main":"index.js"}'
+    )
+    (package / "index.js").write_text("exports.cost = amount => amount * 3;")
+    source = project / "price.cjs"
+    source.write_text("""
+        const fs = require('fs');
+        const price = require('@books/price');
+        console.log(price.cost(+fs.readFileSync(process.argv[2], 'utf8')));
+    """)
+    built = project / "books.cjs"
+    manifest = link_commonjs(source, built, commands=True)
+    assert manifest["external"] == ["fs", "@books/price"]
+    assert [r["name"] for r in manifest["inputs"]] == ["price.cjs"]
+    (project / "first.txt").write_text("14")
+    (project / "second.txt").write_text("8")
+    grant = {"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"}
+    report = invoke("run", built.name, "--runtime", "franken-engine", "--frozen-modules",
+                    "--capture-replay", "--", '[["first.txt"],["second.txt"],["first.txt"]]',
+                    config=grant)
+    dispatch = report["dispatch"]
+    assert dispatch["captured_output"] == {"stdout": "42\n24\n42\n", "stderr": ""}
+    effects = dispatch["host_effect_ledger"]["entries"]
+    assert [e["receipt"]["effect_kind"] for e in effects] == ["fs_read"] * 3
+    assert all(e["receipt"]["policy_outcome"]["outcome"] == "allowed" for e in effects)
+    capture = invoke("incident", "capture", "--from-run", report["receipt"]["receipt_id"])
+    assert capture["effect_count"] == 3
+    check_captured_run(native_project, tmp_path, capture, dispatch)
+
+
+def test_linked_commands_checks_whole_list_and_stops_on_throw(native_project, link_commonjs):
+    project, _, invoke = native_project
+    source = project / "command.cjs"
+    source.write_text("""
+        if (process.argv[2] === 'stop') throw new Error('stop here');
+        console.log(require('node:fs').readFileSync('message.txt', 'utf8'));
+    """)
+    (project / "message.txt").write_text("ok")
+    built = project / "all.cjs"
+    link_commonjs(source, built, commands=True)
+    grant = {"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"}
+    for args in (["[]"], ["null"], ["{}"], ["[["], ['[[],1]'],
+                 ['[[],["ok",null]]'], ['[[],["\\u0000"]]'],
+                 [json.dumps([[]] * 257)], ["[[]]", "extra"]):
+        report = invoke("run", built.name, "--frozen-modules", "--", *args,
+                        expected=False, config=grant)
+        assert report["dispatch"]["host_effect_ledger"]["entries"] == []
+        assert report["dispatch"]["captured_output"]["stdout"] == ""
+    stopped = invoke("run", built.name, "--frozen-modules", "--", '[[],["stop"],[]]',
+                     expected=False, config=grant)
+    assert "stop here" in stopped["error"]
+    effect, = stopped["dispatch"]["host_effect_ledger"]["entries"]
+    assert effect["receipt"]["effect_kind"] == "fs_read"
+
+
+def test_linked_commands_decline_ambiguous_process_bindings(tmp_path, link_commonjs):
+    target = tmp_path / "out.cjs"
+    for i, body in enumerate([
+        "const p = process;", "function f(process) { return process.argv; }",
+        "process.exit(1);", "process['argv'];", "require('process');",
+        "require('node:process');", "globalThis.process.argv;", "global.process.argv;",
+    ]):
+        source = tmp_path / f"bad{i}.cjs"
+        source.write_text(body)
+        link_commonjs(source, target, "commands", commands=True)
+        assert not target.exists()
+    link_commonjs(source, target, "usage", calls=True, commands=True)
+    assert not target.exists()
+
+    # Moving a bare require out of a nested module could change its package root.
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib/helper.cjs").write_text("require('package');")
+    entry = tmp_path / "entry.cjs"
+    entry.write_text("require('./lib/helper.cjs');")
+    link_commonjs(entry, target, "relative", commands=True)
+    assert not target.exists()
 
 
 def test_linked_commonjs_one_entry_budget_and_signed_replay(native_project, tmp_path, link_commonjs):

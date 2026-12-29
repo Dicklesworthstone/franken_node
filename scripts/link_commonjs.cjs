@@ -421,8 +421,9 @@ function tabulate(source, fn, self) {
 
 // Restrict references to the CommonJS wrapper parameters. In particular a
 // shadow binding or escaped require must never turn into a static import.
-function linkCalls(source, parse, resolve, stats) {
+function linkCalls(source, parse, resolve, stats, external) {
   const edits = [];
+  let usesThis = false;
   const program = parse(source);
   const tables = stats?.tabulated !== undefined;
   const declarations = new Map();
@@ -442,6 +443,8 @@ function linkCalls(source, parse, resolve, stats) {
   }
   function visit(node, parent, inFunction) {
     if (!node || typeof node.type !== 'string') return;
+    // Arrow functions inherit the wrapper's receiver, even after it returns.
+    if (node.type === 'ThisExpression' && !inFunction) usesThis = true;
     if (node.type === 'WithStatement' || node.type === 'ImportExpression') {
       throw new Error('unsupported ' + node.type);
     }
@@ -472,13 +475,30 @@ function linkCalls(source, parse, resolve, stats) {
       if (name.startsWith(prefix)) throw new Error('reserved identifier ' + name);
       if ((parent.type === 'MemberExpression' && parent.property === node && !parent.computed) ||
           (parent.type === 'Property' && parent.key === node && !parent.computed && !parent.shorthand)) return;
-      if (name === 'require') {
+      if (stats?.commands && name === 'process') {
+        // Every local module must see the same job's argv, never the outer
+        // JSON list. Do not edit the real process object, even temporarily.
+        if (parent.type !== 'MemberExpression' || parent.object !== node ||
+            parent.computed || parent.optional || parent.property.name !== 'argv') {
+          throw new Error('commands support only direct process.argv references');
+        }
+        edits.push([node.start, node.end, prefix + 'Process']);
+      } else if (stats?.commands && (name === 'globalThis' || name === 'global')) {
+        throw new Error('unsupported global reference in commands');
+      } else if (name === 'require') {
         const [arg] = parent.arguments || [];
         if (parent.type !== 'CallExpression' || parent.callee !== node || parent.optional ||
             parent.arguments.length !== 1 || arg.type !== 'Literal' || typeof arg.value !== 'string') {
           throw new Error('require must be a direct call with one string literal');
         }
-        if (!/^node:[a-zA-Z0-9_/-]+$/.test(arg.value)) {
+        if (stats?.commands && ['process', 'node:process'].includes(arg.value)) {
+          throw new Error('commands support only direct process.argv references');
+        }
+        if (external && /^(?:@[a-zA-Z0-9_-]+\/)?[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(arg.value)) {
+          // A bare package belongs to the deployed entry's resolver. Keep
+          // its live require and report it separately from linked sources.
+          external.add(arg.value);
+        } else if (!/^node:[a-zA-Z0-9_/-]+$/.test(arg.value)) {
           edits.push([node.start, node.end, prefix + 'Load' + resolve(arg.value)]);
         }
       } else if (name === 'module') {
@@ -510,7 +530,7 @@ function linkCalls(source, parse, resolve, stats) {
     chunks.push(source.slice(start, from), target);
     start = to;
   }
-  return chunks.join('') + source.slice(start);
+  return {body: chunks.join('') + source.slice(start), usesThis};
 }
 
 // A batch is one guest execution. Snapshot each return before the next
@@ -536,9 +556,37 @@ function __frankenLinkRun(fn, jobs) {
 __frankenLinkRun(module.exports, JSON.parse(process.argv[2]));
 `;
 
+// Validate the full input before executing application code. Each command
+// has fresh local modules, but the realm, host effects and run budget are
+// shared. The supervisor still authorizes the real argv read below.
+const commandsDriver = `
+function __frankenLinkCommands(argv) {
+  if (argv.length !== 3) throw new RangeError('expected one command list');
+  const jobs = JSON.parse(argv[2]);
+  if (!Array.isArray(jobs) || !jobs.length || jobs.length > 256) {
+    throw new RangeError('expected 1 to 256 commands');
+  }
+  for (let i = 0; i < jobs.length; ++i) {
+    const args = jobs[i];
+    if (!Array.isArray(args)) throw new TypeError('expected an argument array');
+    for (let k = 0; k < args.length; ++k) {
+      if (typeof args[k] !== 'string' || args[k].includes('\\0')) {
+        throw new TypeError('expected command arguments without NUL');
+      }
+    }
+    jobs[i] = [argv[0], argv[1]].concat(args);
+  }
+  for (let i = 0; i < jobs.length; ++i) {
+    __frankenLinkCommand({argv: jobs[i]}, {exports: {}});
+  }
+}
+__frankenLinkCommands(process.argv);
+`;
+
 function link(parse, entry, calls, stats) {
   const root = path.dirname(path.resolve(entry));
   const modules = new Map();
+  const external = stats?.commands ? new Set() : null;
   let remaining = maxBytes;
   function add(name) {
     if (modules.has(name)) return modules.get(name).id;
@@ -548,37 +596,58 @@ function link(parse, entry, calls, stats) {
     const item = {id: modules.size, name, sha256};
     modules.set(name, item);
     try {
-      item.body = linkCalls(source, parse, specifier => add(localName(name, specifier)), stats);
+      const linked = linkCalls(source, parse, specifier => add(localName(name, specifier)), stats,
+        item.id === 0 ? external : null);
+      item.body = linked.body;
+      item.usesThis = linked.usesThis;
     } catch (error) {
       throw new Error(name + ': ' + error.message);
     }
     return item.id;
   }
   add(localName('', './' + path.basename(entry)));
+  if (external?.size) stats.external = [...external];
   const inputs = Array.from(modules.values(), ({name, sha256}) => ({name, sha256}));
   const chunks = ['// franken-node CommonJS inputs ' + JSON.stringify(inputs),
-    'const __frankenLinkApply = Reflect.apply;',
-    'function __frankenLinkLoad0() { return module.exports; }'];
-  for (const {id, body} of modules.values()) {
+    'const __frankenLinkApply = Reflect.apply;'];
+  if (stats?.commands) {
+    // Scope the caches and the entry record to one invocation. Cycles can
+    // still reach the current entry while its initializer is running.
+    chunks.push('function __frankenLinkCommand(__frankenLinkProcess, module) {');
+  }
+  chunks.push('function __frankenLinkLoad0() { return module.exports; }');
+  let entryCall;
+  for (const {id, body, usesThis} of modules.values()) {
     // Keep directive prologues, top-level this, lazy evaluation and cycles.
     // A throwing initializer must be retried on the next require.
     const init = prefix + 'Init' + id;
     const cache = prefix + 'Cache' + id;
+    // Direct calls keep the initializer on the engine's normal call path.
+    // Bind the CommonJS receiver explicitly whenever it can be observed.
+    const record = id === 0 ? 'module' : 'record';
+    const args = record + '.exports, ' + record;
+    const invoke = usesThis
+      ? '__frankenLinkApply(' + init + ', ' + record + '.exports, [' + args + ']);'
+      : init + '(' + args + ');';
     chunks.push('function ' + init + '(exports, module) {', body, '}');
-    if (id === 0) continue;
+    if (id === 0) {
+      entryCall = invoke;
+      continue;
+    }
     chunks.push(
       'let ' + cache + ';',
       'function ' + prefix + 'Load' + id + '() {',
       '  if (' + cache + ') return ' + cache + '.exports;',
       '  const record = {exports: {}};',
       '  ' + cache + ' = record;',
-      '  try { __frankenLinkApply(' + init + ', record.exports, [record.exports, record]); }',
+      '  try { ' + invoke + ' }',
       '  catch (error) { ' + cache + ' = undefined; throw error; }',
       '  return record.exports;',
       '}'
     );
   }
-  chunks.push('__frankenLinkApply(__frankenLinkInit0, module.exports, [module.exports, module]);', '');
+  chunks.push(entryCall, '');
+  if (stats?.commands) chunks.push('}', commandsDriver);
   if (calls) chunks.push(callsDriver);
   const artifact = chunks.join('\n');
   if (stats && Buffer.byteLength(artifact) > maxBytes) throw new Error('oversized inline artifact');
@@ -589,19 +658,21 @@ function link(parse, entry, calls, stats) {
 try {
   const args = process.argv.slice(2);
   const calls = args[0] === '--calls';
-  if (calls) args.shift();
+  const commands = args[0] === '--commands';
+  if (calls || commands) args.shift();
   const inline = args[0] === '--inline-arithmetic';
   if (inline) args.shift();
   const split = args[0] === '--split-reductions';
   if (split) args.shift();
   const table = args[0] === '--tabulate';
   if (table) args.shift();
-  const stats = inline || split || table ? {
+  const stats = commands || inline || split || table ? {
+    ...(commands && {commands: true}),
     ...(inline && {inlined: 0}), ...(split && {split: 0}), ...(table && {tabulated: 0}),
   } : null;
   const [acorn, entry, output] = args;
   if (args.length !== 3 || !output.endsWith('.cjs')) {
-    throw new Error('usage: node scripts/link_commonjs.cjs [--calls] [--inline-arithmetic] [--split-reductions] [--tabulate] ACORN_JS ENTRY.cjs OUTPUT.cjs');
+    throw new Error('usage: node scripts/link_commonjs.cjs [--calls|--commands] [--inline-arithmetic] [--split-reductions] [--tabulate] ACORN_JS ENTRY.cjs OUTPUT.cjs');
   }
   const {artifact, inputs} = link(parser(acorn), entry, calls, stats);
   fs.writeFileSync(output, artifact, {flag: 'wx', mode: 0o600});
