@@ -423,7 +423,9 @@ function tabulate(source, fn, self) {
 // shadow binding or escaped require must never turn into a static import.
 function linkCalls(source, parse, resolve, stats, external) {
   const edits = [];
+  const argvReads = [];
   let usesThis = false;
+  let needsWrapper = false;
   const program = parse(source);
   const tables = stats?.tabulated !== undefined;
   const declarations = new Map();
@@ -464,6 +466,18 @@ function linkCalls(source, parse, resolve, stats, external) {
         (node.type === 'Program' || node.type === 'BlockStatement')) {
       optimizeArithmetic(source, node.body, edits, stats);
     }
+    if (stats?.commands && node.type === 'MemberExpression' &&
+        node.object.type === 'Identifier' && node.object.name === 'process') {
+      if (node.computed || node.optional || node.property.type !== 'Identifier' ||
+          node.property.name !== 'argv') {
+        throw new Error('commands support only direct process.argv references');
+      }
+      // Only pass the array directly when every use goes on to access
+      // a property of that array. Keep process.argv assignable otherwise.
+      if (parent.type !== 'MemberExpression' || parent.object !== node) needsWrapper = true;
+      argvReads.push(node);
+      return;
+    }
     if (node.type === 'Identifier') {
       const name = node.name;
       // Top-level declarations can be reassigned. Require that every other
@@ -475,14 +489,10 @@ function linkCalls(source, parse, resolve, stats, external) {
       if (name.startsWith(prefix)) throw new Error('reserved identifier ' + name);
       if ((parent.type === 'MemberExpression' && parent.property === node && !parent.computed) ||
           (parent.type === 'Property' && parent.key === node && !parent.computed && !parent.shorthand)) return;
+      // Even a single input can require itself and see its partial exports.
+      if (name === 'exports' || name === 'module' || name === 'require') needsWrapper = true;
       if (stats?.commands && name === 'process') {
-        // Every local module must see the same job's argv, never the outer
-        // JSON list. Do not edit the real process object, even temporarily.
-        if (parent.type !== 'MemberExpression' || parent.object !== node ||
-            parent.computed || parent.optional || parent.property.name !== 'argv') {
-          throw new Error('commands support only direct process.argv references');
-        }
-        edits.push([node.start, node.end, prefix + 'Process']);
+        throw new Error('commands support only direct process.argv references');
       } else if (stats?.commands && (name === 'globalThis' || name === 'global')) {
         throw new Error('unsupported global reference in commands');
       } else if (name === 'require') {
@@ -522,6 +532,13 @@ function linkCalls(source, parse, resolve, stats, external) {
     }
   }
   visit(program, null, false);
+  // Only a command entry receives the external dependency set. Nested
+  // modules must all refer to the same process object as their entry.
+  const directArgv = external !== null && !needsWrapper && !usesThis;
+  for (const access of argvReads) {
+    const ref = directArgv ? access : access.object;
+    edits.push([ref.start, ref.end, prefix + (directArgv ? 'Argv' : 'Process')]);
+  }
   for (const [name, fn] of declarations) tryTable(fn, name);
   // Acorn positions and JS string slices both count UTF-16 code units.
   let start = 0;
@@ -530,7 +547,7 @@ function linkCalls(source, parse, resolve, stats, external) {
     chunks.push(source.slice(start, from), target);
     start = to;
   }
-  return {body: chunks.join('') + source.slice(start), usesThis};
+  return {body: chunks.join('') + source.slice(start), usesThis, directArgv};
 }
 
 // A batch is one guest execution. Snapshot each return before the next
@@ -559,29 +576,37 @@ __frankenLinkRun(module.exports, JSON.parse(process.argv[2]));
 // Validate the full input before executing application code. Each command
 // has fresh local modules, but the realm, host effects and run budget are
 // shared. The supervisor still authorizes the real argv read below.
-const commandsDriver = `
+function commandsDriver(directArgv) {
+  return `
 function __frankenLinkCommands(argv) {
   if (argv.length !== 3) throw new RangeError('expected one command list');
   const jobs = JSON.parse(argv[2]);
   if (!Array.isArray(jobs) || !jobs.length || jobs.length > 256) {
     throw new RangeError('expected 1 to 256 commands');
   }
-  for (let i = 0; i < jobs.length; ++i) {
+  const executable = argv[0], entry = argv[1];
+  const count = jobs.length;
+  for (let i = 0; i < count; ++i) {
     const args = jobs[i];
     if (!Array.isArray(args)) throw new TypeError('expected an argument array');
-    for (let k = 0; k < args.length; ++k) {
-      if (typeof args[k] !== 'string' || args[k].includes('\\0')) {
+    const length = args.length;
+    for (let k = 0; k < length; ++k) {
+      const arg = args[k];
+      if (typeof arg !== 'string' || arg.includes('\\0')) {
         throw new TypeError('expected command arguments without NUL');
       }
     }
-    jobs[i] = [argv[0], argv[1]].concat(args);
+    // JSON.parse produces a distinct array per job. It is still private
+    // until the entire list has passed validation.
+    args.unshift(executable, entry);
   }
-  for (let i = 0; i < jobs.length; ++i) {
-    __frankenLinkCommand({argv: jobs[i]}, {exports: {}});
+  for (let i = 0; i < count; ++i) {
+    __frankenLinkCommand(${directArgv ? 'jobs[i]' : '{argv: jobs[i]}, {exports: {}}'});
   }
 }
 __frankenLinkCommands(process.argv);
 `;
+}
 
 function link(parse, entry, calls, stats) {
   const root = path.dirname(path.resolve(entry));
@@ -598,8 +623,7 @@ function link(parse, entry, calls, stats) {
     try {
       const linked = linkCalls(source, parse, specifier => add(localName(name, specifier)), stats,
         item.id === 0 ? external : null);
-      item.body = linked.body;
-      item.usesThis = linked.usesThis;
+      Object.assign(item, linked);
     } catch (error) {
       throw new Error(name + ': ' + error.message);
     }
@@ -608,9 +632,26 @@ function link(parse, entry, calls, stats) {
   add(localName('', './' + path.basename(entry)));
   if (external?.size) stats.external = [...external];
   const inputs = Array.from(modules.values(), ({name, sha256}) => ({name, sha256}));
-  const chunks = ['// franken-node CommonJS inputs ' + JSON.stringify(inputs),
-    'const __frankenLinkApply = Reflect.apply;'];
-  if (stats?.commands) {
+  const chunks = ['// franken-node CommonJS inputs ' + JSON.stringify(inputs)];
+  const main = modules.values().next().value;
+  // A standalone command that cannot observe the CommonJS wrapper needs
+  // only a fresh call frame. Keep the directive prologue first in its body.
+  if (main.directArgv) {
+    chunks.push('function __frankenLinkCommand(__frankenLinkArgv) {', main.body, '}');
+  } else {
+    emitModules(chunks, modules, stats?.commands);
+  }
+  if (stats?.commands) chunks.push(commandsDriver(main.directArgv));
+  if (calls) chunks.push(callsDriver);
+  const artifact = chunks.join('\n');
+  if (stats && Buffer.byteLength(artifact) > maxBytes) throw new Error('oversized inline artifact');
+  parse(artifact);
+  return {artifact, inputs};
+}
+
+function emitModules(chunks, modules, commands) {
+  chunks.push('const __frankenLinkApply = Reflect.apply;');
+  if (commands) {
     // Scope the caches and the entry record to one invocation. Cycles can
     // still reach the current entry while its initializer is running.
     chunks.push('function __frankenLinkCommand(__frankenLinkProcess, module) {');
@@ -647,12 +688,7 @@ function link(parse, entry, calls, stats) {
     );
   }
   chunks.push(entryCall, '');
-  if (stats?.commands) chunks.push('}', commandsDriver);
-  if (calls) chunks.push(callsDriver);
-  const artifact = chunks.join('\n');
-  if (stats && Buffer.byteLength(artifact) > maxBytes) throw new Error('oversized inline artifact');
-  parse(artifact);
-  return {artifact, inputs};
+  if (commands) chunks.push('}');
 }
 
 try {

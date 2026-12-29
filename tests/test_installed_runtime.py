@@ -2456,6 +2456,58 @@ def test_linked_commands_readme_permission_budget_and_replay(native_project, tmp
     check_argument_replay(native_project, tmp_path, report)
 
 
+@pytest.mark.parametrize("body", [
+    # A standalone entry needs fresh bindings even when the previous call
+    # returned early or changed both the elements and length of its argv.
+    """
+        'use strict';
+        var seen = (seen || 0) + 1;
+        const argument = () => (process).argv[2];
+        console.log(typeof process.argv[0], typeof process.argv[1], seen,
+                    JSON.stringify(process.argv.slice(2)));
+        if (process.argv.length === 2) return;
+        process.argv[2] = 'updated';
+        process.argv.push('extra');
+        console.log(argument(), process.argv.length);
+    """,
+    # A self import has just one input file, but needs a real entry record.
+    """
+        exports.initial = process.argv[2];
+        const self = require('./single.cjs');
+        console.log(self === exports, self.initial, module.exports === self);
+        module.exports = {changed: true};
+        console.log(require('./single.cjs').changed, self === module.exports);
+    """,
+    # Receiver use through an arrow and reassignment of the argv binding
+    # must both remain local to the job.
+    """
+        'use strict';
+        const root = () => this;
+        const saved = process.argv;
+        process.argv = ['replacement'];
+        console.log(root() === exports, process.argv[0], JSON.stringify(saved.slice(2)));
+    """,
+])
+def test_linked_commands_single_entry_job_state(native_project, link_commonjs, body):
+    project, _, invoke = native_project
+    source = project / "single.cjs"
+    source.write_text(body)
+    built = project / "jobs.cjs"
+    manifest = link_commonjs(source, built, commands=True)
+    assert [row["name"] for row in manifest["inputs"]] == ["single.cjs"]
+    jobs = [[], ["repeat"], ["repeat"], ["café", "", "--", "a b"]]
+    expected = "".join(subprocess.check_output(
+        ["node", source, *args], text=True, timeout=10,
+    ) for args in jobs)
+    arg = json.dumps(jobs, ensure_ascii=False)
+    assert subprocess.check_output(["node", built, arg], text=True, timeout=10) == expected
+    report = invoke("run", built.name, "--frozen-modules", "--", arg,
+                    config={"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"})
+    assert report["dispatch"]["used_fallback_runtime"] is False
+    assert report["dispatch"]["captured_output"] == {"stdout": expected, "stderr": ""}
+    assert report["dispatch"]["host_effect_ledger"]["entries"] == []
+
+
 def test_linked_commands_fresh_modules_and_vectors(native_project, link_commonjs):
     project, _, invoke = native_project
     source = project / "main.cjs"
@@ -2579,6 +2631,7 @@ def test_linked_commands_decline_ambiguous_process_bindings(tmp_path, link_commo
     for i, body in enumerate([
         "const p = process;", "function f(process) { return process.argv; }",
         "process.exit(1);", "process['argv'];", "require('process');",
+        "process?.argv[2];", "class C { #argv; get() { return process.#argv[2]; } }",
         "require('node:process');", "globalThis.process.argv;", "global.process.argv;",
     ]):
         source = tmp_path / f"bad{i}.cjs"
