@@ -1505,7 +1505,7 @@ def link_commonjs():
     assert node, "the offline CommonJS linker needs Node"
 
     def link(entry, output, error=None, *, acorn=parser, calls=False, commands=False,
-             inline=False, split=False, tabulate=False):
+             inline=False, split=False, fold=False, tabulate=False):
         options = ["--calls"] if calls else []
         if commands:
             options.append("--commands")
@@ -1513,6 +1513,8 @@ def link_commonjs():
             options.append("--inline-arithmetic")
         if split:
             options.append("--split-reductions")
+        if fold:
+            options.append("--fold-reductions")
         if tabulate:
             options.append("--tabulate")
         result = subprocess.run(
@@ -1555,6 +1557,126 @@ def check_linked_numeric_run(native_project, tmp_path, built, expected):
     assert limited["dispatch"]["captured_output"]["stdout"] == ""
     check_argument_replay(native_project, tmp_path, report)
     return ticks
+
+
+def test_linked_fold_native_budget_and_replay(native_project, tmp_path, link_commonjs):
+    project, _, _ = native_project
+    entry = project / "score.cjs"
+    section = (ROOT / "README.md").read_text().split(
+        "#### Skipping iterations in exact integer reductions\n", 1
+    )[1].split("#### ", 1)[0]
+    entry.write_text(section.split("```js\n", 1)[1].split("```", 1)[0])
+    built = project / "fast-score.cjs"
+    assert link_commonjs(entry, built, fold=True)["folded"] == 1
+    expected = subprocess.check_output(["node", entry], text=True, timeout=15)
+    assert expected == "623625\n" and "# " + expected in section
+    ticks = check_linked_numeric_run(native_project, tmp_path, built, expected)
+    assert 0 < ticks < 5_000
+
+
+def test_linked_fold_dynamic_coefficients_and_plain_sums(native_project, link_commonjs):
+    project, _, invoke = native_project
+    source = project / "steps.cjs"
+    source.write_text("""
+        const n = +process.argv[2], k = +process.argv[3], m = +process.argv[4];
+        let out = +process.argv[5];
+        for (let j=0; j<n; j++) out = ((out + 1) * k + (j+2)*(3+j)) % m;
+        let squares = 3;
+        for (let i=0; i<n; ++i) squares += (1+i)*(i+1);
+        let linear = 0;
+        for (let i=0; i<n; ++i) linear = i*k + linear;
+        console.log(out, squares, linear);
+    """)
+    built = project / "jobs.cjs"
+    assert link_commonjs(source, built, commands=True, fold=True)["folded"] == 3
+    jobs = [(0, 0, 1, 21), (1, 9, 7, 12), (2, 0, 1, 7), (15, 8, 41, 722),
+            (16, 2, 17, 100), (17, 12, 12, 34), (413, 5, 33554433, 99),
+            (65537, 7, 33554432, 113), (3331, 33554431, 33554432, 113)]
+    expected = []
+    for n, k, m, seed in jobs:
+        value = seed
+        for j in range(n):
+            value = ((value + 1) * k + (j+2)*(3+j)) % m
+        squares = 3 + n*(n+1)*(2*n+1)//6
+        expected.append(f"{value} {squares} {n*(n-1)*k//2}\n")
+    arg = json.dumps([list(map(str, job)) for job in jobs])
+    report = invoke("run", built.name, "--runtime", "franken-engine", "--frozen-modules",
+                    "--", arg, config={"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"})
+    assert not report["dispatch"]["used_fallback_runtime"]
+    assert report["dispatch"]["captured_output"] == {"stdout": "".join(expected), "stderr": ""}
+    assert report["dispatch"]["engine_decision"]["instructions_executed"] < 100_000
+
+    # The last sum exceeds the safe integer range. The JS loop rounds on
+    # individual additions, and even rounding the exact final sum differs.
+    overflow = ["65537", "33554431", "33554432", "113"]
+    reference = subprocess.check_output(["node", source, *overflow], text=True, timeout=10)
+    assert float(reference.split()[-1]) != float(65537*65536*33554431//2)
+    fallback = invoke("run", built.name, "--frozen-modules", "--", json.dumps([overflow]),
+                      config={"FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": "true"})
+    assert fallback["dispatch"]["captured_output"] == {"stdout": reference, "stderr": ""}
+    assert fallback["dispatch"]["engine_decision"]["instructions_executed"] > 65537
+
+
+def test_linked_fold_preserves_rounding_nonfinite_inputs_and_signs(native_project, link_commonjs):
+    project, _, invoke = native_project
+    source = project / "edge.cjs"
+    source.write_text("""
+        function calc(count, factor, divisor, seed) {
+            const n = +count, k = +factor, m = +divisor;
+            let a = +seed;
+            for(let i=0;i<n;++i) a = (a*k + i*i) % m;
+            let b = +seed;
+            for(let i=0;i<n;++i) b += k*i;
+            console.log(a, b, Object.is(b,-0));
+        }
+        calc(2.5, 1.5, 19, 3);
+        calc(3, -11, 67, -1);
+        calc(4, 3, 0, 2);
+        calc(4, 3, 3.125, 1);
+        calc(7, 0.1, 13, 1);
+        calc(6, 2, 19, 9007199254740991);
+        calc(6, 4503599627370497, 31, 2);
+        calc(4, -0, 11, -0);
+        calc(5, Infinity, 7003, 1);
+        calc(NaN, 1, 3, 4);
+    """)
+    built = project / "checked.cjs"
+    assert link_commonjs(source, built, fold=True)["folded"] == 2
+    expected = subprocess.check_output(["node", source], text=True, timeout=10)
+    assert subprocess.check_output(["node", built], text=True, timeout=10) == expected
+    original, folded = [invoke("run", file.name, "--frozen-modules")["dispatch"]["captured_output"]
+                        for file in (source, built)]
+    assert folded == original == {"stdout": expected, "stderr": ""}
+
+
+def test_linked_fold_declines_effects_and_nonpolynomial_updates(tmp_path, link_commonjs):
+    source = tmp_path / "ordinary.cjs"
+    source.write_text("""
+        let hits = 0;
+        const obj = { get value() { ++hits; return 3; }, valueOf(){ ++hits; return 2; } };
+        let a = 1;
+        for (let i=0; i<5; ++i) a += obj.value;
+        let b = 1;
+        for (let i=0; i<5; ++i) b = (b + i*obj) % 17;
+        let c = 1;
+        for (let i=0; i<5; ++i) c = (i*c + 1) % 17;
+        let d = 1;
+        for (let i=0; i<5; ++i) d = (d*d + 3) % 31;
+        let e = 0;
+        for (let i=0; i<5; ++i) e += i*i*i;
+        let f = 1;
+        for (let i=0; i<5; ++i) { f += i; ++hits; }
+        let g = 1;
+        for (let i=1; i<=5; ++i) g += i;
+        let h = 1;
+        for (let i=0; i<5; ++i) h = (h + i) % h;
+        console.log(hits, a, b, c, d, e, f, g, h);
+    """)
+    built, plain = tmp_path / "checked.cjs", tmp_path / "plain.cjs"
+    assert link_commonjs(source, built, fold=True)["folded"] == 0
+    link_commonjs(source, plain)
+    assert built.read_bytes() == plain.read_bytes()
+    assert subprocess.check_output(["node", built], timeout=10).startswith(b"15 16 4 ")
 
 
 def test_linked_tabulation_native_budget_and_replay(native_project, tmp_path, link_commonjs):

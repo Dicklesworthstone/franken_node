@@ -187,6 +187,116 @@ function splitReductions(source, statements, index, counter, numeric) {
   return loops.join('\n');
 }
 
+// Recognize s <- (a*s + b*i*i + c*i + d) % m, or a plain sum of
+// quadratic terms. Coefficients may be immutable Number inputs. Use only
+// monotone operations so a single upper bound covers all intermediates.
+function foldReduction(source, loop, counter, acc, numeric) {
+  if (loop.init.declarations[0].init.value !== 0 || loop.test.operator !== '<' ||
+      loop.update.operator !== '++' || acc === 'arguments') return;
+  const body = loop.body.type === 'BlockStatement' && loop.body.body.length === 1
+    ? loop.body.body[0] : loop.body;
+  const assign = body.expression;
+  if (body.type !== 'ExpressionStatement' || assign.type !== 'AssignmentExpression' ||
+      assign.left.type !== 'Identifier' || assign.left.name !== acc) return;
+  const isAcc = node => node.type === 'Identifier' && node.name === acc;
+  let term = assign.right;
+  let modulus;
+  if (assign.operator === '=') {
+    if (term.type !== 'BinaryExpression') return;
+    if (term.operator === '%' && numeric(term.right)) {
+      modulus = term.right;
+      term = term.left;
+    } else if (term.operator === '+' && (isAcc(term.left) || isAcc(term.right))) {
+      term = isAcc(term.left) ? term.right : term.left;
+    } else return;
+  } else if (assign.operator !== '+=') return;
+
+  const p = prefix + 'Fold';
+  const text = node => source.slice(node.start, node.end);
+  const n = text(loop.test.right);
+  const m = modulus && text(modulus);
+  const inputs = new Set([acc, n]);
+  if (m) inputs.add(m);
+  let remaining = 48;
+  function analyze(node) {
+    if (--remaining < 0) return;
+    if (numeric(node)) {
+      const value = text(node);
+      inputs.add(value);
+      // Replacing zero factors by one prevents them from hiding overflow
+      // elsewhere in the tree, including zero times Infinity.
+      return {degree: 0, state: false, bound: '(' + value + ' || 1)'};
+    }
+    if (isAcc(node) && m) return {degree: 0, state: true, bound: '(' + acc + ' + ' + m + ')'};
+    if (node.type === 'Identifier' && node.name === counter) {
+      return {degree: 1, state: false, bound: n};
+    }
+    if (node.type !== 'BinaryExpression' || !['+', '*'].includes(node.operator)) return;
+    const l = analyze(node.left), r = analyze(node.right);
+    if (!l || !r) return;
+    const product = node.operator === '*';
+    if (product && ((l.state && (r.degree || r.state)) || (r.state && l.degree))) return;
+    const degree = product ? l.degree + r.degree : Math.max(l.degree, r.degree);
+    if (degree > 2) return;
+    return {degree, state: l.state || r.state, bound: '(' + l.bound + node.operator + r.bound + ')'};
+  }
+  const shape = analyze(term);
+  if (!shape || (m && !shape.state) || term.end - term.start > 2048) return;
+  const checks = Array.from(inputs, v => p + 'Natural(' + v + ')');
+  checks.push(n + ' >= 2');
+  if (m) {
+    checks.push(m + ' > 0', m + ' <= 33554432', shape.bound + ' <= 9007199254740991');
+  } else {
+    // The undivided sum of squares needs a factor of six of headroom.
+    checks.push(acc + ' + ' + n + ' * ' + shape.bound + ' <= 1501199875790165');
+  }
+  return [
+    'if (' + checks.join(' && ') + ') {',
+    acc + ' = ' + p + '(' + n + ', ' + acc + ', ' + (m || '0') + ',',
+    'function (' + acc + ', ' + counter + ') { return (' + text(term) + '); });',
+    '} else {', text(loop), '}',
+  ].join('\n');
+}
+
+// Evaluate the pure polynomial at four points to recover its coefficients.
+// For m > 0 a block advances the position by h and maps s to
+// a*s + (b*i+c)*i + d. Compose a block with itself to double its length.
+// Every residue is below 2^25, so even the three products in c fit exactly.
+const foldDriver = `
+function __frankenLinkFoldNatural(x) {
+  return x >= 0 && x <= 9007199254740991 && x % 1 === 0 && (x !== 0 || 1 / x > 0);
+}
+function __frankenLinkFold(n, s, m, step) {
+  let d = step(0, 0);
+  const delta = step(0, 1) - d;
+  let b = (step(0, 2) - d - delta - delta) / 2;
+  let c = delta - b;
+  if (m === 0) {
+    return s + d*n + c*n*(n-1)/2 + b*n*(n-1)*(2*n-1)/6;
+  }
+  let a = (step(1, 0) - d) % m;
+  b %= m;
+  c %= m;
+  d %= m;
+  s %= m;
+  let i = 0, h = 1;
+  while (n > 0) {
+    const bit = n % 2;
+    if (bit === 1) {
+      s = (a*s + ((b*i+c) % m)*i + d) % m;
+      i = (i+h) % m;
+    }
+    n = (n-bit)/2;
+    d = (a*d + ((b*h+c) % m)*h + d) % m;
+    c = (a*c + 2*b*h + c) % m;
+    b = (a*b + b) % m;
+    a = (a*a) % m;
+    h = (h+h) % m;
+  }
+  return s;
+}
+`;
+
 // Each block has its own proof. Only immutable bindings declared earlier in
 // that block survive arbitrary statements. A loop may also read its private
 // counter and the accumulator initialized immediately before the loop.
@@ -239,10 +349,18 @@ function optimizeArithmetic(source, statements, edits, stats) {
         continue;
       }
     }
-    if (stats.inlined === undefined) continue;
     const acc = singleLet(statements[index - 1]);
     if (!acc || acc.id.name === i || !initialized(acc.init)) continue;
     const name = acc.id.name;
+    if (stats.folded !== undefined) {
+      const replacement = foldReduction(source, stmt, i, name, numeric);
+      if (replacement) {
+        edits.push([stmt.start, stmt.end, replacement]);
+        stats.folded++;
+        continue;
+      }
+    }
+    if (stats.inlined === undefined) continue;
     const step = body.type === 'BlockStatement' && body.body.length === 1 ? body.body[0] : body;
     const assign = step.expression;
     if (step.type !== 'ExpressionStatement' || assign.type !== 'AssignmentExpression' ||
@@ -462,7 +580,7 @@ function linkCalls(source, parse, resolve, stats, external) {
         }
       }
     }
-    if ((stats?.inlined !== undefined || stats?.split !== undefined) &&
+    if ((stats?.inlined !== undefined || stats?.split !== undefined || stats?.folded !== undefined) &&
         (node.type === 'Program' || node.type === 'BlockStatement')) {
       optimizeArithmetic(source, node.body, edits, stats);
     }
@@ -633,6 +751,7 @@ function link(parse, entry, calls, stats) {
   if (external?.size) stats.external = [...external];
   const inputs = Array.from(modules.values(), ({name, sha256}) => ({name, sha256}));
   const chunks = ['// franken-node CommonJS inputs ' + JSON.stringify(inputs)];
+  if (stats?.folded) chunks.push(foldDriver);
   const main = modules.values().next().value;
   // A standalone command that cannot observe the CommonJS wrapper needs
   // only a fresh call frame. Keep the directive prologue first in its body.
@@ -700,15 +819,18 @@ try {
   if (inline) args.shift();
   const split = args[0] === '--split-reductions';
   if (split) args.shift();
+  const fold = args[0] === '--fold-reductions';
+  if (fold) args.shift();
   const table = args[0] === '--tabulate';
   if (table) args.shift();
-  const stats = commands || inline || split || table ? {
+  const stats = commands || inline || split || fold || table ? {
     ...(commands && {commands: true}),
-    ...(inline && {inlined: 0}), ...(split && {split: 0}), ...(table && {tabulated: 0}),
+    ...(inline && {inlined: 0}), ...(split && {split: 0}),
+    ...(fold && {folded: 0}), ...(table && {tabulated: 0}),
   } : null;
   const [acorn, entry, output] = args;
   if (args.length !== 3 || !output.endsWith('.cjs')) {
-    throw new Error('usage: node scripts/link_commonjs.cjs [--calls|--commands] [--inline-arithmetic] [--split-reductions] [--tabulate] ACORN_JS ENTRY.cjs OUTPUT.cjs');
+    throw new Error('usage: node scripts/link_commonjs.cjs [--calls|--commands] [--inline-arithmetic] [--split-reductions] [--fold-reductions] [--tabulate] ACORN_JS ENTRY.cjs OUTPUT.cjs');
   }
   const {artifact, inputs} = link(parser(acorn), entry, calls, stats);
   fs.writeFileSync(output, artifact, {flag: 'wx', mode: 0o600});

@@ -10415,6 +10415,51 @@ and instruction counts can differ. The worker applies budgets and records
 replay against the generated program. For short runs, process startup
 and linking can cost more than the saved calls.
 
+#### Skipping iterations in exact integer reductions
+
+Use `--fold-reductions` for a long counted loop with one numeric result.
+It works on a single invocation, including one whose inputs arrive at
+runtime. For example, save this as `score.cjs` in an initialized project.
+
+```js
+function score(length, weight) {
+  const n = +length, k = +weight;
+  let total = 17;
+  for (let i = 0; i < n; ++i) {
+    total = (37 * total + i * (i + k) + 4) % 1000003;
+  }
+  return total;
+}
+console.log(score(12000000, 5));
+```
+
+```bash
+node "$FRANKEN_NODE_REPO/scripts/link_commonjs.cjs" --fold-reductions \
+  "$FRANKEN_NODE_ACORN_JS" score.cjs fast-score.cjs
+franken-node run fast-score.cjs --runtime franken-engine --frozen-modules --console-only
+# 623625
+```
+
+The linker looks for a `let` total immediately before a zero-based
+`for` loop with a strict upper bound and unit increment. A plain sum
+such as `total += (i + 1) * (i + 1)` uses a fixed number of operations.
+An update of the form `total = (a * total + b * i * i + c * i + d) % m`
+uses blocks of 1, 2, 4 and more iterations. Each block expresses its
+result in terms of its starting index and total. Composing a block with
+itself doubles the covered distance, so even twelve million iterations
+need only 24 rounds. The linker accepts sums and products in different
+groupings and reads coefficients from literals or immutable numeric
+bindings in the same block.
+
+The manifest reports how many loops have a guarded alternative in
+`folded`. The program checks for nonnegative integers, a positive modulus
+up to 33,554,432 for remainder updates and enough precision for every
+intermediate result. When a check fails it runs the original loop.
+Calls, getters and extra statements in the loop prevent folding. Link
+once and measure both forms on representative inputs. For short runs,
+loading the extra code can cost more than the saved iterations. The
+instruction budget and signed replay cover the generated program.
+
 #### Computing independent totals over one range
 
 Save this as `metrics.cjs`. Each result depends on its own previous value
