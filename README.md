@@ -10509,6 +10509,12 @@ the counter, numeric literals and known numeric constants. Calls, property
 reads and cross-dependencies keep the loop together. When combining
 options, put `--split-reductions` after `--inline-arithmetic`.
 
+To fold each independent total where possible, use
+`--split-reductions --fold-reductions`. For `metrics.cjs` the manifest
+reports `"split":1` and `"folded":2`. Each total has its own precision
+check. For example, a sum that requires rounding on each addition can
+keep its loop while the other total uses a formula.
+
 The separate loops repeat the counter increments and comparisons, so
 the artifact can exhaust a budget that admits the original program.
 Measure both forms with representative inputs. Short ranges can cost
@@ -10556,6 +10562,12 @@ only positions 1 and 4 in each group of five. An `else` can cover the
 last remaining position in one chain. For bounds outside the nonnegative
 safe integers, the artifact runs the original loop. Short ranges and
 simple additions can still be faster without linking.
+
+With `--split-reductions --fold-reductions`, the linker also checks
+each subsequence for an exact reduction. For odd squares it evaluates
+the update at indices 1, 3 and 5 to recover the quadratic in the sample
+number. A subsequence with fewer than three positions keeps its loop.
+The outer range check still covers the entire original loop.
 
 #### Computing overlapping subproblems once
 

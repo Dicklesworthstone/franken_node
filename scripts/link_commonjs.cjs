@@ -104,7 +104,7 @@ function periodicSteps(loop, counter, branches) {
 // Distribute independent scalar updates over counted ranges.
 // Neither the repeated header nor a reordered assignment may call guest
 // code. In particular a later initializer must not mutate an earlier total.
-function splitReductions(source, statements, index, counter, numeric) {
+function splitReductions(source, statements, index, counter, numeric, stats) {
   const loop = statements[index];
   const body = loop.body.type === 'BlockStatement' ? loop.body.body : [loop.body];
   if (!body.length || body.length > 4 || loop.body.start - loop.start > 1024 ||
@@ -130,6 +130,14 @@ function splitReductions(source, statements, index, counter, numeric) {
   const header = source.slice(loop.start, loop.body.start);
   const loops = [];
   const p = prefix + 'Lane';
+  let folded = 0;
+  function emit(step, fallback, lane) {
+    if (stats.folded === undefined) return fallback;
+    const total = step.expression.left.name;
+    const fast = foldReduction(source, loop, counter, total, numeric, {step, fallback, lane});
+    if (fast) folded++;
+    return fast || fallback;
+  }
   for (const [r, step] of steps.entries()) {
     const expr = step.expression;
     if (step.type !== 'ExpressionStatement' || expr.type !== 'AssignmentExpression' ||
@@ -155,23 +163,26 @@ function splitReductions(source, statements, index, counter, numeric) {
     };
     if (!pure(expr.right) || !readsTotal) return;
     if (!periodic) {
-      loops.push(header + '{' + source.slice(step.start, step.end) + '\n}');
+      loops.push(emit(step, header + '{' + source.slice(step.start, step.end) + '\n}'));
       continue;
     }
     // Keep each reduction in a small register frame. Bind the original
-    // counter once per selected position, even when it occurs many times.
-    // Only Numbers cross the call boundary. The update stays byte-for-byte
-    // intact, including its rounding points and any escaped identifiers.
+    // counter once per selected position. Only Numbers cross the call
+    // boundary. The fallback retains the original update and rounding.
     const i = p + 'Index';
     const total = expr.left.name;
     const end = `${p}Full + (${r} < ${p}Tail ? 1 : 0)`;
     const params = [total, p + 'End', ...captures].join(', ');
     const args = [total, end, ...captures].join(', ');
-    loops.push(`${total} = (function (${params}) {`,
-      `for (let ${i} = 0; ${i} < ${p}End; ++${i}) {`);
-    if (readsCounter) loops.push(`const ${counter} = ${i} * ${periodic.period} + ${r};`);
-    loops.push(source.slice(step.start, step.end), '}', `return ${total};`, `})(${args});`);
+    const fallback = [`for (let ${i} = 0; ${i} < ${p}End; ++${i}) {`];
+    if (readsCounter) fallback.push(`const ${counter} = ${i} * ${periodic.period} + ${r};`);
+    fallback.push(source.slice(step.start, step.end), '}');
+    const lane = {count: p + 'End', stride: periodic.period, offset: r};
+    loops.push(`${total} = (function (${params}) {`, emit(step, fallback.join('\n'), lane),
+      `return ${total};`, `})(${args});`);
   }
+  // A later dependent step can invalidate the whole distribution.
+  if (folded) stats.folded += folded;
   if (periodic) {
     // Subtract the remainder first. All visited indices and all partial
     // products in the reconstruction are exact nonnegative safe integers.
@@ -190,11 +201,11 @@ function splitReductions(source, statements, index, counter, numeric) {
 // Recognize s <- (a*s + b*i*i + c*i + d) % m, or a plain sum of
 // quadratic terms. Coefficients may be immutable Number inputs. Use only
 // monotone operations so a single upper bound covers all intermediates.
-function foldReduction(source, loop, counter, acc, numeric) {
+function foldReduction(source, loop, counter, acc, numeric, split) {
   if (loop.init.declarations[0].init.value !== 0 || loop.test.operator !== '<' ||
       loop.update.operator !== '++' || acc === 'arguments') return;
-  const body = loop.body.type === 'BlockStatement' && loop.body.body.length === 1
-    ? loop.body.body[0] : loop.body;
+  const body = split?.step ?? (loop.body.type === 'BlockStatement' && loop.body.body.length === 1
+    ? loop.body.body[0] : loop.body);
   const assign = body.expression;
   if (body.type !== 'ExpressionStatement' || assign.type !== 'AssignmentExpression' ||
       assign.left.type !== 'Identifier' || assign.left.name !== acc) return;
@@ -213,7 +224,12 @@ function foldReduction(source, loop, counter, acc, numeric) {
 
   const p = prefix + 'Fold';
   const text = node => source.slice(node.start, node.end);
-  const n = text(loop.test.right);
+  const lane = split?.lane;
+  const n = lane ? lane.count : text(loop.test.right);
+  // For a periodic subsequence, sample the same indices as its fallback.
+  // Three visits guarantee the interpolation points are all in range.
+  const bound = lane ? `((${n} - 1) * ${lane.stride} + ${lane.offset})` : n;
+  const position = lane ? `${counter} = ${counter} * ${lane.stride} + ${lane.offset}; ` : '';
   const m = modulus && text(modulus);
   const inputs = new Set([acc, n]);
   if (m) inputs.add(m);
@@ -229,7 +245,7 @@ function foldReduction(source, loop, counter, acc, numeric) {
     }
     if (isAcc(node) && m) return {degree: 0, state: true, bound: '(' + acc + ' + ' + m + ')'};
     if (node.type === 'Identifier' && node.name === counter) {
-      return {degree: 1, state: false, bound: n};
+      return {degree: 1, state: false, bound};
     }
     if (node.type !== 'BinaryExpression' || !['+', '*'].includes(node.operator)) return;
     const l = analyze(node.left), r = analyze(node.right);
@@ -243,7 +259,7 @@ function foldReduction(source, loop, counter, acc, numeric) {
   const shape = analyze(term);
   if (!shape || (m && !shape.state) || term.end - term.start > 2048) return;
   const checks = Array.from(inputs, v => p + 'Natural(' + v + ')');
-  checks.push(n + ' >= 2');
+  checks.push(n + (lane ? ' >= 3' : ' >= 2'));
   if (m) {
     checks.push(m + ' > 0', m + ' <= 33554432', shape.bound + ' <= 9007199254740991');
   } else {
@@ -253,8 +269,8 @@ function foldReduction(source, loop, counter, acc, numeric) {
   return [
     'if (' + checks.join(' && ') + ') {',
     acc + ' = ' + p + '(' + n + ', ' + acc + ', ' + (m || '0') + ',',
-    'function (' + acc + ', ' + counter + ') { return (' + text(term) + '); });',
-    '} else {', text(loop), '}',
+    'function (' + acc + ', ' + counter + ') { ' + position + 'return (' + text(term) + '); });',
+    '} else {', split?.fallback ?? text(loop), '}',
   ].join('\n');
 }
 
@@ -342,7 +358,7 @@ function optimizeArithmetic(source, statements, edits, stats) {
         update.argument.name !== i) continue;
 
     if (stats.split !== undefined) {
-      const replacement = splitReductions(source, statements, index, i, numeric);
+      const replacement = splitReductions(source, statements, index, i, numeric, stats);
       if (replacement) {
         edits.push([stmt.start, stmt.end, replacement]);
         stats.split++;

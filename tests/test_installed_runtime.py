@@ -1617,6 +1617,62 @@ def test_linked_fold_dynamic_coefficients_and_plain_sums(native_project, link_co
     assert fallback["dispatch"]["engine_decision"]["instructions_executed"] > 65537
 
 
+def test_linked_fold_split_totals_and_periodic_replay(native_project, tmp_path, link_commonjs):
+    project, _, _ = native_project
+    readme = (ROOT / "README.md").read_text()
+    sources = []
+    for heading in ("Computing independent totals over one range", "Summing periodic samples"):
+        section = readme.split("#### " + heading + "\n", 1)[1]
+        sources.append(section.split("```js\n", 1)[1].split("```", 1)[0])
+    entry, built = project / "combined.cjs", project / "folded.cjs"
+    entry.write_text("\n".join(sources))
+    manifest = link_commonjs(entry, built, split=True, fold=True)
+    assert (manifest["split"], manifest["folded"]) == (2, 4)
+    expected = subprocess.check_output(["node", entry], text=True, timeout=10)
+    assert expected == "28670 348372\n686509 655114\n"
+    ticks = check_linked_numeric_run(native_project, tmp_path, built, expected)
+    assert 0 < ticks < 10_000
+
+
+def test_linked_fold_split_guards_are_independent(native_project, link_commonjs):
+    project, _, invoke = native_project
+    source, built = project / "mixed.cjs", project / "partial.cjs"
+    source.write_text("""
+        function mix(length, factor, divisor) {
+            const n = +length, k = +factor, m = +divisor;
+            let a = 1, b = 7, c = 9;
+            for (let i=0; i<n; ++i) {
+                if (i%5===1) a = (k*a + (i+3)*i) % m;
+                if (i%5===2) b += i*k;
+                if (i%5===4) c += i/2;
+            }
+            console.log(a,b,c);
+        }
+        for (const n of [0,1,7,11,12,13,14,15,16,57.5,10241]) mix(n,7,7123);
+        const weight=4503599627370497;
+        let x=0, y=0;
+        for (let i=0; i<29; ++i) {
+            x += i*i;
+            y += i*weight;
+        }
+        console.log(x,y);
+        let p=1, q=3;
+        for (let i=0; i<5; ++i) {
+            p += i;
+            q += p;
+        }
+        console.log(p,q);
+    """)
+    manifest = link_commonjs(source, built, split=True, fold=True)
+    # The final loop cannot split. Its first update must not count as a fold.
+    assert (manifest["split"], manifest["folded"]) == (2, 4)
+    expected = subprocess.check_output(["node", source], text=True, timeout=10)
+    assert subprocess.check_output(["node", built], text=True, timeout=10) == expected
+    report = invoke("run", built.name, "--runtime", "franken-engine", "--frozen-modules")
+    assert not report["dispatch"]["used_fallback_runtime"]
+    assert report["dispatch"]["captured_output"] == {"stdout": expected, "stderr": ""}
+
+
 def test_linked_fold_preserves_rounding_nonfinite_inputs_and_signs(native_project, link_commonjs):
     project, _, invoke = native_project
     source = project / "edge.cjs"
