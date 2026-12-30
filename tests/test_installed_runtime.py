@@ -1230,6 +1230,7 @@ def test_process_module_scheduling_and_shape_permissions(native_project, ext, fr
             config={
                 "FRANKEN_NODE_RUNTIME_FROZEN_MODULES": str(frozen).lower(),
                 "FRANKEN_NODE_RUNTIME_ALLOW_PROCESS_SHAPE": str(allow).lower(),
+                "FRANKEN_PROCESS_TEST_VALUE": "operator-only",
             },
         )
         dispatch = report["dispatch"]
@@ -1260,7 +1261,20 @@ def test_process_module_scheduling_and_shape_permissions(native_project, ext, fr
         tick(() => console.log('second'));
         console.log('sync');
     """)
-    assert output == "true undefined undefined undefined\nsync\n42\nsecond\nnested\n"
+    # Importing the module exposes the guest environment object and exit
+    # function. Neither the import nor an argv grant permits a named read.
+    assert output == "true object function undefined\nsync\n42\nsecond\nnested\n"
+    for grant in (False, True):
+        assert run(
+            f"env-{grant}", "console.log(proc.env.FRANKEN_PROCESS_TEST_VALUE);",
+            allow=grant, denied="capability denied: env_read",
+        ) == ""
+    assert run("guest-exit", """
+        proc.on('exit', code => console.log('exit', code));
+        proc.nextTick(() => console.log('queued'));
+        proc.exit(0);
+        console.log('unreachable');
+    """) == "exit 0\n"
     access = """
         const args = proc.argv.slice(2);
         const flags = proc.execArgv;
