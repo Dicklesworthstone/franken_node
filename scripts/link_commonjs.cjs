@@ -313,10 +313,40 @@ function __frankenLinkFold(n, s, m, step) {
 }
 `;
 
+function arithmeticFunction(fn) {
+  if (!['FunctionExpression', 'ArrowFunctionExpression'].includes(fn?.type) ||
+      fn.async || fn.generator ||
+      !fn.params.every(p => p.type === 'Identifier' && p.name !== 'arguments') ||
+      new Set(fn.params.map(p => p.name)).size !== fn.params.length) return;
+  let expr = fn.body;
+  if (!fn.expression) {
+    const statements = fn.body.body;
+    if (statements.length !== 1 || statements[0].type !== 'ReturnStatement') return;
+    expr = statements[0].argument;
+  }
+  if (expr) return {params: fn.params, expr};
+}
+
+// A leaf initializer can install one function, with no other executable
+// statements. Its expression is checked at the call site in the leaf's
+// own scope. In particular it cannot borrow a number from the importer.
+function arithmeticExport(program) {
+  const body = program.body.filter(stmt => stmt.directive === undefined);
+  if (body.length !== 1 || body[0].type !== 'ExpressionStatement') return;
+  const assignment = body[0].expression;
+  if (assignment.type !== 'AssignmentExpression' || assignment.operator !== '=') return;
+  const {left, right} = assignment;
+  if (left.type !== 'MemberExpression' || left.computed || left.object.type !== 'Identifier') return;
+  const fn = arithmeticFunction(right);
+  if (!fn) return;
+  if (left.object.name === 'exports') return {...fn, property: left.property.name};
+  if (left.object.name === 'module' && left.property.name === 'exports') return fn;
+}
+
 // Each block has its own proof. Only immutable bindings declared earlier in
 // that block survive arbitrary statements. A loop may also read its private
 // counter and the accumulator initialized immediately before the loop.
-function optimizeArithmetic(source, statements, edits, stats) {
+function optimizeArithmetic(source, statements, edits, stats, imports) {
   const numbers = new Set();
   const helpers = new Map();
   const numeric = node => node && (
@@ -335,15 +365,8 @@ function optimizeArithmetic(source, statements, edits, stats) {
       for (const {id, init} of stmt.declarations) {
         if (id.type !== 'Identifier' || id.name === 'arguments') continue;
         if (initialized(init)) numbers.add(id.name);
-        if (!['ArrowFunctionExpression', 'FunctionExpression'].includes(init?.type) ||
-            init.async || init.generator || init.id ||
-            !init.params.every(p => p.type === 'Identifier' && p.name !== 'arguments') ||
-            new Set(init.params.map(p => p.name)).size !== init.params.length) continue;
-        const stmts = init.body.body;
-        if (init.expression) helpers.set(id.name, {params: init.params, expr: init.body});
-        else if (stmts.length === 1 && stmts[0].type === 'ReturnStatement' && stmts[0].argument) {
-          helpers.set(id.name, {params: init.params, expr: stmts[0].argument});
-        }
+        const fn = arithmeticFunction(init);
+        if (fn && !init.id) helpers.set(id.name, fn);
       }
     }
     if (stmt.type !== 'ForStatement') continue;
@@ -383,8 +406,34 @@ function optimizeArithmetic(source, statements, edits, stats) {
         !['=', '+=', '-=', '*=', '/=', '%='].includes(assign.operator) ||
         assign.left.type !== 'Identifier' || assign.left.name !== name) continue;
     const call = assign.right;
-    if (call.type !== 'CallExpression' || call.optional || call.callee.type !== 'Identifier') continue;
-    const fn = helpers.get(call.callee.name);
+    if (call.type !== 'CallExpression' || call.optional) continue;
+    const callee = call.callee;
+    let fn = callee.type === 'Identifier' && helpers.get(callee.name);
+    let guard;
+    if (!fn && imports) {
+      // Only a const import immediately followed by a pure accumulator
+      // initializer and this loop. Unary plus on an arbitrary object could
+      // run user code and replace the method between load and first use.
+      const decl = statements[index - 2];
+      if (decl?.type !== 'VariableDeclaration' || decl.kind !== 'const' ||
+          decl.declarations.length !== 1) continue;
+      if (acc.init.type === 'UnaryExpression' && !numeric(acc.init.argument)) continue;
+      const {id, init} = decl.declarations[0];
+      const leaf = imports.get(init);
+      if (!leaf || id.type !== 'Identifier' || id.name === i || id.name === 'arguments') continue;
+      fn = leaf.helper;
+      const member = fn.property !== undefined;
+      if (member && (callee.type !== 'MemberExpression' || callee.computed ||
+          callee.optional || callee.property.name !== fn.property)) continue;
+      const binding = member ? callee.object : callee;
+      if (binding.type !== 'Identifier' || binding.name !== id.name) continue;
+      // A prior load could have escaped and been mutated. An inherited
+      // setter could intercept the assignment to a new exports object.
+      // Check both before loading, without reading the property.
+      let fresh = '!' + prefix + 'Cache' + leaf.id;
+      if (member) fresh += ' && !(' + JSON.stringify(fn.property) + ' in {})';
+      guard = {at: decl.start, name: prefix + 'Fresh' + stats.inlined, fresh};
+    }
     if (!fn || fn.params.length !== call.arguments.length ||
         !call.arguments.every(a => numeric(a) ||
           (a.type === 'Identifier' && (a.name === name || a.name === i)))) continue;
@@ -401,7 +450,10 @@ function optimizeArithmetic(source, statements, edits, stats) {
         if (arg.end - arg.start > 1024) return null;
         return arg.type === 'Identifier' ? arg.name : arg.raw;
       }
+      if (guard && node.type === 'Identifier') return null;
       if (numeric(node) && node.end - node.start <= 1024) {
+        // A sloppy dependency may use legacy octal syntax in a strict entry.
+        if (guard) return Number.isFinite(node.value) ? String(node.value) : null;
         if (node.type === 'Literal') return node.raw;
         // The helper can still escape. Keep its original closure, but load
         // each immutable numeric capture into a register before the loop.
@@ -410,7 +462,8 @@ function optimizeArithmetic(source, statements, edits, stats) {
         }
         return captures.get(node.name);
       }
-      if (node.type !== 'BinaryExpression' || !['+', '-', '*', '/', '%'].includes(node.operator)) {
+      if (node.type !== 'BinaryExpression' ||
+          !['+', '-', '*', '/', '%', '|', '&', '^', '<<', '>>', '>>>'].includes(node.operator)) {
         return null;
       }
       const left = render(node.left);
@@ -423,7 +476,15 @@ function optimizeArithmetic(source, statements, edits, stats) {
         const bindings = Array.from(captures, ([key, alias]) => alias + ' = ' + key);
         edits.push([stmt.start, stmt.start, ';const ' + bindings.join(', ') + ';\n']);
       }
-      edits.push([call.start, call.end, expression]);
+      if (guard) {
+        const fast = source.slice(stmt.start, call.start) + expression + source.slice(call.end, stmt.end);
+        const slow = source.slice(stmt.start, stmt.end);
+        edits.push([guard.at, guard.at, ';const ' + guard.name + ' = ' + guard.fresh + ';\n']);
+        edits.push([stmt.start, stmt.end, 'if (' + guard.name + ') {\n' + fast +
+          '\n} else {\n' + slow + '\n}']);
+      } else {
+        edits.push([call.start, call.end, expression]);
+      }
       stats.inlined++;
     }
   }
@@ -555,12 +616,13 @@ function tabulate(source, fn, self) {
 
 // Restrict references to the CommonJS wrapper parameters. In particular a
 // shadow binding or escaped require must never turn into a static import.
-function linkCalls(source, parse, resolve, stats, external) {
+function linkCalls(source, parse, resolve, stats, external, entry) {
   const edits = [];
   const argvReads = [];
   let usesThis = false;
   let needsWrapper = false;
   const program = parse(source);
+  const imports = entry && stats?.inlined !== undefined && !stats.commands ? new Map() : null;
   const tables = stats?.tabulated !== undefined;
   const declarations = new Map();
   if (tables) {
@@ -597,7 +659,7 @@ function linkCalls(source, parse, resolve, stats, external) {
       }
     }
     if ((stats?.inlined !== undefined || stats?.split !== undefined || stats?.folded !== undefined) &&
-        (node.type === 'Program' || node.type === 'BlockStatement')) {
+        ((node.type === 'Program' && !imports) || node.type === 'BlockStatement')) {
       optimizeArithmetic(source, node.body, edits, stats);
     }
     if (stats?.commands && node.type === 'MemberExpression' &&
@@ -643,7 +705,9 @@ function linkCalls(source, parse, resolve, stats, external) {
           // its live require and report it separately from linked sources.
           external.add(arg.value);
         } else if (!/^node:[a-zA-Z0-9_/-]+$/.test(arg.value)) {
-          edits.push([node.start, node.end, prefix + 'Load' + resolve(arg.value)]);
+          const target = resolve(arg.value);
+          if (imports && target.helper) imports.set(parent, target);
+          edits.push([node.start, node.end, prefix + 'Load' + target.id]);
         }
       } else if (name === 'module') {
         if (parent.type !== 'MemberExpression' || parent.object !== node ||
@@ -666,6 +730,7 @@ function linkCalls(source, parse, resolve, stats, external) {
     }
   }
   visit(program, null, false);
+  if (imports) optimizeArithmetic(source, program.body, edits, stats, imports);
   // Only a command entry receives the external dependency set. Nested
   // modules must all refer to the same process object as their entry.
   const directArgv = external !== null && !needsWrapper && !usesThis;
@@ -681,7 +746,9 @@ function linkCalls(source, parse, resolve, stats, external) {
     chunks.push(source.slice(start, from), target);
     start = to;
   }
-  return {body: chunks.join('') + source.slice(start), usesThis, directArgv};
+  const helper = !entry && stats?.inlined !== undefined && !stats.commands
+    ? arithmeticExport(program) : undefined;
+  return {body: chunks.join('') + source.slice(start), usesThis, directArgv, helper};
 }
 
 // A batch is one guest execution. Snapshot each return before the next
@@ -748,7 +815,7 @@ function link(parse, entry, calls, stats) {
   const external = stats?.commands ? new Set() : null;
   let remaining = maxBytes;
   function add(name) {
-    if (modules.has(name)) return modules.get(name).id;
+    if (modules.has(name)) return modules.get(name);
     if (modules.size >= maxFiles) throw new Error('too many modules');
     const {source, bytes, sha256} = readSource(root, name, remaining);
     remaining -= bytes;
@@ -756,12 +823,12 @@ function link(parse, entry, calls, stats) {
     modules.set(name, item);
     try {
       const linked = linkCalls(source, parse, specifier => add(localName(name, specifier)), stats,
-        item.id === 0 ? external : null);
+        item.id === 0 ? external : null, item.id === 0);
       Object.assign(item, linked);
     } catch (error) {
       throw new Error(name + ': ' + error.message);
     }
-    return item.id;
+    return item;
   }
   add(localName('', './' + path.basename(entry)));
   if (external?.size) stats.external = [...external];

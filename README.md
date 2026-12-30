@@ -10410,6 +10410,26 @@ initializer makes conversion explicit. The linker never adds one.
 Getters, unknown coercions, reassigned helpers and calls with side effects
 stay in the source. Check the manifest for the number of substitutions.
 
+The entry can also call a helper from a local CommonJS file. For example,
+put `exports.add = (s, i) => s + i * i;` in `math.cjs` and link this entry
+with the same option.
+
+```js
+const math = require('./math.cjs');
+let score = 0;
+for (let i = 0; i < 1000; ++i) score = math.add(score, i);
+console.log(score);
+```
+
+The dependency must export just one function through `exports.name` or
+`module.exports`. Its arithmetic may use only parameters and numeric
+literals. The import, numeric accumulator and loop must be consecutive
+top-level statements. The linker keeps the actual load. It emits both
+loops and uses the original call when the module is already cached or the
+named property is inherited. The manifest counts these guarded sites
+even when the original call runs. This optimization is disabled for
+`--commands`.
+
 Review the artifact as its own program. Function source text, call frames
 and instruction counts can differ. The worker applies budgets and records
 replay against the generated program. For short runs, process startup

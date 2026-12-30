@@ -2185,6 +2185,104 @@ def test_linked_arithmetic_native_limits_and_replay(native_project, tmp_path, li
     check_argument_replay(native_project, tmp_path, report)
 
 
+@pytest.mark.parametrize("member", [True, False], ids=["method", "callable"])
+def test_linked_arithmetic_import_budget_and_replay(
+    native_project, tmp_path, link_commonjs, member,
+):
+    project, _, _ = native_project
+    entry = project / "counter.cjs"
+    callee = "ops.advance" if member else "ops"
+    entry.write_text(f"""
+        'use strict';
+        const n = 72000;
+        const ops = require('./ops.cjs');
+        let score = -7;
+        for (let k = 0; k < n; ++k) score = {callee}(k, score);
+        console.log(score);
+    """)
+    (project / "ops.cjs").write_text(
+        "exports.advance = function add(k, score) { return (score + k % 071) | 0; };"
+        if member else "module.exports = (k, score) => (score + k % 57) | 0;"
+    )
+    expected = f"{sum(k % 57 for k in range(72000)) - 7}\n"
+    assert subprocess.check_output(["node", entry], text=True, timeout=10) == expected
+    plain, built = project / "plain.cjs", project / "built.cjs"
+    original = link_commonjs(entry, plain)
+    assert "inlined" not in original
+    result = link_commonjs(entry, built, inline=True)
+    assert result["inputs"] == original["inputs"] and result["inlined"] == 1
+    for path in (plain, built):
+        (tmp_path / path.stem).mkdir()
+    slow = check_linked_numeric_run(native_project, tmp_path / plain.stem, plain, expected)
+    fast = check_linked_numeric_run(native_project, tmp_path / built.stem, built, expected)
+    assert 0 < fast < slow
+
+
+def test_linked_arithmetic_import_observes_prior_loads_and_setters(
+    native_project, tmp_path, link_commonjs,
+):
+    project, _, invoke = native_project
+    entry = project / "source.cjs"
+    (project / "ops.cjs").write_text("exports.nextScore = (a, b) => a + b;")
+    entry.write_text("""
+        let writes = 0;
+        Object.defineProperty(Object.prototype, 'nextScore', {
+            set(fn) { writes++; }, get() { return (a, b) => a - b; }, configurable: true
+        });
+        const ops = require('./ops.cjs');
+        let x = 10;
+        for (let i=0; i<4; ++i) x = ops.nextScore(x, i);
+        console.log(x, writes);
+        delete Object.prototype.nextScore;
+        Object.defineProperty(ops, 'nextScore', {value: (a, b) => a + b * 3});
+        const again = require('./ops.cjs');
+        let y = 10;
+        for (let i=0; i<4; ++i) y = again.nextScore(y, i);
+        console.log(y, again === ops);
+    """)
+    built = project / "built.cjs"
+    assert link_commonjs(entry, built, inline=True)["inlined"] == 2
+    for path in (entry, built):
+        assert subprocess.check_output(["node", path], timeout=10) == b"4 1\n28 true\n"
+    report = invoke("run", built.name, "--runtime", "franken-engine",
+                    "--frozen-modules", "--capture-replay")
+    dispatch = report["dispatch"]
+    assert dispatch["captured_output"] == {"stdout": "4 1\n28 true\n", "stderr": ""}
+    assert not dispatch["used_fallback_runtime"] and not dispatch["host_effect_ledger"]["entries"]
+    check_argument_replay(native_project, tmp_path, report)
+
+
+def test_linked_arithmetic_import_keeps_unknown_bindings_and_effects(tmp_path, link_commonjs):
+    cases = [
+        ("exports.f = x => x + outer;", "let s = 1;", "m.f(i)"),
+        ("exports.f = x => x + this.k;", "let s = 1;", "m.f(i)"),
+        ("exports.f = x => x++;", "let s = 1;", "m.f(i)"),
+        ("exports.f = async x => x + 1;", "let s = 1;", "m.f(i)"),
+        ("exports.f = (x=2) => x + 1;", "let s = 1;", "m.f(i)"),
+        ("exports.f = x => x; exports.g = 2;", "let s = 1;", "m.f(i)"),
+        ("exports.f = x => x;", "m.f = x => x + 2; let s = 1;", "m.f(i)"),
+        ("exports.f = x => x;", "let s = +mutate(m);", "m.f(i)"),
+        ("exports.f = x => x;", "let s = 1;", "m.g(i)"),
+        ("exports.f = x => x;", "let s = 1;", "m['f'](i)"),
+        ("exports.f = x => x;", "let s = 1;", "m.f(++s)"),
+    ]
+    for n, (leaf, init, call) in enumerate(cases):
+        folder = tmp_path / str(n)
+        folder.mkdir()
+        (folder / "math.cjs").write_text(leaf)
+        entry = folder / "entry.cjs"
+        entry.write_text(f"""
+            const outer = 13;
+            const m = require('./math.cjs');
+            {init}
+            for (let i=0; i<4; ++i) s = {call};
+        """)
+        plain, built = folder / "plain.cjs", folder / "built.cjs"
+        link_commonjs(entry, plain)
+        assert link_commonjs(entry, built, inline=True)["inlined"] == 0
+        assert built.read_bytes() == plain.read_bytes()
+
+
 def test_linked_arithmetic_preserves_numbers_and_declines_effects(tmp_path, link_commonjs):
     entry = tmp_path / "source.cjs"
     built = tmp_path / "output.cjs"
